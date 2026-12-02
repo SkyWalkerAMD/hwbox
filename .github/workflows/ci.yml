@@ -34,6 +34,9 @@ jobs:
       - name: Run Clippy with -D warnings
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Check reference examples
+        run: cargo check --examples
+
       - name: Install jsonschema for Draft-07 schema and E2E validation
         run: |
           if python3 -m venv /tmp/hwbox-py-venv 2>/dev/null; then
@@ -47,10 +50,15 @@ jobs:
       - name: Run workspace unit and integration tests
         run: cargo test --workspace
 
-      - name: Verify C11 hwbox-ingest-v1 ABI layout and canonical vector
+      - name: Verify C11 hwbox-ingest-v1 and hwbox-udp-v1 ABI layouts
         run: |
           cc -std=c11 -Wall -Wextra -Werror tests/c_layout_check.c -o /tmp/c_layout_check
           /tmp/c_layout_check
+
+      - name: Compile and dry-run C11 ingest reference client
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror examples/ingest_client_c.c -o /tmp/ingest_client_c
+          /tmp/ingest_client_c --dry-run
 
       - name: Run clean-room, safety-boundary, and encoding audit
         run: python3 tests/audit_cleanroom.py
@@ -184,7 +192,7 @@ jobs:
           mkdir -p "${STAGE}"
           cp "${BIN_PATH}" "${STAGE}/hwbox"
           cp LICENSE README.md CHANGELOG.md "${STAGE}/"
-          cp -r docs schemas deploy "${STAGE}/"
+          cp -r docs schemas deploy examples "${STAGE}/"
           tar -czf "release-assets/${STAGE}.tar.gz" "${STAGE}"
           rm -rf "${STAGE}"
 
@@ -208,9 +216,11 @@ jobs:
           mkdir -p "${DEB_STAGE}/etc/hwbox/providers.d"
           mkdir -p "${DEB_STAGE}/usr/share/doc/hwbox"
           mkdir -p "${DEB_STAGE}/var/lib/hwbox"
+          install -d -m 0750 "${DEB_STAGE}/var/lib/hwbox/receiver"
           install -m 0755 "${BIN_PATH}" "${DEB_STAGE}/usr/bin/hwbox"
           install -m 0644 deploy/hwbox-collect.service "${DEB_STAGE}/lib/systemd/system/hwbox-collect.service"
           install -m 0644 deploy/hwbox-watch.service "${DEB_STAGE}/lib/systemd/system/hwbox-watch.service"
+          install -m 0644 deploy/hwbox-receiver.service "${DEB_STAGE}/lib/systemd/system/hwbox-receiver.service"
           install -m 0644 deploy/hwbox.toml.example "${DEB_STAGE}/etc/hwbox/hwbox.toml.example"
           install -m 0644 deploy/providers.d.example/90-custom-json.toml.example \
             "${DEB_STAGE}/etc/hwbox/providers.d/90-custom-json.toml.example"

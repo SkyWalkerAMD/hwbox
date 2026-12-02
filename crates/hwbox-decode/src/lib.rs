@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod chipset_reset;
 pub mod classifier;
 pub mod cper;
 pub mod cursor;

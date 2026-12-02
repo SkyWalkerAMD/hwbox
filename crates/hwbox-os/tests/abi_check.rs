@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use hwbox_os::chipset_reset::{
-    detect_lockdown_mode, is_lockdown_enforced, probe_chipset_reset, ChipsetResetReading,
-    ChipsetResetStatus,
+    detect_lockdown_mode, is_lockdown_enforced, probe_chipset_reset, ChipsetPlatform,
+    ChipsetResetReading, ChipsetResetStatus,
 };
 use hwbox_os::fs_atomic::{validate_exec_metadata, verify_trusted_executable, write_file_atomic};
 use hwbox_os::ipmi_ioctl::{
@@ -241,10 +241,17 @@ fn chipset_reset_skips_on_integrity_and_confidentiality_lockdown() {
     assert_eq!(
         probe_chipset_reset(&sysfs),
         ChipsetResetStatus::Ok(ChipsetResetReading {
+            platform: ChipsetPlatform::IntelPch,
             bdf: "0000:00:1f.0".to_string(),
             vendor_id: 0x8086,
             device_id: 0x1BC8,
             status_reg: reg,
+            gen_pmcon_a: Some(0),
+            gen_pmcon_b: Some(reg),
+            amd_s5_reset_status: None,
+            watchdog_identity: None,
+            watchdog_bootstatus: None,
+            source: "pci_config_sysfs".to_string(),
             flags: vec!["PWR_FLR".to_string(), "SYSPWR_FLR".to_string()],
         })
     );

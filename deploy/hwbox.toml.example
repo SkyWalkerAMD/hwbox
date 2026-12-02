@@ -26,8 +26,8 @@ watch_interval_ms = 1000
 # Inactivity threshold before Priority-1 Unix datagram ingest falls back to lower providers.
 ingest_stale_timeout_ms = 3000
 
-# Optional off-box UDP mirror endpoint for surviving instant PSU/VRM hard resets.
-# Example uses RFC 5737 TEST-NET-1 documentation address; replace with your receiver address.
+# Legacy single-target raw 256-byte UDP mirror (kept for backward compatibility;
+# prefer the authenticated [remote_udp] section below for new deployments).
 # udp_mirror = "192.0.2.10:9420"
 
 # Enable Priority-3 resident `turbostat` telemetry provider when available in PATH.
@@ -35,3 +35,13 @@ enable_turbostat = true
 
 # Enable Priority-4 `sensors -j` supplemental temperature provider when available in PATH.
 enable_sensors = true
+
+# Remote authenticated 364-byte UDP blackbox mirroring (`hwbox-udp-v1`, v0.2.0+).
+# Survives instantaneous PSU/VRM OCP trips before local storage flushes.
+# Examples use RFC 5737 TEST-NET-1 documentation addresses; replace with your receiver IP.
+# [remote_udp]
+# enabled = false
+# targets = ["192.0.2.10:51400"]
+# psk_file = "/etc/hwbox/remote_udp.psk"
+# hostname_override = "node-sim-01"
+# send_every_n_frames = 1

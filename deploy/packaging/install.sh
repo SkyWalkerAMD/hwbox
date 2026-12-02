@@ -92,6 +92,7 @@ fi
 
 install -D -m 0755 "${BIN_PATH}" "${PREFIX}/bin/hwbox"
 install -d -m 0755 -o root -g root "${SYSCONFDIR}" "${SYSCONFDIR}/providers.d" "${STATEDIR}" "${RUNDIR}"
+install -d -m 0750 -o root -g root "${STATEDIR}/receiver"
 
 if [ -f "${DEPLOY_DIR}/hwbox.toml.example" ]; then
     install -m 0644 -o root -g root "${DEPLOY_DIR}/hwbox.toml.example" "${SYSCONFDIR}/hwbox.toml.example"
@@ -108,6 +109,9 @@ fi
 if [ "${SKIP_SYSTEMD}" -eq 0 ] && [ -d "${UNITDIR}" ]; then
     install -m 0644 "${DEPLOY_DIR}/hwbox-collect.service" "${UNITDIR}/hwbox-collect.service"
     install -m 0644 "${DEPLOY_DIR}/hwbox-watch.service" "${UNITDIR}/hwbox-watch.service"
+    if [ -f "${DEPLOY_DIR}/hwbox-receiver.service" ]; then
+        install -m 0644 "${DEPLOY_DIR}/hwbox-receiver.service" "${UNITDIR}/hwbox-receiver.service"
+    fi
     if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
         systemctl daemon-reload
         if [ "${ENABLE_SYSTEMD}" -eq 1 ]; then

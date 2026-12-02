@@ -9,6 +9,11 @@ use hwbox_proto::ingest::{
     FRAME_TYPE_TELEMETRY, FRAME_VERSION, MARKER_CUSTOM, MARKER_RUNTIME_FAULT, PROVIDER_NATIVE,
     PROVIDER_STATE_OK,
 };
+use hwbox_proto::udp::{
+    compute_packet_hmac, hmac_sha256, sanitize_remote_hostname, HwboxUdpPacketV1, UdpPacketError,
+    UDP_FLAG_HMAC_SHA256, UDP_MAGIC, UDP_MAX_HOSTNAME_LEN, UDP_OFF_FLAGS, UDP_OFF_HMAC_SHA256,
+    UDP_OFF_HOSTNAME, UDP_OFF_HOSTNAME_LEN, UDP_OFF_VERSION, UDP_PACKET_SIZE, UDP_VERSION,
+};
 
 /// Deterministic 64-bit xorshift PRNG (zero external dependencies, zero flakiness).
 struct XorShift64 {
@@ -455,4 +460,136 @@ fn extreme_field_values_clamping_and_proto_helpers_never_panic() {
         let _ = is_valid_request_id(&s);
         let _ = sanitize_json_value(serde_json::json!({ s.clone(): [s] }));
     }
+}
+
+#[test]
+fn deterministic_1000_iterations_random_udp_packets_never_panic() {
+    let mut rng = XorShift64::new(0x0200_0D90_CAFE_BABE);
+    let psk = b"hwbox-v020-fuzz-psk-32-bytes-key";
+    let alt_psk = b"hwbox-v020-alt-psk-different-key";
+    let base_frame = make_rich_frame(42, "boot-udp-fuzz", FRAME_TYPE_TELEMETRY);
+    let valid_signed = HwboxUdpPacketV1::new("node-sim-01", base_frame.clone())
+        .expect("valid signed packet")
+        .encode(Some(psk))
+        .expect("encode signed packet");
+    let valid_unsigned = HwboxUdpPacketV1::new("node-sim-01", base_frame)
+        .expect("valid unsigned packet")
+        .encode(None)
+        .expect("encode unsigned packet");
+
+    let mut random_len_rejected = 0usize;
+    let mut signed_mutation_rejected = 0usize;
+    let mut hostname_ok = 0usize;
+    let mut hostname_err = 0usize;
+
+    let auth_combos: [(Option<&[u8]>, bool); 4] = [
+        (Some(psk.as_slice()), true),
+        (Some(psk.as_slice()), false),
+        (None, true),
+        (None, false),
+    ];
+
+    for iter in 0..1_000usize {
+        // 1. Random byte stream of length 0..=512 across all (psk, require_auth) combos.
+        let len = rng.next_usize(513);
+        let mut rand_buf = vec![0u8; len];
+        rng.fill_bytes(&mut rand_buf);
+        for &(key_opt, req_auth) in &auth_combos {
+            let res = HwboxUdpPacketV1::decode(&rand_buf, key_opt, req_auth);
+            if len != UDP_PACKET_SIZE {
+                assert!(matches!(res, Err(UdpPacketError::InvalidLength { .. })));
+                if key_opt.is_some() && req_auth {
+                    random_len_rejected += 1;
+                }
+            } else if let Ok(pkt) = res {
+                assert!(sanitize_remote_hostname(&pkt.hostname).is_ok());
+            }
+        }
+
+        // 2. Mutated valid signed 364B packet (1..=8 random bit flips) must fail HMAC auth.
+        let mut mut_signed = valid_signed;
+        let flips = 1 + rng.next_usize(8);
+        for _ in 0..flips {
+            let pos = rng.next_usize(UDP_PACKET_SIZE);
+            let mask = 1u8 << rng.next_usize(8);
+            mut_signed[pos] ^= mask;
+        }
+        if mut_signed != valid_signed {
+            assert!(
+                HwboxUdpPacketV1::decode(&mut_signed, Some(psk), true).is_err(),
+                "mutated signed UDP packet unexpectedly passed HMAC verification at iter {iter}"
+            );
+            signed_mutation_rejected += 1;
+            let _ = HwboxUdpPacketV1::decode(&mut_signed, Some(alt_psk), false);
+            let _ = HwboxUdpPacketV1::decode(&mut_signed, None, false);
+        }
+
+        // 3. Mutated valid unsigned 364B packet across auth/no-auth policies.
+        let mut mut_unsigned = valid_unsigned;
+        let u_pos = rng.next_usize(UDP_PACKET_SIZE);
+        mut_unsigned[u_pos] ^= 1u8 << rng.next_usize(8);
+        assert!(
+            HwboxUdpPacketV1::decode(&mut_unsigned, Some(psk), true).is_err(),
+            "unsigned mutated packet must never pass require_auth at iter {iter}"
+        );
+        let _ = HwboxUdpPacketV1::decode(&mut_unsigned, None, false);
+
+        // 4. Forged HWBU packet with valid magic/version and freshly computed HMAC over random body.
+        let mut forged = [0u8; UDP_PACKET_SIZE];
+        rng.fill_bytes(&mut forged);
+        forged[0..4].copy_from_slice(&UDP_MAGIC);
+        forged[UDP_OFF_VERSION..UDP_OFF_VERSION + 2].copy_from_slice(&UDP_VERSION.to_le_bytes());
+        let flags = if iter % 2 == 0 {
+            UDP_FLAG_HMAC_SHA256
+        } else {
+            0u16
+        };
+        forged[UDP_OFF_FLAGS..UDP_OFF_FLAGS + 2].copy_from_slice(&flags.to_le_bytes());
+        let host_len = (rng.next_usize(UDP_MAX_HOSTNAME_LEN + 8)) as u16;
+        forged[UDP_OFF_HOSTNAME_LEN..UDP_OFF_HOSTNAME_LEN + 2]
+            .copy_from_slice(&host_len.to_le_bytes());
+        if iter % 3 == 0 {
+            // Explicitly exercise traversal injection with valid HMAC.
+            let evil = b"../evil";
+            forged[UDP_OFF_HOSTNAME_LEN..UDP_OFF_HOSTNAME_LEN + 2]
+                .copy_from_slice(&(evil.len() as u16).to_le_bytes());
+            forged[UDP_OFF_HOSTNAME..UDP_OFF_HOSTNAME + UDP_MAX_HOSTNAME_LEN].fill(0);
+            forged[UDP_OFF_HOSTNAME..UDP_OFF_HOSTNAME + evil.len()].copy_from_slice(evil);
+        }
+        let tag = compute_packet_hmac(psk, &forged);
+        forged[UDP_OFF_HMAC_SHA256..UDP_OFF_HMAC_SHA256 + 32].copy_from_slice(&tag);
+        if let Ok(pkt) = HwboxUdpPacketV1::decode(&forged, Some(psk), iter % 2 == 0) {
+            assert!(!pkt.hostname.contains(".."));
+            assert!(!pkt.hostname.starts_with('.'));
+            assert!(!pkt.hostname.contains('/'));
+            assert!(!pkt.hostname.contains('\\'));
+            assert!((1..=UDP_MAX_HOSTNAME_LEN).contains(&pkt.hostname.len()));
+        }
+
+        // 5. Random strings passed to `sanitize_remote_hostname` + `hmac_sha256`.
+        let h_len = rng.next_usize(96);
+        let mut h_raw = vec![0u8; h_len];
+        rng.fill_bytes(&mut h_raw);
+        let h_str = String::from_utf8_lossy(&h_raw).into_owned();
+        let _ = hmac_sha256(&h_raw, &rand_buf);
+        match sanitize_remote_hostname(&h_str) {
+            Ok(clean) => {
+                hostname_ok += 1;
+                assert!(!clean.is_empty() && clean.len() <= UDP_MAX_HOSTNAME_LEN);
+                assert!(!clean.starts_with('.'));
+                assert!(!clean.contains(".."));
+                assert!(clean
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')));
+            }
+            Err(_) => {
+                hostname_err += 1;
+            }
+        }
+    }
+
+    assert!(random_len_rejected > 950);
+    assert!(signed_mutation_rejected > 990);
+    assert!(hostname_err > 0);
+    let _ = hostname_ok;
 }

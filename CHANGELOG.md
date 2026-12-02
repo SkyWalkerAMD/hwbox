@@ -3,6 +3,23 @@
 All notable changes to `hwbox` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [0.2.0] - 2026-12-02
+
+Authenticated off-box UDP blackbox mirroring, offline ring analysis, expanded read-only Intel PCH / AMD FCH chipset reset whitelists, and Channel B Rust/C11 reference clients.
+
+### Added
+- **Authenticated 364-Byte Remote UDP Blackbox Mirroring (`hwbox-proto`, `hwbox-cli`, `schemas/udp-v1.h`, `deploy/`)**:
+  - Defined `HwboxUdpPacketV1` (`HWBU` magic, version 1, validated ASCII hostname `1..=64`, optional constant-time pure-Rust HMAC-SHA256 over `[0..76] || [108..364]`, and inner 256-byte `IngestFrameV1`) with zero new external crates (`Cargo.lock` unchanged at 40 packages) and full C11 ABI layout parity (`schemas/udp-v1.h` + `tests/c_layout_check.c`).
+  - Added `[remote_udp]` configuration in `hwbox.toml` (`enabled`, up to 4 `targets`, `chmod 600` `psk_file` >= 16 bytes, `hostname_override`, `send_every_n_frames` with immediate forwarding of markers and `FRAME_TYPE_FAULT_PULSE`) plus `hwbox doctor` `remote_udp` validation.
+  - Upgraded `hwbox receiver` with `--bind`, `--data-dir` (`--out` alias), `--psk-file`, `--require-auth`, `--ring-size-mib` (`1..=64`), `--max-hosts`, and per-host monotonic token-bucket `--rate-limit-pps`, plus opt-in hardened `deploy/hwbox-receiver.service` (installed disabled by default across RPM, DEB, and `install.sh`).
+  - Added read-only offline ring analyzer `hwbox analyze --ring <PATH> [--json]` (plus `--json` support for stored incidents) reusing the unified `classifier::classify_incident` + `slice_tail_window` pipeline.
+- **Intel PCH & AMD FCH Read-Only Chipset Reset Whitelists & Classifier Linkage (`hwbox-os`, `hwbox-decode`, `hwbox-cli`)**:
+  - Added bounded `SysfsAccess::read_bytes_bounded` (reading at most 256B of PCI config space) and `probe_watchdog_devices` (`iTCO_wdt` / `sp5100_tco`) with **0 new `unsafe` blocks** (`hwbox-os` remains at 23) and **zero raw memory or legacy I/O port access**.
+  - Expanded Intel PCH whitelist across C610/C620/C741/Birch Stream/500–800/W790/W890 (`GEN_PMCON_A`/`GEN_PMCON_B` decoding + `iTCO_wdt` cross-check + `PermissionDenied` degradation) and AMD FCH whitelist (`0x790B`/`0x790E`/`0x780B`/`0x780E` aggregating read-only `s5_reset_status` sysfs, `sp5100_tco`, and kernel log `S5_RESET_STATUS`/`PMxC0`/`SyncFlood` records).
+  - Wired decoded chipset events into `classifier.rs`: `CHIPSET_THERMAL_TRIP` -> `P1 ThermalTrip`, `CHIPSET_PWR_FLR`/`CHIPSET_PWR_GOOD_FAIL` -> `P1 PowerLoss`, `CHIPSET_AMD_SYNC_FLOOD` -> `P2 SyncFlood`, `CHIPSET_WATCHDOG_RESET` -> `P3 WatchdogTimeout`, and non-overriding `CHIPSET_GRACEFUL_SHUTDOWN` supporting evidence.
+- **Channel B Reference Clients (`examples/`)**:
+  - Added zero-dependency Rust (`examples/ingest_client_rust.rs`, `#![forbid(unsafe_code)]`, registered in `crates/hwbox-proto/Cargo.toml`) and C11 POSIX (`examples/ingest_client_c.c`, `-std=c11 -Wall -Wextra -Werror`) non-blocking `/run/hwbox/ingest.sock` clients with `--dry-run` and CI verification.
+
 ## [0.1.3] - 2026-12-02
 
 Kernel-monotonic blackbox clock stability, restart-resilient tail-window classification, and transient-fault retry hardening for release verification.

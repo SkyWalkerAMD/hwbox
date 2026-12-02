@@ -440,6 +440,7 @@ fn classify_runtime_fault(
 
 fn match_p1_event(ev: &FaultEvent, upper_code: &str) -> Option<RebootCategory> {
     if upper_code == "WATCHDOG_OVERHEAT"
+        || upper_code == "CHIPSET_THERMAL_TRIP"
         || upper_code.contains("THERMTRIP")
         || upper_code.contains("THERMAL_TRIP")
         || upper_code == "IPMI_SEL_TEMP_UNR"
@@ -476,6 +477,8 @@ fn match_p1_event(ev: &FaultEvent, upper_code: &str) -> Option<RebootCategory> {
 
     if upper_code == "WATCHDOG_POWERUNDER"
         || upper_code == "WATCHDOG_POWEROVER"
+        || upper_code == "CHIPSET_PWR_FLR"
+        || upper_code == "CHIPSET_PWR_GOOD_FAIL"
         || upper_code == "IPMI_SEL_PSU_INPUT_OUT_OF_RANGE"
         || upper_code == "IPMI_RESTART_AUTO_ALWAYS_RESTORE"
         || upper_code == "IPMI_RESTART_AUTO_RESTORE_PREVIOUS"
@@ -491,7 +494,10 @@ fn match_p1_event(ev: &FaultEvent, upper_code: &str) -> Option<RebootCategory> {
 }
 
 fn match_p2_event(ev: &FaultEvent, upper_code: &str) -> Option<RebootCategory> {
-    if upper_code.contains("SYNC_FLOOD") || upper_code.contains("SYNCFLOOD") {
+    if upper_code == "CHIPSET_AMD_SYNC_FLOOD"
+        || upper_code.contains("SYNC_FLOOD")
+        || upper_code.contains("SYNCFLOOD")
+    {
         return Some(RebootCategory::SyncFlood);
     }
 
@@ -547,6 +553,7 @@ fn match_p3_event(ev: &FaultEvent, upper_code: &str) -> Option<RebootCategory> {
     }
 
     if upper_code == "WATCHDOG_CARDRESET"
+        || upper_code == "CHIPSET_WATCHDOG_RESET"
         || upper_code == "IPMI_RESTART_WATCHDOG"
         || upper_code.starts_with("IPMI_SEL_WATCHDOG")
         || (ev.subsystem == Subsystem::BmcIpmi && upper_code.contains("WATCHDOG"))
@@ -2093,5 +2100,180 @@ mod tests {
             .conflicts
             .iter()
             .any(|c| c == STALE_SHUTDOWN_CONFLICT));
+    }
+
+    #[test]
+    fn chipset_reset_codes_map_to_p1_p2_p3_and_graceful_never_overrides() {
+        use crate::chipset_reset::{
+            amd_chipset_reset_to_fault_events, decode_amd_fch_s5_reset_status,
+            decode_intel_gen_pmcon, intel_chipset_reset_to_fault_events,
+            CODE_CHIPSET_AMD_SYNC_FLOOD, CODE_CHIPSET_GRACEFUL_SHUTDOWN, CODE_CHIPSET_PWR_FLR,
+            CODE_CHIPSET_PWR_GOOD_FAIL, CODE_CHIPSET_THERMAL_TRIP, CODE_CHIPSET_WATCHDOG_RESET,
+        };
+
+        let run_single = |events: &[FaultEvent]| {
+            classify_incident(&ClassificationInput {
+                kind: IncidentKind::BootCollect,
+                events,
+                blackbox_frames: &[],
+                prev_boot_id: Some("boot-1"),
+                current_boot_id: "boot-2",
+                boot_changed: true,
+            })
+        };
+
+        // 1. CHIPSET_THERMAL_TRIP -> P1 ThermalTrip
+        let intel_tt = decode_intel_gen_pmcon(0, 1 << 18);
+        let tt_events = intel_chipset_reset_to_fault_events(
+            "0000:00:1f.0",
+            0x8086,
+            0x7A84,
+            &intel_tt,
+            None,
+            None,
+        );
+        assert_eq!(tt_events[0].code, CODE_CHIPSET_THERMAL_TRIP);
+        let out_tt = run_single(&tt_events);
+        assert_eq!(out_tt.verdict.priority, VerdictPriority::P1);
+        assert_eq!(out_tt.verdict.category, RebootCategory::ThermalTrip);
+
+        // 2. CHIPSET_PWR_FLR -> P1 PowerLoss
+        let intel_pf = decode_intel_gen_pmcon(0, 1 << 1);
+        let pf_events = intel_chipset_reset_to_fault_events(
+            "0000:00:1f.0",
+            0x8086,
+            0xA1C1,
+            &intel_pf,
+            None,
+            None,
+        );
+        assert_eq!(pf_events[0].code, CODE_CHIPSET_PWR_FLR);
+        let out_pf = run_single(&pf_events);
+        assert_eq!(out_pf.verdict.priority, VerdictPriority::P1);
+        assert_eq!(out_pf.verdict.category, RebootCategory::PowerLoss);
+
+        // 3. CHIPSET_PWR_GOOD_FAIL -> P1 PowerLoss
+        let amd_pg = decode_amd_fch_s5_reset_status(1 << 27);
+        let pg_events = amd_chipset_reset_to_fault_events(
+            "0000:00:14.0",
+            0x1022,
+            0x790B,
+            Some(&amd_pg),
+            None,
+            None,
+            "sysfs:s5_reset_status",
+        );
+        assert_eq!(pg_events[0].code, CODE_CHIPSET_PWR_GOOD_FAIL);
+        let out_pg = run_single(&pg_events);
+        assert_eq!(out_pg.verdict.priority, VerdictPriority::P1);
+        assert_eq!(out_pg.verdict.category, RebootCategory::PowerLoss);
+
+        // 4. CHIPSET_AMD_SYNC_FLOOD -> P2 SyncFlood
+        let amd_sf = decode_amd_fch_s5_reset_status(1 << 24);
+        let sf_events = amd_chipset_reset_to_fault_events(
+            "0000:00:14.0",
+            0x1022,
+            0x790B,
+            Some(&amd_sf),
+            None,
+            None,
+            "kmsg_log",
+        );
+        assert_eq!(sf_events[0].code, CODE_CHIPSET_AMD_SYNC_FLOOD);
+        let out_sf = run_single(&sf_events);
+        assert_eq!(out_sf.verdict.priority, VerdictPriority::P2);
+        assert_eq!(out_sf.verdict.category, RebootCategory::SyncFlood);
+
+        // 5. CHIPSET_WATCHDOG_RESET -> P3 WatchdogTimeout
+        let amd_wdt = decode_amd_fch_s5_reset_status(1 << 21);
+        let wdt_events = amd_chipset_reset_to_fault_events(
+            "0000:00:14.0",
+            0x1022,
+            0x790B,
+            Some(&amd_wdt),
+            None,
+            None,
+            "sysfs:s5_reset_status",
+        );
+        assert_eq!(wdt_events[0].code, CODE_CHIPSET_WATCHDOG_RESET);
+        let out_wdt = run_single(&wdt_events);
+        assert_eq!(out_wdt.verdict.priority, VerdictPriority::P3);
+        assert_eq!(out_wdt.verdict.category, RebootCategory::WatchdogTimeout);
+
+        // 6. CHIPSET_GRACEFUL_SHUTDOWN alone -> NEVER P0; stays P4 supporting secondary evidence
+        let amd_clean = decode_amd_fch_s5_reset_status(1 << 18);
+        let clean_events = amd_chipset_reset_to_fault_events(
+            "0000:00:14.0",
+            0x1022,
+            0x790B,
+            Some(&amd_clean),
+            None,
+            None,
+            "sysfs:s5_reset_status",
+        );
+        assert_eq!(clean_events.len(), 1);
+        assert_eq!(clean_events[0].code, CODE_CHIPSET_GRACEFUL_SHUTDOWN);
+        let out_clean = run_single(&clean_events);
+        assert_eq!(out_clean.verdict.priority, VerdictPriority::P4);
+        assert_eq!(out_clean.verdict.category, RebootCategory::SilentHardReset);
+        assert!(out_clean
+            .verdict
+            .secondary_evidence_ids
+            .contains(&clean_events[0].event_id));
+        assert!(out_clean
+            .silent_reset_summary
+            .as_ref()
+            .expect("P4 summary")
+            .precursor_soft_errors_5m
+            .is_empty());
+
+        // 7. CHIPSET_GRACEFUL_SHUTDOWN alongside P1/P2/P3 NEVER overrides them and causes no conflict
+        for (fault_evs, expected_prio, expected_cat) in [
+            (&pf_events, VerdictPriority::P1, RebootCategory::PowerLoss),
+            (&sf_events, VerdictPriority::P2, RebootCategory::SyncFlood),
+            (
+                &wdt_events,
+                VerdictPriority::P3,
+                RebootCategory::WatchdogTimeout,
+            ),
+        ] {
+            let mut combined = clean_events.clone();
+            combined.extend(fault_evs.iter().cloned());
+            let out = run_single(&combined);
+            assert_eq!(out.verdict.priority, expected_prio);
+            assert_eq!(out.verdict.category, expected_cat);
+            assert!(out.verdict.conflicts.is_empty());
+            assert!(out
+                .verdict
+                .secondary_evidence_ids
+                .contains(&clean_events[0].event_id));
+        }
+
+        // 8. Watchdog-only CHIPSET_WATCHDOG_RESET + WATCHDOG_CARDRESET stay Confidence::Medium
+        //    (same sysfs watchdog source), while AMD S5_RESET_STATUS + WATCHDOG_CARDRESET -> High.
+        let mut wd_sysfs_ev = FaultEvent::new(
+            "watchdog-cardreset-watchdog0",
+            Subsystem::Watchdog,
+            Severity::Error,
+            "WATCHDOG_CARDRESET",
+            "Watchdog watchdog0 reported WDIOF_CARDRESET",
+        );
+        wd_sysfs_ev.details = json!({"source": "watchdog"});
+
+        let intel_wdt_only = intel_chipset_reset_to_fault_events(
+            "0000:00:1f.0",
+            0x8086,
+            0x7A84,
+            &decode_intel_gen_pmcon(0, 0),
+            Some("iTCO_wdt"),
+            Some(0x20),
+        );
+        let out_same_src = run_single(&[wd_sysfs_ev.clone(), intel_wdt_only[0].clone()]);
+        assert_eq!(out_same_src.verdict.priority, VerdictPriority::P3);
+        assert_eq!(out_same_src.verdict.confidence, Confidence::Medium);
+
+        let out_two_src = run_single(&[wd_sysfs_ev, wdt_events[0].clone()]);
+        assert_eq!(out_two_src.verdict.priority, VerdictPriority::P3);
+        assert_eq!(out_two_src.verdict.confidence, Confidence::High);
     }
 }

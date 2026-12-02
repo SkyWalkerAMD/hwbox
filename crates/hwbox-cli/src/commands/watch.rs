@@ -36,7 +36,7 @@ use hwbox_proto::report::{
 use serde_json::json;
 
 use crate::blackbox::ring::RingBuffer;
-use crate::blackbox::udp::UdpMirror;
+use crate::blackbox::udp::{RemoteUdpForwarder, UdpMirror};
 use crate::commands::collect::{
     collect_block_samples, collect_edac_samples, collect_nvme_and_block, collect_pcie_samples,
     read_boot_id, read_host_summary, read_smbios_dimms,
@@ -123,6 +123,7 @@ struct WatchSession {
     ring_path: PathBuf,
     ring: RingBuffer,
     mirror: Option<UdpMirror>,
+    remote_udp: Option<RemoteUdpForwarder>,
     store: IncidentStore,
     tm: TelemetryManager,
     edac_state: EdacMonitorState,
@@ -158,6 +159,17 @@ impl WatchSession {
         let tm = TelemetryManager::new(cfg, clock.clone());
         let boot_id = read_boot_id(sysfs, clock.as_ref());
         let host = read_host_summary(sysfs);
+        let mut remote_udp = if cfg.remote_udp.enabled {
+            match RemoteUdpForwarder::new(&cfg.remote_udp, &host.hostname) {
+                Ok(fwd) => Some(fwd),
+                Err(e) => {
+                    eprintln!("warning: remote_udp disabled: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let dimms = read_smbios_dimms(sysfs);
         let nvme_bdfs = discover_nvme_bdfs(sysfs);
 
@@ -179,12 +191,18 @@ impl WatchSession {
             MARKER_WATCH_START,
             "watch_start",
         );
-        emit_frame(&mut ring, mirror.as_ref(), &start_frame)?;
+        emit_frame(
+            &mut ring,
+            mirror.as_ref(),
+            remote_udp.as_mut(),
+            &start_frame,
+        )?;
 
         Ok(Self {
             ring_path,
             ring,
             mirror,
+            remote_udp,
             store,
             tm,
             edac_state: EdacMonitorState::default(),
@@ -329,8 +347,13 @@ impl WatchSession {
             self.last_nvme_check_ns = Some(mono_ns);
         }
 
-        // Write sampled telemetry frame to blackbox ring + optional UDP mirror.
-        emit_frame(&mut self.ring, self.mirror.as_ref(), &frame)?;
+        // Write sampled telemetry frame to blackbox ring + optional UDP mirror / remote_udp.
+        emit_frame(
+            &mut self.ring,
+            self.mirror.as_ref(),
+            self.remote_udp.as_mut(),
+            &frame,
+        )?;
 
         // Check for immediate runtime fault pulse & immutable incident freeze.
         let trigger_code = tick_events
@@ -347,7 +370,12 @@ impl WatchSession {
                 &trigger_code,
             );
             pulse.frame_type = FRAME_TYPE_FAULT_PULSE;
-            emit_frame(&mut self.ring, self.mirror.as_ref(), &pulse)?;
+            emit_frame(
+                &mut self.ring,
+                self.mirror.as_ref(),
+                self.remote_udp.as_mut(),
+                &pulse,
+            )?;
 
             let recent_frames = RingBuffer::read_valid_frames(&self.ring_path).unwrap_or_default();
             let correlations = build_correlations(&tick_events, &self.dimms);
@@ -411,7 +439,12 @@ impl WatchSession {
             marker_code,
             detail,
         );
-        emit_frame(&mut self.ring, self.mirror.as_ref(), &stop_frame)
+        emit_frame(
+            &mut self.ring,
+            self.mirror.as_ref(),
+            self.remote_udp.as_mut(),
+            &stop_frame,
+        )
     }
 }
 
@@ -466,11 +499,15 @@ fn is_runtime_fault_trigger(ev: &FaultEvent) -> bool {
 fn emit_frame(
     ring: &mut RingBuffer,
     mirror: Option<&UdpMirror>,
+    remote_udp: Option<&mut RemoteUdpForwarder>,
     frame: &IngestFrameV1,
 ) -> Result<(), String> {
     ring.write_frame(frame)?;
     if let Some(m) = mirror {
         let _ = m.send_frame(frame);
+    }
+    if let Some(fwd) = remote_udp {
+        let _ = fwd.maybe_send_frame(frame);
     }
     Ok(())
 }
@@ -804,6 +841,210 @@ mod tests {
             .expect("load frozen runtime incident");
         assert_eq!(inc.kind, IncidentKind::RuntimeFault);
         assert!(inc.events.iter().any(|e| e.code == "BLOCK_IOERR_INCREMENT"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn watch_remote_udp_forwards_signed_packets_respects_decimation_and_prioritizes_faults() {
+        use crate::config::RemoteUdpConfig;
+        use hwbox_proto::udp::HwboxUdpPacketV1;
+        use std::net::UdpSocket;
+
+        let base = temp_dir("remote-udp-watch");
+        let sysroot = base.join("sysroot");
+        let state_dir = base.join("state");
+        write_fixture(
+            &sysroot,
+            "proc/sys/kernel/random/boot_id",
+            b"cccccccc-1111-2222-3333-444444444444\n",
+        );
+        write_fixture(&sysroot, "proc/sys/kernel/hostname", b"node-sim-01\n");
+        write_fixture(&sysroot, "sys/block/sda/removable", b"0\n");
+        write_fixture(&sysroot, "sys/block/sda/size", b"1000000\n");
+        write_fixture(&sysroot, "sys/block/sda/device/type", b"0\n");
+        write_fixture(&sysroot, "sys/block/sda/device/ioerr_cnt", b"0x1\n");
+
+        let psk = b"watch-remote-udp-secret-key-0123456789";
+        let psk_path = base.join("watch.psk");
+        fs::write(&psk_path, psk).expect("write psk");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&psk_path, fs::Permissions::from_mode(0o600)).expect("chmod 600");
+        }
+
+        let rx = UdpSocket::bind("127.0.0.1:0").expect("bind loopback rx");
+        rx.set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("set read timeout");
+        let rx_addr = rx.local_addr().expect("rx addr").to_string();
+
+        let cfg = HwboxConfig {
+            state_dir: state_dir.clone(),
+            providers_dirs: Vec::new(),
+            ring_size_bytes: 8192,
+            enable_turbostat: false,
+            enable_sensors: false,
+            remote_udp: RemoteUdpConfig {
+                enabled: true,
+                targets: vec![rx_addr],
+                psk_file: Some(psk_path),
+                hostname_override: Some("node-sim-01".to_string()),
+                send_every_n_frames: 3,
+            },
+            ..HwboxConfig::default()
+        };
+
+        let sysfs = RealSysfs::with_root(&sysroot);
+        let mock_clock = Arc::new(MockClock::from_secs(1_700_000_000, 10));
+        // Start emits MARKER_WATCH_START -> sent immediately (#1)
+        let mut session = WatchSession::start(&cfg, &sysfs, mock_clock.clone()).expect("start");
+
+        // Tick 1: telemetry idx=0 -> sent (#2)
+        session
+            .step_tick(&sysfs, mock_clock.as_ref(), false)
+            .expect("tick 1");
+
+        // Tick 2: telemetry idx=1 -> skipped, BUT sda ioerr_cnt increments -> FAULT_PULSE sent immediately (#3)
+        mock_clock.advance_secs(1);
+        write_fixture(&sysroot, "sys/block/sda/device/ioerr_cnt", b"0x5\n");
+        session
+            .step_tick(&sysfs, mock_clock.as_ref(), false)
+            .expect("tick 2");
+
+        // Tick 3: telemetry idx=2 -> skipped
+        mock_clock.advance_secs(1);
+        session
+            .step_tick(&sysfs, mock_clock.as_ref(), false)
+            .expect("tick 3");
+
+        // Tick 4: telemetry idx=3 -> sent (#4)
+        mock_clock.advance_secs(1);
+        session
+            .step_tick(&sysfs, mock_clock.as_ref(), false)
+            .expect("tick 4");
+
+        // Stop marker -> sent immediately (#5)
+        mock_clock.advance_secs(1);
+        session
+            .emit_stop_marker(&sysfs, mock_clock.as_ref())
+            .expect("stop marker");
+
+        let mut received = Vec::new();
+        let mut buf = [0u8; 512];
+        for _ in 0..5 {
+            let (n, _) = rx.recv_from(&mut buf).expect("recv packet");
+            let pkt = HwboxUdpPacketV1::decode(&buf[..n], Some(psk), true).expect("decode signed");
+            assert_eq!(pkt.hostname, "node-sim-01");
+            assert!(pkt.is_authenticated());
+            received.push((pkt.frame.frame_type, pkt.frame.marker_code));
+        }
+        assert_eq!(
+            received,
+            vec![
+                (FRAME_TYPE_MARKER, MARKER_WATCH_START),
+                (FRAME_TYPE_TELEMETRY, 0),
+                (FRAME_TYPE_FAULT_PULSE, MARKER_RUNTIME_FAULT),
+                (FRAME_TYPE_TELEMETRY, 0),
+                (FRAME_TYPE_MARKER, MARKER_SERVICE_STOP),
+            ]
+        );
+        // No extra packets buffered
+        rx.set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("short timeout");
+        assert!(rx.recv_from(&mut buf).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn watch_remote_udp_unreachable_or_bad_psk_never_fails_watch() {
+        use crate::config::RemoteUdpConfig;
+        use std::net::UdpSocket;
+
+        let base = temp_dir("remote-udp-resilience");
+        let sysroot = base.join("sysroot");
+        write_fixture(
+            &sysroot,
+            "proc/sys/kernel/random/boot_id",
+            b"dddddddd-1111-2222-3333-444444444444\n",
+        );
+        write_fixture(&sysroot, "proc/sys/kernel/hostname", b"node-sim-01\n");
+        let sysfs = RealSysfs::with_root(&sysroot);
+
+        // Case 1: RFC 5737 unreachable + unresolvable target never fails local ring recording
+        let state1 = base.join("state1");
+        let cfg1 = HwboxConfig {
+            state_dir: state1.clone(),
+            providers_dirs: Vec::new(),
+            ring_size_bytes: 4096,
+            enable_turbostat: false,
+            enable_sensors: false,
+            remote_udp: RemoteUdpConfig {
+                enabled: true,
+                targets: vec![
+                    "192.0.2.10:51400".to_string(),
+                    "nonexistent.invalid:99999".to_string(),
+                ],
+                psk_file: None,
+                hostname_override: None,
+                send_every_n_frames: 1,
+            },
+            ..HwboxConfig::default()
+        };
+        let clock1: Arc<dyn Clock> = Arc::new(MockClock::from_secs(1_700_000_000, 10));
+        run_watch_with(
+            &cfg1,
+            &sysfs,
+            clock1,
+            Arc::new(AtomicBool::new(false)),
+            true,
+        )
+        .expect("watch must succeed even with unreachable targets");
+        let frames1 =
+            RingBuffer::read_valid_frames(&state1.join("blackbox.ring")).expect("read ring1");
+        assert_eq!(frames1.len(), 2);
+
+        // Case 2: Invalid/missing PSK file disables forwarding (sends 0 unsigned packets) without failing watch
+        let rx = UdpSocket::bind("127.0.0.1:0").expect("bind rx");
+        rx.set_read_timeout(Some(Duration::from_millis(80)))
+            .expect("timeout");
+        let rx_addr = rx.local_addr().expect("addr").to_string();
+
+        let state2 = base.join("state2");
+        let cfg2 = HwboxConfig {
+            state_dir: state2.clone(),
+            providers_dirs: Vec::new(),
+            ring_size_bytes: 4096,
+            enable_turbostat: false,
+            enable_sensors: false,
+            remote_udp: RemoteUdpConfig {
+                enabled: true,
+                targets: vec![rx_addr],
+                psk_file: Some(base.join("does-not-exist.psk")),
+                hostname_override: Some("node-sim-01".to_string()),
+                send_every_n_frames: 1,
+            },
+            ..HwboxConfig::default()
+        };
+        let clock2: Arc<dyn Clock> = Arc::new(MockClock::from_secs(1_700_000_000, 10));
+        run_watch_with(
+            &cfg2,
+            &sysfs,
+            clock2,
+            Arc::new(AtomicBool::new(false)),
+            true,
+        )
+        .expect("watch must succeed locally when PSK is invalid");
+        let frames2 =
+            RingBuffer::read_valid_frames(&state2.join("blackbox.ring")).expect("read ring2");
+        assert_eq!(frames2.len(), 2);
+
+        let mut buf = [0u8; 512];
+        assert!(
+            rx.recv_from(&mut buf).is_err(),
+            "watch must never downgrade to unsigned packets when psk_file fails to load"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

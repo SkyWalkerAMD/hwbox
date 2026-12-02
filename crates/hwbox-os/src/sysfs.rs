@@ -146,6 +146,30 @@ impl SysfsAccess for RealSysfs {
         Ok(buf)
     }
 
+    fn read_bytes_bounded(&self, rel_path: &str, max_bytes: usize) -> Result<Vec<u8>, OsError> {
+        let capped = max_bytes.min(MAX_SYSFS_READ_BYTES);
+        let full_path = self.resolve_path(rel_path)?;
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+        }
+
+        let file = opts
+            .open(&full_path)
+            .map_err(|e| map_io_error(rel_path, e))?;
+
+        let mut buf = Vec::with_capacity(capped.min(4096));
+        file.take(capped as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| map_io_error(rel_path, e))?;
+
+        Ok(buf)
+    }
+
     fn list_dir(&self, rel_path: &str) -> Result<Vec<String>, OsError> {
         let full_path = self.resolve_path(rel_path)?;
         let iter = fs::read_dir(&full_path).map_err(|e| map_io_error(rel_path, e))?;
@@ -192,6 +216,58 @@ pub fn read_pcie_parent_max_link_width(sysfs: &dyn SysfsAccess, parent_entry: &s
     } else {
         Some(w)
     }
+}
+
+/// Read-only metadata for a `/sys/class/watchdog/watchdog*` device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchdogDeviceInfo {
+    pub name: String,
+    pub identity: String,
+    pub bootstatus: Option<u32>,
+}
+
+fn parse_u32_dec_or_hex(text: &str) -> Option<u32> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        trimmed.parse::<u32>().ok()
+    }
+}
+
+/// Probe `sys/class/watchdog/watchdog*` devices for `identity` and optional `bootstatus`
+/// (supporting decimal and `0x`/`0X` hexadecimal values).
+pub fn probe_watchdog_devices(sysfs: &dyn SysfsAccess) -> Vec<WatchdogDeviceInfo> {
+    let Ok(entries) = sysfs.list_dir("sys/class/watchdog") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        if !entry.starts_with("watchdog") {
+            continue;
+        }
+        let identity = sysfs
+            .read_to_string(&format!("sys/class/watchdog/{entry}/identity"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let bootstatus = sysfs
+            .read_to_string(&format!("sys/class/watchdog/{entry}/bootstatus"))
+            .ok()
+            .and_then(|s| parse_u32_dec_or_hex(&s));
+        out.push(WatchdogDeviceInfo {
+            name: entry,
+            identity,
+            bootstatus,
+        });
+    }
+    out
 }
 
 #[cfg(test)]
@@ -321,6 +397,52 @@ mod tests {
         assert_eq!(
             read_pcie_parent_max_link_width(&sysfs, "0000_00_99.0"),
             None
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_bytes_bounded_caps_pci_config_and_probes_watchdog_devices() {
+        let dir = temp_root("bounded-wdt");
+        let pci_dir = dir.join("sys/bus/pci/devices/0000_00_1f.0");
+        fs::create_dir_all(&pci_dir).unwrap();
+        let mut cfg_4k = vec![0xAAu8; 4096];
+        cfg_4k[0xA4] = 0x55;
+        fs::write(pci_dir.join("config"), &cfg_4k).unwrap();
+
+        let wdt0 = dir.join("sys/class/watchdog/watchdog0");
+        fs::create_dir_all(&wdt0).unwrap();
+        fs::write(wdt0.join("identity"), "iTCO_wdt\n").unwrap();
+        fs::write(wdt0.join("bootstatus"), "32\n").unwrap();
+
+        let wdt1 = dir.join("sys/class/watchdog/watchdog1");
+        fs::create_dir_all(&wdt1).unwrap();
+        fs::write(wdt1.join("identity"), "sp5100_tco\n").unwrap();
+        fs::write(wdt1.join("bootstatus"), "0x20\n").unwrap();
+
+        let sysfs = RealSysfs::with_root(&dir);
+        let bounded = sysfs
+            .read_bytes_bounded("sys/bus/pci/devices/0000_00_1f.0/config", 256)
+            .expect("bounded read");
+        assert_eq!(bounded.len(), 256);
+        assert_eq!(bounded[0xA4], 0x55);
+
+        let wdts = probe_watchdog_devices(&sysfs);
+        assert_eq!(
+            wdts,
+            vec![
+                WatchdogDeviceInfo {
+                    name: "watchdog0".to_string(),
+                    identity: "iTCO_wdt".to_string(),
+                    bootstatus: Some(32),
+                },
+                WatchdogDeviceInfo {
+                    name: "watchdog1".to_string(),
+                    identity: "sp5100_tco".to_string(),
+                    bootstatus: Some(0x20),
+                },
+            ]
         );
 
         let _ = fs::remove_dir_all(&dir);

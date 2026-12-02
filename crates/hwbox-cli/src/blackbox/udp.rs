@@ -9,13 +9,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use hwbox_proto::ingest::{IngestFrameV1, FRAME_SIZE};
+use hwbox_proto::ingest::{IngestFrameV1, FRAME_SIZE, FRAME_TYPE_FAULT_PULSE, FRAME_TYPE_MARKER};
+use hwbox_proto::udp::{sanitize_remote_hostname, HwboxUdpPacketV1, UDP_PACKET_SIZE};
 use serde::{Deserialize, Serialize};
 
 use crate::blackbox::ring::RingBuffer;
+use crate::config::{load_psk_file, RemoteUdpConfig, MAX_REMOTE_UDP_TARGETS};
 
 /// Hard upper bound on distinct source-IP ring files created by a single `run_receiver`
 /// instance so spoofed/flooding UDP sources cannot cause unbounded disk allocation.
+#[allow(dead_code)]
 pub const MAX_RECEIVER_SOURCES: usize = 64;
 
 /// Non-blocking fire-and-forget UDP mirror for `IngestFrameV1` frames.
@@ -58,7 +61,160 @@ impl UdpMirror {
     }
 }
 
+/// Non-blocking multi-target UDP blackbox forwarder emitting 364-byte `HwboxUdpPacketV1`
+/// packets with optional HMAC-SHA256 authentication and telemetry frame decimation.
+#[derive(Debug)]
+pub struct RemoteUdpForwarder {
+    v4_socket: Option<UdpSocket>,
+    v6_socket: Option<UdpSocket>,
+    targets: Vec<SocketAddr>,
+    hostname: String,
+    psk: Option<Vec<u8>>,
+    send_every_n_frames: u32,
+    telemetry_counter: u64,
+}
+
+impl RemoteUdpForwarder {
+    /// Build a non-blocking remote UDP forwarder from validated `[remote_udp]` config.
+    ///
+    /// - Validates hostname (`hostname_override` or `fallback_hostname`) via
+    ///   `sanitize_remote_hostname`.
+    /// - If `cfg.psk_file` is configured and fails to load, returns `Err` immediately so
+    ///   callers disable forwarding rather than silently falling back to unsigned packets.
+    /// - Caps targets at `MAX_REMOTE_UDP_TARGETS` (4) and skips unresolvable targets with
+    ///   a stderr warning.
+    pub fn new(cfg: &RemoteUdpConfig, fallback_hostname: &str) -> Result<Self, String> {
+        let raw_hostname = cfg
+            .hostname_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| fallback_hostname.trim());
+        let hostname = sanitize_remote_hostname(raw_hostname)
+            .map_err(|e| format!("invalid remote_udp hostname '{raw_hostname}': {e}"))?;
+
+        let psk = match cfg.psk_file.as_deref() {
+            Some(path) => Some(load_psk_file(path)?),
+            None => None,
+        };
+
+        if cfg.targets.len() > MAX_REMOTE_UDP_TARGETS {
+            eprintln!(
+                "warning: remote_udp.targets has {} entries; capping to maximum {}",
+                cfg.targets.len(),
+                MAX_REMOTE_UDP_TARGETS
+            );
+        }
+
+        let mut targets = Vec::new();
+        for raw_target in cfg.targets.iter().take(MAX_REMOTE_UDP_TARGETS) {
+            let trimmed = raw_target.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match trimmed.to_socket_addrs() {
+                Ok(mut addrs) => {
+                    if let Some(addr) = addrs.next() {
+                        targets.push(addr);
+                    } else {
+                        eprintln!(
+                            "warning: remote_udp target '{trimmed}' resolved to no addresses; skipping"
+                        );
+                    }
+                }
+                Err(e) => {
+                    eprintln!(
+                        "warning: failed to resolve remote_udp target '{trimmed}': {e}; skipping"
+                    );
+                }
+            }
+        }
+
+        if targets.is_empty() {
+            return Err("remote_udp enabled but no resolvable targets configured".to_string());
+        }
+
+        let need_v4 = targets.iter().any(SocketAddr::is_ipv4);
+        let need_v6 = targets.iter().any(SocketAddr::is_ipv6);
+
+        let v4_socket = if need_v4 {
+            let sock = UdpSocket::bind("0.0.0.0:0")
+                .map_err(|e| format!("failed to bind remote_udp IPv4 socket: {e}"))?;
+            sock.set_nonblocking(true)
+                .map_err(|e| format!("failed to set remote_udp IPv4 socket non-blocking: {e}"))?;
+            Some(sock)
+        } else {
+            None
+        };
+
+        let v6_socket = if need_v6 {
+            let sock = UdpSocket::bind("[::]:0")
+                .map_err(|e| format!("failed to bind remote_udp IPv6 socket: {e}"))?;
+            sock.set_nonblocking(true)
+                .map_err(|e| format!("failed to set remote_udp IPv6 socket non-blocking: {e}"))?;
+            Some(sock)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            v4_socket,
+            v6_socket,
+            targets,
+            hostname,
+            psk,
+            send_every_n_frames: cfg.send_every_n_frames.max(1),
+            telemetry_counter: 0,
+        })
+    }
+
+    /// Forward `frame` as a 364-byte `HwboxUdpPacketV1` to all configured targets without
+    /// blocking. Always sends `FRAME_TYPE_FAULT_PULSE` and `FRAME_TYPE_MARKER` immediately;
+    /// telemetry frames follow `send_every_n_frames` decimation.
+    ///
+    /// Returns the number of target datagrams successfully submitted to the kernel.
+    pub fn maybe_send_frame(&mut self, frame: &IngestFrameV1) -> usize {
+        let is_immediate =
+            frame.frame_type == FRAME_TYPE_FAULT_PULSE || frame.frame_type == FRAME_TYPE_MARKER;
+        if !is_immediate {
+            let step = u64::from(self.send_every_n_frames.max(1));
+            let idx = self.telemetry_counter;
+            self.telemetry_counter = self.telemetry_counter.wrapping_add(1);
+            if idx % step != 0 {
+                return 0;
+            }
+        }
+
+        let Ok(pkt) = HwboxUdpPacketV1::new(&self.hostname, frame.clone()) else {
+            return 0;
+        };
+        let Ok(encoded) = pkt.encode(self.psk.as_deref()) else {
+            return 0;
+        };
+
+        let mut sent = 0usize;
+        for &addr in &self.targets {
+            let sock_opt = match addr {
+                SocketAddr::V4(_) => self.v4_socket.as_ref(),
+                SocketAddr::V6(_) => self.v6_socket.as_ref(),
+            };
+            if let Some(sock) = sock_opt {
+                if matches!(sock.send_to(&encoded, addr), Ok(n) if n == UDP_PACKET_SIZE) {
+                    sent += 1;
+                }
+            }
+        }
+        sent
+    }
+
+    #[cfg(test)]
+    pub fn target_count(&self) -> usize {
+        self.targets.len()
+    }
+}
+
 /// Summary statistics returned by `run_receiver`.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReceiverStats {
     pub received: u64,
@@ -68,6 +224,7 @@ pub struct ReceiverStats {
     pub sources: usize,
 }
 
+#[allow(dead_code)]
 struct SourceState {
     ring: RingBuffer,
     last_seq: Option<u64>,
@@ -75,6 +232,7 @@ struct SourceState {
 
 /// Bind a UDP socket on `bind_addr` and archive valid incoming `IngestFrameV1`
 /// frames into per-source-IP ring files under `out_dir/<sanitized_ip>/blackbox.ring`.
+#[allow(dead_code)]
 pub fn run_receiver(
     bind_addr: &str,
     out_dir: &Path,
@@ -89,6 +247,7 @@ pub fn run_receiver(
 
 /// Run the receiver loop on an already-bound `UdpSocket`, capping distinct
 /// source-IP ring files at `MAX_RECEIVER_SOURCES`.
+#[allow(dead_code)]
 pub fn run_receiver_on_socket(
     socket: UdpSocket,
     out_dir: &Path,
@@ -106,6 +265,7 @@ pub fn run_receiver_on_socket(
     )
 }
 
+#[allow(dead_code)]
 fn run_receiver_on_socket_with_limit(
     socket: UdpSocket,
     out_dir: &Path,
@@ -341,5 +501,93 @@ mod tests {
         assert_eq!(MAX_RECEIVER_SOURCES, 64);
 
         let _ = fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn remote_udp_forwarder_caps_targets_decimates_and_sends_faults_immediately() {
+        let dir = temp_out_dir("fwd");
+        let psk_path = dir.join("udp.psk");
+        let psk = b"remote-udp-secret-key-0123456789";
+        fs::write(&psk_path, psk).expect("write psk");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&psk_path, fs::Permissions::from_mode(0o600)).expect("chmod 600");
+        }
+
+        let rx = UdpSocket::bind("127.0.0.1:0").expect("bind rx");
+        rx.set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("timeout");
+        let rx_addr = rx.local_addr().expect("addr").to_string();
+
+        // Provide 6 targets -> capped at MAX_REMOTE_UDP_TARGETS (4)
+        let cfg = RemoteUdpConfig {
+            enabled: true,
+            targets: vec![
+                rx_addr.clone(),
+                "192.0.2.10:51400".to_string(),
+                "192.0.2.11:51400".to_string(),
+                "192.0.2.12:51400".to_string(),
+                "192.0.2.13:51400".to_string(),
+                "192.0.2.14:51400".to_string(),
+            ],
+            psk_file: Some(psk_path),
+            hostname_override: Some("node-sim-01".to_string()),
+            send_every_n_frames: 3,
+        };
+
+        let mut fwd = RemoteUdpForwarder::new(&cfg, "fallback-host").expect("init forwarder");
+        assert_eq!(fwd.target_count(), MAX_REMOTE_UDP_TARGETS);
+
+        // Telemetry seq=1 (idx 0 -> sent), seq=2 (idx 1 -> skipped), seq=3 (idx 2 -> skipped), seq=4 (idx 3 -> sent)
+        assert_eq!(fwd.maybe_send_frame(&make_frame(1)), 4);
+        assert_eq!(fwd.maybe_send_frame(&make_frame(2)), 0);
+        // Marker and FAULT_PULSE sent immediately regardless of decimation counter
+        let marker = IngestFrameV1::new_marker(
+            10,
+            "11111111-2222-3333-4444-555555555555",
+            10_000_000_000,
+            1_700_000_010_000_000_000,
+            hwbox_proto::ingest::MARKER_WATCH_START,
+            "watch_start",
+        );
+        assert_eq!(fwd.maybe_send_frame(&marker), 4);
+        let mut pulse = IngestFrameV1::new_marker(
+            11,
+            "11111111-2222-3333-4444-555555555555",
+            11_000_000_000,
+            1_700_000_011_000_000_000,
+            hwbox_proto::ingest::MARKER_RUNTIME_FAULT,
+            "EDAC_CE_STORM",
+        );
+        pulse.frame_type = FRAME_TYPE_FAULT_PULSE;
+        assert_eq!(fwd.maybe_send_frame(&pulse), 4);
+
+        assert_eq!(fwd.maybe_send_frame(&make_frame(3)), 0);
+        assert_eq!(fwd.maybe_send_frame(&make_frame(4)), 4);
+
+        // Verify all 4 packets received on loopback socket verify with PSK
+        let mut received_seqs = Vec::new();
+        let mut buf = [0u8; 512];
+        for _ in 0..4 {
+            let (n, _) = rx.recv_from(&mut buf).expect("recv forwarded pkt");
+            let pkt = HwboxUdpPacketV1::decode(&buf[..n], Some(psk), true).expect("decode signed");
+            assert_eq!(pkt.hostname, "node-sim-01");
+            assert!(pkt.is_authenticated());
+            received_seqs.push(pkt.frame.seq);
+        }
+        assert_eq!(received_seqs, vec![1, 10, 11, 4]);
+
+        // Bad PSK file must fail constructor rather than falling back to unsigned
+        let bad_cfg = RemoteUdpConfig {
+            enabled: true,
+            targets: vec![rx_addr],
+            psk_file: Some(dir.join("missing.psk")),
+            hostname_override: Some("node-sim-01".to_string()),
+            send_every_n_frames: 1,
+        };
+        assert!(RemoteUdpForwarder::new(&bad_cfg, "node-sim-01").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -61,7 +61,12 @@ This document describes the internal architecture, memory-safety boundary, read-
 
 - **No `/dev/mem` and no `/dev/port`**: `hwbox` never opens or maps `/dev/mem` or `/dev/port`, even when running as `root`.
   - **ACPI BERT**: Reads `/sys/firmware/acpi/tables/BERT` and `/sys/firmware/acpi/tables/data/BERT` exposed by Linux 4.10+. If `BERT` exists without `data/BERT` (older kernels), the collector marks `bert_data_unavailable_old_kernel` instead of falling back to physical memory reads.
-  - **Chipset Reset Registers**: Before probing PCI config space, `probe_chipset_reset` inspects `/sys/kernel/security/lockdown`. If the active token is `[integrity]` or `[confidentiality]` (typically active under UEFI Secure Boot), probing immediately returns `SkippedLockdown` without touching any device register. When unlocked (`[none]`), only a strict read-only whitelist of PCI configuration space (`sys/bus/pci/devices/<bdf>/config`) is inspected; platforms requiring MMIO or port I/O return `SkippedRequiresKernelInterface`.
+  - **Chipset Reset Registers (Intel PCH & AMD FCH Read-Only Whitelist, v0.2.0+)**:
+    - Before probing any device, `probe_chipset_reset_with_logs` checks `/sys/kernel/security/lockdown`. Under `[integrity]` or `[confidentiality]` (UEFI Secure Boot), probing immediately returns `SkippedLockdown`.
+    - Non-whitelisted PCI devices **never** have their `config` file opened.
+    - **Intel PCH Whitelist (`0x8086`, LPC/ISA `0x0601xx` or PMC `0x0C80xx`)**: Covers C610/X99 Wellsburg (`0x8D40..=0x8D5F`), C620 Lewisburg (`0xA1C0..=0xA1DF`, `0xA1A1`), C741 Emmitsburg / Eagle Stream (`0x1BC0..=0x1BDF`, `0x1B81`, `0x1BA1`), Birch Stream (`0xE400..=0xE41F`, `0xE421`), 500-series (`0x4380..=0x439F`, `0x43A1`), 600-series (`0x7A80..=0x7A9F`, `0x7AA1`, `0x5180..=0x519F`, `0x51A1`), 700-series / W790 (`0x7A00..=0x7A1F`, `0x7A21`, `0x7A84`), and 800-series / W890 (`0xAE00..=0xAE1F`, `0xAE21`, `0x7F00..=0x7F1F`, `0x7F21`). Reads strictly at most `256` bytes (`read_bytes_bounded`, `O_CLOEXEC | O_NOFOLLOW`) from `sys/bus/pci/devices/<bdf>/config` (`GEN_PMCON_A` at `0xA0..0xA4`, `GEN_PMCON_B` at `0xA4..0xA8`, rejecting `0xFFFF_FFFF`), cross-checks `iTCO_wdt` `bootstatus`, and degrades cleanly to `PermissionDenied` when non-root.
+    - **AMD FCH Whitelist (`0x1022`: `0x790B`, `0x790E`, `0x780B`, `0x780E`)**: Aggregates exclusively safe read-only sources (zero raw physical memory or legacy I/O port access): (a) read-only `s5_reset_status` sysfs attributes if exposed by kernel/platform drivers, (b) `sp5100_tco` watchdog `bootstatus`, and (c) `S5_RESET_STATUS=0x...` / `PMxC0=0x...` / `SyncFlood` entries from kernel logs. If none are exposed on an MMIO-only platform, returns `SkippedRequiresKernelInterface` cleanly.
+    - **Classifier Linkage**: `CHIPSET_THERMAL_TRIP` -> `P1 ThermalTrip`; `CHIPSET_PWR_FLR` / `CHIPSET_PWR_GOOD_FAIL` -> `P1 PowerLoss`; `CHIPSET_AMD_SYNC_FLOOD` -> `P2 SyncFlood`; `CHIPSET_WATCHDOG_RESET` -> `P3 WatchdogTimeout`; `CHIPSET_GRACEFUL_SHUTDOWN` (`Severity::Info`) stays supporting evidence only and never overrides P1/P2/P3.
 - **Non-destructive IPMI (`/dev/ipmi0`)**:
   - Immediately after `open("/dev/ipmi0", O_RDWR | O_CLOEXEC)`, `hwbox` issues `IPMICTL_SET_GETS_EVENTS_CMD` with value `0`. If that `ioctl` fails, the file descriptor is closed immediately and no commands are sent. This prevents `hwbox` from consuming asynchronous BMC events intended for `ipmievd` or other monitoring daemons.
   - Only 6 read-only NetFn/Cmd pairs are whitelisted:
@@ -131,12 +136,19 @@ BMC RTC clocks frequently drift from host NTP time or remain uninitialized (for 
   - On startup, `next_seq` resumes from `max_valid_seq + 1` so sequence numbers remain monotonic across restarts.
   - **Linux Kernel `CLOCK_MONOTONIC` (`v0.1.3+`)**: `hwbox_os::SystemClock::now_monotonic_ns()` reads the Linux kernel `CLOCK_MONOTONIC` clock (`kernel_monotonic_ns()` -> saturated `timespec_to_mono_ns()`) rather than a per-process `Instant::now()` origin, so restarting `hwbox-watch.service` never resets frame `mono_ns` back to `0` (reusing the single `CLOCK_MONOTONIC` call site shared with `ipmi_ioctl.rs`, with graceful fallback to a process-global `OnceLock<Instant>` on non-Linux hosts or unexpected syscall errors).
 
-### Off-Box UDP Mirror & Receiver
+### Off-Box Authenticated UDP Mirror (`hwbox-udp-v1`), Receiver & Offline Ring Analysis (v0.2.0+)
 
-When an instantaneous PSU/VRM OCP trip cuts power before the local NVMe/SSD flushes dirty page cache, the last few seconds of telemetry can only survive off-box:
+When an instantaneous PSU/VRM OCP trip cuts power before local NVMe/SSD storage flushes dirty page cache, the last few seconds of telemetry can only survive off-box:
 
-- Setting `udp_mirror = "192.0.2.10:9420"` in `/etc/hwbox/hwbox.toml` transmits each 256-byte `hwbox-ingest-v1` frame over a non-blocking UDP socket alongside local ring writes. Network errors are dropped silently without stalling the watcher loop.
-- On the collector host, `hwbox receiver --bind 192.0.2.10:9420 --out /var/lib/hwbox-mirror` validates magic/version/CRC32, creates per-source directories (`<out>/<sanitized_ip>/blackbox.ring`), and tracks `received`, `invalid`, `out_of_order`, and `dropped_est` statistics.
+- **Authenticated 364-Byte Mirroring (`[remote_udp]` in `/etc/hwbox/hwbox.toml`)**:
+  - `RemoteUdpForwarder` wraps each 256-byte `IngestFrameV1` inside a fixed **364-byte `HwboxUdpPacketV1`** (`HWBU` magic, sanitized ASCII hostname, optional constant-time **HMAC-SHA256** tag over `packet[0..76] || packet[108..364]`, and inner CRC32-verified 256-byte frame; see [`schemas/udp-v1.h`](../schemas/udp-v1.h) and [`docs/PROVIDER-PROTOCOL.md`](PROVIDER-PROTOCOL.md)).
+  - Up to `4` targets (`MAX_REMOTE_UDP_TARGETS = 4`) are supported via non-blocking fire-and-forget sockets; `FRAME_TYPE_MARKER` and `FRAME_TYPE_FAULT_PULSE` frames are ALWAYS forwarded immediately regardless of `send_every_n_frames`.
+  - Pre-shared keys (`psk_file`) must be regular non-symlink files, `16..=4096` bytes, and `chmod 600` (`(mode & 0o077) == 0` on Unix).
+- **Hardened Multi-Host Receiver (`hwbox receiver` & `deploy/hwbox-receiver.service`)**:
+  - Supports `--bind` (default `127.0.0.1:51400`), `--data-dir` (default `/var/lib/hwbox/receiver`, `--out` alias), `--psk-file`, `--require-auth` (refuses startup if PSK missing/invalid and rejects all unsigned & legacy 256B packets), `--ring-size-mib` (`1..=64`, default `4`), `--max-hosts` (default `256`, drops unknown hosts before touching disk), and `--rate-limit-pps` (default `20`, per-host monotonic token bucket).
+  - Writes per-host ring files to `<data-dir>/<sanitized_hostname>/blackbox.ring` (directly inspectable by `hwbox api status --state-dir <data-dir>/<host>`).
+- **Offline Read-Only Ring Analysis (`hwbox analyze --ring <PATH> [--json]`)**:
+  - Reads any local or mirrored `blackbox.ring` strictly read-only, isolates the newest boot's `boot_id_hash`, and runs the unified `classifier::classify_incident` + `slice_tail_window` pipeline to produce `RingAnalysisReport` (`verdict` + `silent_reset_summary`) without modifying the ring file.
 
 ---
 

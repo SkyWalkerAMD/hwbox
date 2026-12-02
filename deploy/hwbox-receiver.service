@@ -1,0 +1,34 @@
+[Unit]
+Description=hwbox Remote UDP Blackbox Mirror Receiver
+Documentation=https://github.com/SkyWalkerAMD/hwbox
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Installed disabled by default. To enforce HMAC-SHA256 authentication, place a
+# chmod 600 pre-shared key (>= 16 bytes) at /etc/hwbox/remote_udp.psk and use:
+# ExecStart=/usr/bin/hwbox receiver --bind 127.0.0.1:51400 --data-dir /var/lib/hwbox/receiver --psk-file /etc/hwbox/remote_udp.psk --require-auth
+ExecStart=/usr/bin/hwbox receiver --bind 127.0.0.1:51400 --data-dir /var/lib/hwbox/receiver
+Restart=on-failure
+RestartSec=5s
+MemoryMax=128M
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+PrivateDevices=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6
+StateDirectory=hwbox/receiver
+StateDirectoryMode=0750
+ReadWritePaths=/var/lib/hwbox/receiver
+KillSignal=SIGTERM
+TimeoutStopSec=10s
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

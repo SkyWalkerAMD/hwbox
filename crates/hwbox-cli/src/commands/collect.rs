@@ -4,6 +4,10 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use hwbox_decode::chipset_reset::{
+    amd_chipset_reset_to_fault_events, decode_amd_fch_s5_reset_status, decode_intel_gen_pmcon,
+    intel_chipset_reset_to_fault_events,
+};
 use hwbox_decode::classifier::{classify_incident, ClassificationInput};
 use hwbox_decode::cper::{
     cper_block_to_fault_events, parse_bert_table_header, parse_cper_status_block,
@@ -29,8 +33,11 @@ use hwbox_decode::smbios::{parse_smbios_dmi, SmbiosDimm};
 use hwbox_decode::timeline::{build_correlations, build_timeline};
 use hwbox_decode::watchdog::{parse_bootstatus_str, watchdog_to_fault_events};
 use hwbox_decode::wtmp::{parse_wtmp_binary, wtmp_to_fault_events};
-use hwbox_os::chipset_reset::{detect_lockdown_mode, probe_chipset_reset, ChipsetResetStatus};
+use hwbox_os::chipset_reset::{
+    detect_lockdown_mode, probe_chipset_reset_with_logs, ChipsetPlatform, ChipsetResetStatus,
+};
 use hwbox_os::ipmi_ioctl::{LinuxIpmiDevice, IPMI_SESSION_DEADLINE_MS};
+use hwbox_os::kmsg_reader::KmsgReader;
 use hwbox_os::nvme_ioctl::LinuxNvmeDevice;
 use hwbox_os::pstore_kdump::{
     probe_block_devices, probe_kdump_dir, probe_thermal_throttle, probe_watchdog_bootstatus,
@@ -39,7 +46,7 @@ use hwbox_os::pstore_kdump::{
 use hwbox_os::sysfs::{read_pcie_parent_max_link_width, RealSysfs};
 use hwbox_os::{Clock, IpmiTransport, NvmeTransport, ReadOnlyIpmiCmd, SysfsAccess, SystemClock};
 use hwbox_proto::api::sanitize_control_chars;
-use hwbox_proto::fault::{CorrelationKey, FaultEvent, Severity, Subsystem};
+use hwbox_proto::fault::{FaultEvent, Severity, Subsystem};
 use hwbox_proto::ingest::{boot_id_hash, IngestFrameV1};
 use hwbox_proto::report::{
     BmcClockInfo, CollectorState, CollectorStatus, HostSummary, IncidentKind, IncidentReport,
@@ -192,7 +199,8 @@ pub fn run_collect_with(
     collect_wtmp(sysfs, &mut events, &mut collectors_status);
 
     // 6. journald -b -1 (or var/log/journal_prev.log under custom sysfs root)
-    collect_journald(sysfs, &mut events, &mut raw_files, &mut collectors_status);
+    let mut chipset_log_lines =
+        collect_journald(sysfs, &mut events, &mut raw_files, &mut collectors_status);
 
     // 7. Watchdog bootstatus
     collect_watchdog(sysfs, &mut events, &mut collectors_status);
@@ -222,8 +230,20 @@ pub fn run_collect_with(
         &mut collectors_status,
     );
 
-    // 13. Chipset reset (lockdown-aware PCI config space only)
-    collect_chipset_reset(sysfs, &mut events, &mut collectors_status);
+    // 13. Chipset reset (lockdown-aware whitelisted Intel PCH / AMD FCH read-only probe)
+    if !sysfs.is_custom_root() {
+        if let Ok(mut kmsg) = KmsgReader::open() {
+            if let Ok(lines) = kmsg.read_available_lines(4096) {
+                chipset_log_lines.extend(lines);
+            }
+        }
+    }
+    collect_chipset_reset(
+        sysfs,
+        &chipset_log_lines,
+        &mut events,
+        &mut collectors_status,
+    );
 
     // 14. Blackbox ring frames (strictly filtered by boot_id to prevent cross-boot bleed)
     let ring_path = cfg.state_dir.join("blackbox.ring");
@@ -682,9 +702,10 @@ fn collect_journald(
     events: &mut Vec<FaultEvent>,
     raw_files: &mut Vec<(String, Vec<u8>)>,
     status: &mut Vec<CollectorStatus>,
-) {
+) -> Vec<String> {
     if sysfs.is_custom_root() {
         if let Ok(text) = sysfs.read_to_string("var/log/journal_prev.log") {
+            let lines: Vec<String> = text.lines().map(str::to_string).collect();
             let evs = parse_kernel_logs("journald", &text, None);
             let count = evs.len();
             events.extend(evs);
@@ -694,18 +715,20 @@ fn collect_journald(
                 status: CollectorState::Ok,
                 detail: Some(format!("fixture journal_prev.log ({count} events)")),
             });
+            return lines;
         } else {
             status.push(CollectorStatus {
                 name: "journald".to_string(),
                 status: CollectorState::Unavailable,
                 detail: Some("no fixture var/log/journal_prev.log".to_string()),
             });
+            return Vec::new();
         }
-        return;
     }
 
     match read_previous_journald_logs() {
         Ok(text) => {
+            let lines: Vec<String> = text.lines().map(str::to_string).collect();
             let evs = parse_kernel_logs("journald", &text, None);
             let count = evs.len();
             events.extend(evs);
@@ -714,6 +737,7 @@ fn collect_journald(
                 status: CollectorState::Ok,
                 detail: Some(format!("journalctl -b -1 ({count} events)")),
             });
+            lines
         }
         Err(_) => {
             status.push(CollectorStatus {
@@ -721,6 +745,7 @@ fn collect_journald(
                 status: CollectorState::Unavailable,
                 detail: Some("previous boot journal unavailable".to_string()),
             });
+            Vec::new()
         }
     }
 }
@@ -1405,63 +1430,62 @@ fn decode_sel_entries_fixture(bytes: &[u8], iana_mfg_id: Option<u32>) -> Vec<Sel
 
 fn collect_chipset_reset(
     sysfs: &dyn SysfsAccess,
+    log_lines: &[String],
     events: &mut Vec<FaultEvent>,
     status: &mut Vec<CollectorStatus>,
 ) {
-    match probe_chipset_reset(sysfs) {
+    match probe_chipset_reset_with_logs(sysfs, log_lines) {
         ChipsetResetStatus::Ok(reading) => {
-            if !reading.flags.is_empty() {
-                let has_sync_flood = reading
-                    .flags
-                    .iter()
-                    .any(|f| f.to_ascii_uppercase().contains("SYNC_FLOOD"));
-                let has_global_thermtrip = reading
-                    .flags
-                    .iter()
-                    .any(|f| f.contains("GLOBAL_RST_OR_THERMTRIP"));
-                let has_pwr_flr = reading.flags.iter().any(|f| f.contains("PWR_FLR"));
-
-                let (severity, code) = if has_sync_flood {
-                    (Severity::Fatal, "CHIPSET_SYNC_FLOOD")
-                } else if has_global_thermtrip {
-                    (Severity::Fatal, "CHIPSET_GLOBAL_RST_THERMTRIP")
-                } else if has_pwr_flr {
-                    (Severity::Error, "CHIPSET_PWR_FLR")
-                } else {
-                    (Severity::Warning, "CHIPSET_RESET_FLAGS")
-                };
-
-                let mut ev = FaultEvent::new(
-                    format!("chipset-reset-{}", reading.bdf),
-                    Subsystem::ChipsetReset,
-                    severity,
-                    code,
-                    format!(
-                        "Chipset {} ({:04x}:{:04x}) reset status=0x{:08x} flags=[{}]",
-                        reading.bdf,
+            let emitted = match reading.platform {
+                ChipsetPlatform::IntelPch => {
+                    let pmcon_a = reading.gen_pmcon_a.unwrap_or(0);
+                    let pmcon_b = reading.gen_pmcon_b.unwrap_or(reading.status_reg);
+                    let decoded = decode_intel_gen_pmcon(pmcon_a, pmcon_b);
+                    intel_chipset_reset_to_fault_events(
+                        &reading.bdf,
                         reading.vendor_id,
                         reading.device_id,
-                        reading.status_reg,
-                        reading.flags.join(",")
-                    ),
-                );
-                ev.correlation_keys
-                    .push(CorrelationKey::PcieBdf(reading.bdf.clone()));
-                ev.details = json!({
-                    "bdf": reading.bdf,
-                    "vendor_id": format!("0x{:04x}", reading.vendor_id),
-                    "device_id": format!("0x{:04x}", reading.device_id),
-                    "status_reg": format!("0x{:08x}", reading.status_reg),
-                    "flags": reading.flags,
-                });
-                events.push(ev);
-            }
+                        &decoded,
+                        reading.watchdog_identity.as_deref(),
+                        reading.watchdog_bootstatus,
+                    )
+                }
+                ChipsetPlatform::AmdFch => {
+                    let decoded = reading
+                        .amd_s5_reset_status
+                        .map(decode_amd_fch_s5_reset_status);
+                    amd_chipset_reset_to_fault_events(
+                        &reading.bdf,
+                        reading.vendor_id,
+                        reading.device_id,
+                        decoded.as_ref(),
+                        reading.watchdog_identity.as_deref(),
+                        reading.watchdog_bootstatus,
+                        &reading.source,
+                    )
+                }
+            };
+            let emitted_count = emitted.len();
+            events.extend(emitted);
+            let platform_str = match reading.platform {
+                ChipsetPlatform::IntelPch => "intel_pch",
+                ChipsetPlatform::AmdFch => "amd_fch",
+            };
             status.push(CollectorStatus {
                 name: "chipset_reset".to_string(),
                 status: CollectorState::Ok,
                 detail: Some(format!(
-                    "bdf={} status_reg=0x{:08x}",
-                    reading.bdf, reading.status_reg
+                    "platform={platform_str} bdf={} source={} status_reg=0x{:08x} events={emitted_count}",
+                    reading.bdf, reading.source, reading.status_reg
+                )),
+            });
+        }
+        ChipsetResetStatus::PermissionDenied { bdf, reason } => {
+            status.push(CollectorStatus {
+                name: "chipset_reset".to_string(),
+                status: CollectorState::Degraded,
+                detail: Some(format!(
+                    "permission_denied bdf={bdf}: {reason} (run as root to read PCI config space)"
                 )),
             });
         }
@@ -1913,5 +1937,237 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collect_chipset_reset_intel_pch_and_amd_fch_end_to_end() {
+        // 1. Intel PCH (600-series 0x7A84) with GEN_PMCON_B PWR_FLR -> P1 PowerLoss
+        let base_intel = temp_dir("chipset-intel-pwrflr");
+        let sysroot = base_intel.join("sysroot");
+        write_fixture(
+            &sysroot,
+            "proc/sys/kernel/random/boot_id",
+            b"44444444-5555-6666-7777-888888888888\n",
+        );
+        write_fixture(&sysroot, "proc/sys/kernel/hostname", b"node-sim-01\n");
+        write_fixture(
+            &sysroot,
+            "sys/kernel/security/lockdown",
+            b"[none] integrity confidentiality\n",
+        );
+        write_fixture(
+            &sysroot,
+            "sys/bus/pci/devices/0000_00_1f.0/vendor",
+            b"0x8086\n",
+        );
+        write_fixture(
+            &sysroot,
+            "sys/bus/pci/devices/0000_00_1f.0/device",
+            b"0x7a84\n",
+        );
+        write_fixture(
+            &sysroot,
+            "sys/bus/pci/devices/0000_00_1f.0/class",
+            b"0x060100\n",
+        );
+        let mut cfg_space = vec![0u8; 256];
+        cfg_space[0xA4..0xA8].copy_from_slice(&(1u32 << 1).to_le_bytes()); // PWR_FLR
+        write_fixture(
+            &sysroot,
+            "sys/bus/pci/devices/0000_00_1f.0/config",
+            &cfg_space,
+        );
+
+        let cfg = HwboxConfig {
+            state_dir: base_intel.join("state"),
+            run_dir: base_intel.join("run"),
+            providers_dirs: Vec::new(),
+            enable_turbostat: false,
+            enable_sensors: false,
+            ..HwboxConfig::default()
+        };
+        let sysfs = RealSysfs::with_root(&sysroot);
+        let clock: Arc<dyn Clock> = Arc::new(MockClock::from_secs(1_700_000_000, 100));
+        let CollectOutcome::Saved { report, .. } =
+            run_collect_with(&cfg, &sysfs, clock, false).expect("intel collect")
+        else {
+            panic!("expected Saved for Intel PCH");
+        };
+        assert_eq!(report.verdict.priority, VerdictPriority::P1);
+        assert_eq!(report.verdict.category, RebootCategory::PowerLoss);
+        assert!(report.events.iter().any(|e| e.code == "CHIPSET_PWR_FLR"));
+        assert!(report
+            .collectors_status
+            .iter()
+            .any(|c| c.name == "chipset_reset" && c.status == CollectorState::Ok));
+        let _ = fs::remove_dir_all(&base_intel);
+
+        // 2. AMD FCH (0x790B) with SyncFlood via journal_prev.log -> P2 SyncFlood
+        let base_amd = temp_dir("chipset-amd-syncflood");
+        let sysroot_amd = base_amd.join("sysroot");
+        write_fixture(
+            &sysroot_amd,
+            "proc/sys/kernel/random/boot_id",
+            b"55555555-6666-7777-8888-999999999999\n",
+        );
+        write_fixture(&sysroot_amd, "proc/sys/kernel/hostname", b"node-sim-01\n");
+        write_fixture(
+            &sysroot_amd,
+            "sys/kernel/security/lockdown",
+            b"[none] integrity confidentiality\n",
+        );
+        write_fixture(
+            &sysroot_amd,
+            "sys/bus/pci/devices/0000_00_14.0/vendor",
+            b"0x1022\n",
+        );
+        write_fixture(
+            &sysroot_amd,
+            "sys/bus/pci/devices/0000_00_14.0/device",
+            b"0x790b\n",
+        );
+        write_fixture(
+            &sysroot_amd,
+            "sys/bus/pci/devices/0000_00_14.0/class",
+            b"0x0c0500\n",
+        );
+        write_fixture(
+            &sysroot_amd,
+            "var/log/journal_prev.log",
+            b"amd_fch: S5_RESET_STATUS=0x01000000\n",
+        );
+
+        let cfg_amd = HwboxConfig {
+            state_dir: base_amd.join("state"),
+            run_dir: base_amd.join("run"),
+            providers_dirs: Vec::new(),
+            enable_turbostat: false,
+            enable_sensors: false,
+            ..HwboxConfig::default()
+        };
+        let sysfs_amd = RealSysfs::with_root(&sysroot_amd);
+        let clock_amd: Arc<dyn Clock> = Arc::new(MockClock::from_secs(1_700_000_000, 100));
+        let CollectOutcome::Saved {
+            report: amd_report, ..
+        } = run_collect_with(&cfg_amd, &sysfs_amd, clock_amd, false).expect("amd collect")
+        else {
+            panic!("expected Saved for AMD FCH");
+        };
+        assert_eq!(amd_report.verdict.priority, VerdictPriority::P2);
+        assert_eq!(amd_report.verdict.category, RebootCategory::SyncFlood);
+        assert!(amd_report
+            .events
+            .iter()
+            .any(|e| e.code == "CHIPSET_AMD_SYNC_FLOOD"));
+        assert!(amd_report
+            .collectors_status
+            .iter()
+            .any(|c| c.name == "chipset_reset" && c.status == CollectorState::Ok));
+        let _ = fs::remove_dir_all(&base_amd);
+
+        // 3. AMD FCH without any safe kernel interface -> CollectorState::Skipped
+        let base_skip = temp_dir("chipset-amd-skipped");
+        let sysroot_skip = base_skip.join("sysroot");
+        write_fixture(
+            &sysroot_skip,
+            "proc/sys/kernel/random/boot_id",
+            b"66666666-7777-8888-9999-aaaaaaaaaaaa\n",
+        );
+        write_fixture(&sysroot_skip, "proc/sys/kernel/hostname", b"node-sim-01\n");
+        write_fixture(
+            &sysroot_skip,
+            "sys/bus/pci/devices/0000_00_14.0/vendor",
+            b"0x1022\n",
+        );
+        write_fixture(
+            &sysroot_skip,
+            "sys/bus/pci/devices/0000_00_14.0/device",
+            b"0x790b\n",
+        );
+        let cfg_skip = HwboxConfig {
+            state_dir: base_skip.join("state"),
+            run_dir: base_skip.join("run"),
+            providers_dirs: Vec::new(),
+            enable_turbostat: false,
+            enable_sensors: false,
+            ..HwboxConfig::default()
+        };
+        let sysfs_skip = RealSysfs::with_root(&sysroot_skip);
+        let clock_skip: Arc<dyn Clock> = Arc::new(MockClock::from_secs(1_700_000_000, 100));
+        let CollectOutcome::Saved {
+            report: skip_report,
+            ..
+        } = run_collect_with(&cfg_skip, &sysfs_skip, clock_skip, false).expect("amd skip collect")
+        else {
+            panic!("expected Saved for AMD FCH skipped");
+        };
+        assert!(skip_report
+            .collectors_status
+            .iter()
+            .any(|c| c.name == "chipset_reset" && c.status == CollectorState::Skipped));
+        let _ = fs::remove_dir_all(&base_skip);
+    }
+
+    #[test]
+    fn collect_chipset_reset_permission_denied_reports_degraded() {
+        use hwbox_os::OsError;
+
+        struct DeniedConfigSysfs;
+
+        impl SysfsAccess for DeniedConfigSysfs {
+            fn read_to_string(&self, rel_path: &str) -> Result<String, OsError> {
+                let bytes = self.read_bytes(rel_path)?;
+                Ok(String::from_utf8_lossy(&bytes).into_owned())
+            }
+
+            fn read_bytes(&self, rel_path: &str) -> Result<Vec<u8>, OsError> {
+                match rel_path {
+                    "sys/kernel/security/lockdown" => {
+                        Ok(b"[none] integrity confidentiality\n".to_vec())
+                    }
+                    "sys/bus/pci/devices/0000:00:1f.0/vendor" => Ok(b"0x8086\n".to_vec()),
+                    "sys/bus/pci/devices/0000:00:1f.0/device" => Ok(b"0x7a84\n".to_vec()),
+                    "sys/bus/pci/devices/0000:00:1f.0/class" => Ok(b"0x060100\n".to_vec()),
+                    "sys/bus/pci/devices/0000:00:1f.0/config" => {
+                        Err(OsError::PermissionDenied(rel_path.to_string()))
+                    }
+                    _ => Err(OsError::NotFound(rel_path.to_string())),
+                }
+            }
+
+            fn read_link(&self, rel_path: &str) -> Result<String, OsError> {
+                Err(OsError::NotFound(rel_path.to_string()))
+            }
+
+            fn list_dir(&self, rel_path: &str) -> Result<Vec<String>, OsError> {
+                match rel_path {
+                    "sys/bus/pci/devices" => Ok(vec!["0000:00:1f.0".to_string()]),
+                    _ => Err(OsError::NotFound(rel_path.to_string())),
+                }
+            }
+
+            fn exists(&self, rel_path: &str) -> bool {
+                matches!(
+                    rel_path,
+                    "sys/kernel/security/lockdown"
+                        | "sys/bus/pci/devices"
+                        | "sys/bus/pci/devices/0000:00:1f.0/vendor"
+                        | "sys/bus/pci/devices/0000:00:1f.0/device"
+                        | "sys/bus/pci/devices/0000:00:1f.0/class"
+                        | "sys/bus/pci/devices/0000:00:1f.0/config"
+                )
+            }
+        }
+
+        let mut events = Vec::new();
+        let mut status = Vec::new();
+        collect_chipset_reset(&DeniedConfigSysfs, &[], &mut events, &mut status);
+        assert!(events.is_empty());
+        assert_eq!(status.len(), 1);
+        assert_eq!(status[0].name, "chipset_reset");
+        assert_eq!(status[0].status, CollectorState::Degraded);
+        let detail = status[0].detail.as_deref().unwrap_or("");
+        assert!(detail.contains("permission_denied"));
+        assert!(detail.contains("root"));
     }
 }

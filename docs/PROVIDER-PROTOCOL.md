@@ -249,3 +249,49 @@ Both Rust (`crates/hwbox-proto/src/ingest.rs`) and C11 (`tests/c_layout_check.c`
 - `pkg_power_mw = 285_500`, `cpu_temp_max_mc = 84_250`, `tjmax_mc = 100_000`, `vcore_mv = 1_180`
 - `presence_mask = 0x0000000000000219`
 - Expected IEEE CRC-32: `0x1446ed07`
+
+### Channel B Reference Clients (`examples/`)
+
+Zero-dependency Channel B clients demonstrating non-blocking 256-byte Unix Datagram ingestion to `/run/hwbox/ingest.sock` are provided in both Rust and C11:
+
+- **Rust (`examples/ingest_client_rust.rs`)**: `#![forbid(unsafe_code)]`, uses only `std` + `hwbox_proto::ingest`:
+  ```bash
+  cargo run --example ingest_client_rust -- --dry-run
+  cargo run --example ingest_client_rust -- --socket /run/hwbox/ingest.sock
+  ```
+- **C11 POSIX (`examples/ingest_client_c.c`)**: Includes [`schemas/ingest-v1.h`](../schemas/ingest-v1.h), compiles cleanly with `-std=c11 -Wall -Wextra -Werror`:
+  ```bash
+  cc -std=c11 -Wall -Wextra -Werror examples/ingest_client_c.c -o /tmp/ingest_client_c
+  /tmp/ingest_client_c --dry-run
+  /tmp/ingest_client_c --socket /run/hwbox/ingest.sock
+  ```
+
+---
+
+## 4. Authenticated 364-Byte Remote UDP Mirror Protocol (`hwbox-udp-v1`, v0.2.0+)
+
+For surviving instant PSU/VRM power loss before local disks flush, `hwbox watch` can forward frames to up to 4 remote collectors (`[remote_udp]` in `/etc/hwbox/hwbox.toml`) using the fixed **364-byte** little-endian `HwboxUdpPacketV1` datagram defined in [`schemas/udp-v1.h`](../schemas/udp-v1.h) and `crates/hwbox-proto/src/udp.rs`.
+
+### Exact Byte Layout (`sizeof == 364`)
+
+| Offset | Size | Type | Field | Description |
+| --- | --- | --- | --- | --- |
+| `0` | `4` | `uint8_t[4]` | `magic` | ASCII `"HWBU"` (`0x48, 0x57, 0x42, 0x55`) |
+| `4` | `2` | `uint16_t` | `version` | Protocol version (`1`, little-endian) |
+| `6` | `2` | `uint16_t` | `flags` | Bit `0`: `HWBOX_UDP_FLAG_HMAC_SHA256` (`0x0001`); all other bits must be `0` |
+| `8` | `2` | `uint16_t` | `hostname_len` | Validated ASCII hostname length (`1..=64`) |
+| `10` | `2` | `uint16_t` | `reserved` | Must be `0` |
+| `12` | `64` | `uint8_t[64]` | `hostname` | Zero-padded ASCII `[A-Za-z0-9._-]` (no leading `.`, no `..`, no `/` or `\`) |
+| `76` | `32` | `uint8_t[32]` | `hmac_sha256` | Pure-Rust HMAC-SHA256 over `packet[0..76] \|\| packet[108..364]` when `flags & 0x0001 != 0`; all zeros when unsigned |
+| `108` | `256` | `uint8_t[256]` | `frame` | Full 256-byte `hwbox-ingest-v1` frame (`HWBX` magic + IEEE CRC32) |
+
+### Authentication, PSK & Receiver Security Rules
+
+1. **Constant-Time Verification**: `HwboxUdpPacketV1::decode` verifies `hmac_sha256` using constant-time XOR-fold comparison (`constant_time_eq`) over `packet[0..76] || packet[108..364]` whenever a PSK is configured or `--require-auth` is enabled, AND strictly validates the inner 256-byte `IngestFrameV1` CRC32.
+2. **PSK File Hygiene (`load_psk_file`)**: Pre-shared key files MUST be regular non-symlink files of `16..=4096` bytes (after trimming leading/trailing `\r`/`\n`) and on Unix MUST have zero group/other permission bits (`chmod 600`, `(mode & 0o077) == 0`).
+3. **Strict Receiver Guards (`hwbox receiver`)**:
+   - `--require-auth` refuses startup unless a valid `--psk-file` is loaded, and rejects both unsigned 364B packets and legacy 256B `HWBX` packets.
+   - `--max-hosts <N>` (default `256`) rejects unknown hostnames before creating directories on disk.
+   - `--rate-limit-pps <N>` (default `20`) enforces a per-host monotonic token bucket.
+   - `--ring-size-mib <N>` (default `4`, valid range `1..=64`) caps per-host ring allocation size.
+4. **Offline Inspection**: Mirrored per-host ring files at `<data-dir>/<hostname>/blackbox.ring` can be inspected strictly read-only via `hwbox analyze --ring <data-dir>/<hostname>/blackbox.ring [--json]` or `hwbox api status --api 1 --state-dir <data-dir>/<hostname>`.

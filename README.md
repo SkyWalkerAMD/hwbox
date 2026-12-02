@@ -4,7 +4,7 @@
 **只读型 Linux 硬件故障黑匣子与重启根因分析工具**
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Version: 0.1.3](https://img.shields.io/badge/Version-0.1.3-green.svg)](CHANGELOG.md)
+[![Version: 0.2.0](https://img.shields.io/badge/Version-0.2.0-green.svg)](CHANGELOG.md)
 
 ---
 
@@ -90,10 +90,10 @@ sudo hwbox doctor --test-providers
 | `hwbox doctor [--config PATH] [--json] [--state-dir DIR] [--test-providers]` | Audit firmware/kernel readiness (IPMI, BERT, pstore, kdump, persistent journald, EDAC, PCIe AER, watchdog, Lockdown, telemetry providers) and print remediation hints. Pass `--test-providers` to run opt-in live trust & field-extraction tests on `/etc/hwbox/providers.d/*.toml` (default off). |
 | `hwbox collect [--config PATH] [--force] [--state-dir DIR]` | Run early-boot forensic collection idempotently per `boot_id`, save incident report + raw artifacts, enforce FIFO retention quota (default 50). |
 | `hwbox watch [--config PATH] [--once] [--state-dir DIR]` | Continuously sample telemetry into `blackbox.ring` (+ optional UDP mirror), watch `/dev/kmsg` / EDAC / PCIe AER / BMC SEL / NVMe, and freeze `runtime_fault` incidents. |
-| `hwbox analyze [latest\|<incident_id>] [--state-dir DIR]` | Print a human-readable summary of verdict, conflicts, cross-subsystem correlations, aligned timeline, and `SilentResetSummary`. |
+| `hwbox analyze [latest\|<incident_id>] [--ring <PATH>] [--json] [--state-dir DIR]` | Print a human-readable (or `--json`) summary of verdict, conflicts, correlations, timeline, and `SilentResetSummary`; pass `--ring <PATH>` to analyze any local or remotely mirrored `blackbox.ring` strictly read-only. |
 | `hwbox events [--subsystem NAME] [--severity LEVEL] [--limit N] [--state-dir DIR]` | Query and filter normalized `FaultEvent` records across stored incidents. |
 | `hwbox bundle [latest\|<incident_id>] -o <out.tar.gz> [--redact] [--state-dir DIR]` | Export a deterministic `.tar.gz` forensic bundle (`report.json` + `raw/`), optionally redacting hostnames and serial numbers (`--redact`). |
-| `hwbox receiver --bind <ip:port> --out <dir> [--max-packets N]` | Run a lightweight off-box UDP blackbox mirror receiver writing per-source `blackbox.ring` files with sequence gap & out-of-order accounting. |
+| `hwbox receiver [--bind <ip:port>] [--data-dir <dir>] [--psk-file <path>] [--require-auth] [--ring-size-mib N] [--max-hosts N] [--rate-limit-pps N]` | Run the hardened off-box UDP blackbox mirror receiver supporting authenticated 364B `HwboxUdpPacketV1` (HMAC-SHA256) with per-host rate limiting, host caps, and per-host `blackbox.ring` storage. |
 | `hwbox api <version\|status\|latest\|list\|report> --api <V> [--request-id ID] [--incident ID] [--limit N] [--state-dir DIR]` | Machine-readable `hwbox-api-v1` interface emitting single-line JSON on stdout with strictly 0 bytes on stderr (`api status` includes read-only blackbox ring tail-frame observability: `ring_valid_frames`, `last_seq`, `last_frame_age_s`, `active_provider_kind`, `provider_state`). |
 
 ---
@@ -108,26 +108,35 @@ sudo ./deploy/packaging/install.sh --enable
 sudo systemctl status hwbox-collect.service hwbox-watch.service
 ```
 
-Optional off-box UDP blackbox receiver (using RFC 5737 documentation address `192.0.2.10`):
+Optional off-box authenticated UDP blackbox receiver (using RFC 5737 documentation address `192.0.2.10`; `hwbox-receiver.service` is installed disabled by default):
 
 ```bash
-# On the remote collector host:
-hwbox receiver --bind 192.0.2.10:9420 --out /var/lib/hwbox-mirror
+# On the remote collector host (create chmod 600 PSK >= 16 bytes first):
+hwbox receiver --bind 192.0.2.10:51400 --data-dir /var/lib/hwbox/receiver \
+  --psk-file /etc/hwbox/remote_udp.psk --require-auth
+
+# Analyze a mirrored host ring offline (strictly read-only):
+hwbox analyze --ring /var/lib/hwbox/receiver/node-sim-01/blackbox.ring --json
 
 # In /etc/hwbox/hwbox.toml on monitored hosts:
-udp_mirror = "192.0.2.10:9420"
+[remote_udp]
+enabled = true
+targets = ["192.0.2.10:51400"]
+psk_file = "/etc/hwbox/remote_udp.psk"
+send_every_n_frames = 1
 ```
 
 ---
 
-## Documentation & Schemas / 文档与模式定义
+## Documentation, Schemas & Reference Clients / 文档、协议头与示例客户端
 
 - [Architecture & Safety Boundaries (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)
 - [BIOS, Firmware & Linux Kernel Preparation Guide (`docs/BIOS-GUIDE.md`)](docs/BIOS-GUIDE.md)
-- [Telemetry Provider & 256-Byte Wire Protocol (`docs/PROVIDER-PROTOCOL.md`)](docs/PROVIDER-PROTOCOL.md)
+- [Telemetry Provider, 256B Ingest & 364B Remote UDP Protocol (`docs/PROVIDER-PROTOCOL.md`)](docs/PROVIDER-PROTOCOL.md)
 - [Machine-Readable API v1 Specification (`docs/API.md`)](docs/API.md)
-- [C11 Ingest Frame Header (`schemas/ingest-v1.h`)](schemas/ingest-v1.h)
+- [C11 Ingest Frame Header (`schemas/ingest-v1.h`)](schemas/ingest-v1.h) & [C11 Remote UDP Packet Header (`schemas/udp-v1.h`)](schemas/udp-v1.h)
 - [Draft-07 JSON Schemas (`schemas/*.schema.json`)](schemas/)
+- [Channel B Reference Clients (`examples/ingest_client_rust.rs`, `examples/ingest_client_c.c`)](examples/)
 
 ---
 

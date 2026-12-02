@@ -183,6 +183,13 @@ impl Clock for MockClock {
 pub trait SysfsAccess: Send + Sync {
     fn read_to_string(&self, rel_path: &str) -> Result<String, OsError>;
     fn read_bytes(&self, rel_path: &str) -> Result<Vec<u8>, OsError>;
+    /// Read at most `max_bytes` bytes from `rel_path`, truncating cleanly without failing on
+    /// larger files (used for bounded 256-byte PCI configuration space reads).
+    fn read_bytes_bounded(&self, rel_path: &str, max_bytes: usize) -> Result<Vec<u8>, OsError> {
+        let mut bytes = self.read_bytes(rel_path)?;
+        bytes.truncate(max_bytes);
+        Ok(bytes)
+    }
     fn list_dir(&self, rel_path: &str) -> Result<Vec<String>, OsError>;
     fn exists(&self, rel_path: &str) -> bool;
     fn read_link(&self, rel_path: &str) -> Result<String, OsError>;

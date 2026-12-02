@@ -4,9 +4,37 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use hwbox_proto::udp::UDP_MIN_PSK_LEN;
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/hwbox/hwbox.toml";
+/// Hard cap on `[remote_udp]` fan-out targets to prevent unbounded per-tick sends.
+pub const MAX_REMOTE_UDP_TARGETS: usize = 4;
+/// Upper bound on PSK file payload length (bytes after trimming trailing CR/LF).
+pub const MAX_PSK_FILE_BYTES: usize = 4096;
+
+/// Optional authenticated remote UDP blackbox mirroring configuration (`[remote_udp]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteUdpConfig {
+    pub enabled: bool,
+    pub targets: Vec<String>,
+    pub psk_file: Option<PathBuf>,
+    pub hostname_override: Option<String>,
+    pub send_every_n_frames: u32,
+}
+
+impl Default for RemoteUdpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            targets: Vec::new(),
+            psk_file: None,
+            hostname_override: None,
+            send_every_n_frames: 1,
+        }
+    }
+}
 
 /// Main `hwbox` runtime and storage configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -20,6 +48,7 @@ pub struct HwboxConfig {
     pub watch_interval_ms: u64,
     pub ingest_stale_timeout_ms: u64,
     pub udp_mirror: Option<String>,
+    pub remote_udp: RemoteUdpConfig,
     pub enable_turbostat: bool,
     pub enable_sensors: bool,
 }
@@ -38,10 +67,96 @@ impl Default for HwboxConfig {
             watch_interval_ms: 1000,
             ingest_stale_timeout_ms: 3000,
             udp_mirror: None,
+            remote_udp: RemoteUdpConfig::default(),
             enable_turbostat: true,
             enable_sensors: true,
         }
     }
+}
+
+/// Verify that Unix permission bits forbid any group/other access (`mode & 0o077 == 0`).
+#[cfg(any(unix, test))]
+pub(crate) fn check_psk_unix_mode(mode: u32, path: &Path) -> Result<(), String> {
+    if (mode & 0o077) != 0 {
+        return Err(format!(
+            "PSK file {} has insecure permissions {:04o} (group/other accessible); run `chmod 600 {}`",
+            path.display(),
+            mode & 0o7777,
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Securely load a pre-shared key file for remote UDP HMAC-SHA256 authentication.
+///
+/// Rejects symlinks, non-regular files, insecure Unix permissions (`mode & 0o077 != 0`),
+/// and trimmed key lengths outside `UDP_MIN_PSK_LEN..=MAX_PSK_FILE_BYTES`.
+pub fn load_psk_file(path: &Path) -> Result<Vec<u8>, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("failed to stat PSK file {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("PSK file {} must not be a symlink", path.display()));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "PSK file {} must be a regular file",
+            path.display()
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        check_psk_unix_mode(meta.permissions().mode(), path)?;
+    }
+
+    let max_raw = (MAX_PSK_FILE_BYTES as u64).saturating_add(64);
+    if meta.len() > max_raw {
+        return Err(format!(
+            "PSK file {} is too large ({} bytes; maximum is {} bytes)",
+            path.display(),
+            meta.len(),
+            MAX_PSK_FILE_BYTES
+        ));
+    }
+
+    let raw =
+        fs::read(path).map_err(|e| format!("failed to read PSK file {}: {e}", path.display()))?;
+    let mut slice = raw.as_slice();
+    while let Some(&b) = slice.first() {
+        if b == b'\r' || b == b'\n' {
+            slice = &slice[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&b) = slice.last() {
+        if b == b'\r' || b == b'\n' {
+            slice = &slice[..slice.len() - 1];
+        } else {
+            break;
+        }
+    }
+
+    if slice.len() < UDP_MIN_PSK_LEN {
+        return Err(format!(
+            "PSK file {} is too short ({} bytes after trimming newlines; minimum is {} bytes)",
+            path.display(),
+            slice.len(),
+            UDP_MIN_PSK_LEN
+        ));
+    }
+    if slice.len() > MAX_PSK_FILE_BYTES {
+        return Err(format!(
+            "PSK file {} is too large ({} bytes; maximum is {} bytes)",
+            path.display(),
+            slice.len(),
+            MAX_PSK_FILE_BYTES
+        ));
+    }
+
+    Ok(slice.to_vec())
 }
 
 impl HwboxConfig {
@@ -564,5 +679,114 @@ fan_fault_bool = "any_true:/data/fans/*/fault"
             .contains("TOML parse error"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_udp_config_defaults_and_toml_parsing() {
+        let default_cfg: HwboxConfig = toml::from_str("").expect("parse empty config");
+        assert!(!default_cfg.remote_udp.enabled);
+        assert!(default_cfg.remote_udp.targets.is_empty());
+        assert!(default_cfg.remote_udp.psk_file.is_none());
+        assert!(default_cfg.remote_udp.hostname_override.is_none());
+        assert_eq!(default_cfg.remote_udp.send_every_n_frames, 1);
+
+        let raw = r#"
+[remote_udp]
+enabled = true
+targets = ["192.0.2.10:51400", "198.51.100.20:51400"]
+psk_file = "/etc/hwbox/remote-udp.psk"
+hostname_override = "node-sim-01"
+send_every_n_frames = 3
+"#;
+        let parsed: HwboxConfig = toml::from_str(raw).expect("parse [remote_udp]");
+        assert!(parsed.remote_udp.enabled);
+        assert_eq!(
+            parsed.remote_udp.targets,
+            vec!["192.0.2.10:51400", "198.51.100.20:51400"]
+        );
+        assert_eq!(
+            parsed.remote_udp.psk_file,
+            Some(PathBuf::from("/etc/hwbox/remote-udp.psk"))
+        );
+        assert_eq!(
+            parsed.remote_udp.hostname_override.as_deref(),
+            Some("node-sim-01")
+        );
+        assert_eq!(parsed.remote_udp.send_every_n_frames, 3);
+    }
+
+    #[test]
+    fn load_psk_file_trims_newlines_and_enforces_length_bounds() {
+        let dir = temp_test_dir("psk-file");
+
+        // Helper to set 0600 on Unix so tests exercise length/trimming independently
+        let write_secure = |name: &str, bytes: &[u8]| -> PathBuf {
+            let p = dir.join(name);
+            fs::write(&p, bytes).expect("write psk");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).expect("chmod 600");
+            }
+            p
+        };
+
+        // 15 bytes -> rejected (< 16)
+        let short_path = write_secure("short.psk", b"0123456789abcde\n");
+        let short_err = load_psk_file(&short_path).expect_err("15-byte PSK must fail");
+        assert!(
+            short_err.contains("too short"),
+            "unexpected err: {short_err}"
+        );
+
+        // Exact 16 bytes wrapped in CR/LF -> accepted and trimmed
+        let valid_path = write_secure("valid.psk", b"\r\n0123456789abcdef\r\n");
+        let loaded = load_psk_file(&valid_path).expect("16-byte PSK should load");
+        assert_eq!(loaded, b"0123456789abcdef");
+
+        // > 4096 bytes -> rejected
+        let huge_path = write_secure("huge.psk", &vec![b'A'; MAX_PSK_FILE_BYTES + 1]);
+        let huge_err = load_psk_file(&huge_path).expect_err("oversized PSK must fail");
+        assert!(huge_err.contains("too large"), "unexpected err: {huge_err}");
+
+        // Directory (non-regular file) -> rejected
+        let dir_err = load_psk_file(&dir).expect_err("directory must be rejected");
+        assert!(
+            dir_err.contains("regular file"),
+            "unexpected err: {dir_err}"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let loose = dir.join("loose.psk");
+            fs::write(&loose, b"0123456789abcdef0123456789abcdef\n").expect("write loose");
+            fs::set_permissions(&loose, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+            let perm_err = load_psk_file(&loose).expect_err("0644 PSK must fail on Unix");
+            assert!(perm_err.contains("chmod 600"), "unexpected err: {perm_err}");
+
+            let link = dir.join("link.psk");
+            std::os::unix::fs::symlink(&valid_path, &link).expect("create symlink");
+            let sym_err = load_psk_file(&link).expect_err("symlink PSK must fail");
+            assert!(sym_err.contains("symlink"), "unexpected err: {sym_err}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_psk_unix_mode_enforces_owner_only_access() {
+        let p = Path::new("/etc/hwbox/remote-udp.psk");
+        assert!(check_psk_unix_mode(0o100600, p).is_ok());
+        assert!(check_psk_unix_mode(0o100400, p).is_ok());
+        assert!(check_psk_unix_mode(0o0600, p).is_ok());
+
+        for bad in [0o100640, 0o100644, 0o100604, 0o100660, 0o100777] {
+            let err = check_psk_unix_mode(bad, p).expect_err("group/other bits must fail");
+            assert!(
+                err.contains("chmod 600"),
+                "mode {bad:o} error missing chmod 600 hint: {err}"
+            );
+        }
     }
 }

@@ -55,10 +55,12 @@ fi
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     systemctl stop hwbox-watch.service >/dev/null 2>&1 || true
     systemctl disable hwbox-watch.service >/dev/null 2>&1 || true
+    systemctl stop hwbox-receiver.service >/dev/null 2>&1 || true
+    systemctl disable hwbox-receiver.service >/dev/null 2>&1 || true
     systemctl disable hwbox-collect.service >/dev/null 2>&1 || true
 fi
 
-rm -f "${UNITDIR}/hwbox-watch.service" "${UNITDIR}/hwbox-collect.service"
+rm -f "${UNITDIR}/hwbox-watch.service" "${UNITDIR}/hwbox-receiver.service" "${UNITDIR}/hwbox-collect.service"
 rm -f "${PREFIX}/bin/hwbox"
 
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then

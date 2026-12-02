@@ -11,3 +11,7 @@ description = "Zero-unsafe wire protocol, fault event, incident report, and API 
 crc32fast.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[[example]]
+name = "ingest_client_rust"
+path = "../../examples/ingest_client_rust.rs"

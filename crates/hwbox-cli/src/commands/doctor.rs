@@ -12,9 +12,13 @@ use hwbox_proto::ingest::{
     IngestFrameV1, THROTTLE_FAN_FAULT, THROTTLE_POWER_LIMIT, THROTTLE_PROCHOT,
     THROTTLE_PSU_REDUNDANCY_LOST, THROTTLE_THERMAL, THROTTLE_VRM_ALERT,
 };
+use hwbox_proto::udp::sanitize_remote_hostname;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{discover_all_dropin_providers, DiscoveredDropin, HwboxConfig};
+use crate::config::{
+    discover_all_dropin_providers, load_psk_file, DiscoveredDropin, HwboxConfig,
+    MAX_REMOTE_UDP_TARGETS,
+};
 use crate::telemetry::dropin_exec::{
     apply_json_map_to_frame, execute_dropin, run_baseline_command_checked, DropinExecError,
 };
@@ -471,7 +475,10 @@ pub fn run_doctor_with_options(
         });
     }
 
-    // 11. Telemetry provider discovery chain (read-only: never touch live watch ingest socket)
+    // 11. Remote UDP blackbox mirroring configuration (`[remote_udp]`)
+    checks.push(check_remote_udp_config(cfg));
+
+    // 12. Telemetry provider discovery chain (read-only: never touch live watch ingest socket)
     let tm_clock = Arc::new(SystemClock);
     let tm = TelemetryManager::new_readonly(cfg, tm_clock);
     let providers = tm.discover_status();
@@ -489,6 +496,106 @@ pub fn run_doctor_with_options(
         checks,
         providers,
         provider_tests,
+    }
+}
+
+fn check_remote_udp_config(cfg: &HwboxConfig) -> DoctorCheck {
+    let ru = &cfg.remote_udp;
+    if !ru.enabled {
+        return DoctorCheck {
+            name: "remote_udp".to_string(),
+            status: "info".to_string(),
+            detail: "remote_udp mirroring disabled".to_string(),
+            hint: None,
+        };
+    }
+
+    let mut issues: Vec<String> = Vec::new();
+    let mut hints: Vec<String> = Vec::new();
+
+    let non_empty_targets: Vec<&str> = ru
+        .targets
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if non_empty_targets.is_empty() {
+        issues.push("targets list is empty".to_string());
+        hints.push(format!(
+            "Configure 1 to {MAX_REMOTE_UDP_TARGETS} host:port endpoints under [remote_udp] targets"
+        ));
+    } else if non_empty_targets.len() > MAX_REMOTE_UDP_TARGETS {
+        issues.push(format!(
+            "{} targets configured (exceeds max {})",
+            non_empty_targets.len(),
+            MAX_REMOTE_UDP_TARGETS
+        ));
+        hints.push(format!(
+            "Limit [remote_udp] targets to at most {MAX_REMOTE_UDP_TARGETS} endpoints"
+        ));
+    }
+
+    if let Some(ref override_name) = ru.hostname_override {
+        let trimmed = override_name.trim();
+        if !trimmed.is_empty() {
+            if let Err(e) = sanitize_remote_hostname(trimmed) {
+                issues.push(format!("invalid hostname_override '{trimmed}': {e}"));
+                hints.push(
+                    "Set [remote_udp] hostname_override to 1..=64 ASCII [A-Za-z0-9._-] without '..' or leading '.'"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    let mut psk_len: Option<usize> = None;
+    if let Some(ref psk_path) = ru.psk_file {
+        match load_psk_file(psk_path) {
+            Ok(bytes) => {
+                psk_len = Some(bytes.len());
+            }
+            Err(e) => {
+                issues.push(format!("psk_file invalid: {e}"));
+                hints.push(format!(
+                    "Ensure {} is a regular file with >= 16 bytes and owner-only permissions (`chmod 600 {}`)",
+                    psk_path.display(),
+                    psk_path.display()
+                ));
+            }
+        }
+    }
+
+    if !issues.is_empty() {
+        return DoctorCheck {
+            name: "remote_udp".to_string(),
+            status: "warn".to_string(),
+            detail: format!("enabled with issues: {}", issues.join("; ")),
+            hint: Some(hints.join("; ")),
+        };
+    }
+
+    match psk_len {
+        Some(len) => DoctorCheck {
+            name: "remote_udp".to_string(),
+            status: "ok".to_string(),
+            detail: format!(
+                "enabled with {} target(s), HMAC-SHA256 PSK loaded ({len} bytes)",
+                non_empty_targets.len()
+            ),
+            hint: None,
+        },
+        None => DoctorCheck {
+            name: "remote_udp".to_string(),
+            status: "ok".to_string(),
+            detail: format!(
+                "enabled with {} target(s), unauthenticated (no psk_file)",
+                non_empty_targets.len()
+            ),
+            hint: Some(
+                "Configure [remote_udp] psk_file (`chmod 600`, >= 16 bytes) and start receiver with `--require-auth` for HMAC-SHA256 authentication"
+                    .to_string(),
+            ),
+        },
     }
 }
 
@@ -1253,6 +1360,99 @@ mod tests {
 
         // Exercise human renderer cleanly
         print_human_report(&report);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn doctor_remote_udp_check_validates_disabled_ok_and_misconfigurations() {
+        use crate::config::RemoteUdpConfig;
+
+        let base = temp_dir("remote-udp-doc");
+        let sysroot = base.join("sysroot");
+        fs::create_dir_all(&sysroot).expect("mkdir sysroot");
+        let sysfs = RealSysfs::with_root(&sysroot);
+
+        // 1. Disabled -> info
+        let cfg_dis = HwboxConfig {
+            state_dir: base.join("state"),
+            providers_dirs: Vec::new(),
+            enable_turbostat: false,
+            enable_sensors: false,
+            ..HwboxConfig::default()
+        };
+        let r_dis = run_doctor(&cfg_dis, &sysfs);
+        let c_dis = r_dis
+            .checks
+            .iter()
+            .find(|c| c.name == "remote_udp")
+            .expect("remote_udp check");
+        assert_eq!(c_dis.status, "info");
+        assert!(c_dis.detail.contains("disabled"));
+
+        // 2. Enabled with valid targets + valid PSK -> ok
+        let psk_path = base.join("good.psk");
+        fs::write(&psk_path, b"0123456789abcdef0123456789abcdef\n").expect("write psk");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&psk_path, fs::Permissions::from_mode(0o600)).expect("chmod 600");
+        }
+        let cfg_ok = HwboxConfig {
+            remote_udp: RemoteUdpConfig {
+                enabled: true,
+                targets: vec!["192.0.2.10:51400".to_string()],
+                psk_file: Some(psk_path),
+                hostname_override: Some("node-sim-01".to_string()),
+                send_every_n_frames: 1,
+            },
+            ..cfg_dis.clone()
+        };
+        let r_ok = run_doctor(&cfg_ok, &sysfs);
+        let c_ok = r_ok
+            .checks
+            .iter()
+            .find(|c| c.name == "remote_udp")
+            .expect("remote_udp ok");
+        assert_eq!(c_ok.status, "ok");
+        assert!(c_ok.detail.contains("HMAC-SHA256 PSK loaded (32 bytes)"));
+        assert!(c_ok.hint.is_none());
+
+        // 3. Enabled with >4 targets, traversal hostname_override, and short PSK -> warn with chmod 600 hint
+        let short_psk = base.join("short.psk");
+        fs::write(&short_psk, b"too-short\n").expect("write short psk");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&short_psk, fs::Permissions::from_mode(0o600)).expect("chmod 600");
+        }
+        let cfg_bad = HwboxConfig {
+            remote_udp: RemoteUdpConfig {
+                enabled: true,
+                targets: vec![
+                    "192.0.2.10:51400".to_string(),
+                    "192.0.2.11:51400".to_string(),
+                    "192.0.2.12:51400".to_string(),
+                    "192.0.2.13:51400".to_string(),
+                    "192.0.2.14:51400".to_string(),
+                ],
+                psk_file: Some(short_psk),
+                hostname_override: Some("../evil".to_string()),
+                send_every_n_frames: 1,
+            },
+            ..cfg_dis
+        };
+        let r_bad = run_doctor(&cfg_bad, &sysfs);
+        let c_bad = r_bad
+            .checks
+            .iter()
+            .find(|c| c.name == "remote_udp")
+            .expect("remote_udp bad");
+        assert_eq!(c_bad.status, "warn");
+        assert!(c_bad.detail.contains("exceeds max 4"));
+        assert!(c_bad.detail.contains("invalid hostname_override"));
+        assert!(c_bad.detail.contains("psk_file invalid"));
+        assert!(c_bad.hint.as_deref().unwrap_or("").contains("chmod 600"));
 
         let _ = fs::remove_dir_all(&base);
     }

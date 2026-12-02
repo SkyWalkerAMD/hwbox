@@ -1,3 +1,17 @@
+hwbox (0.2.0-1) unstable; urgency=medium
+
+  * Release v0.2.0:
+    - Add 364-byte remote UDP blackbox mirroring (HwboxUdpPacketV1 with
+      optional HMAC-SHA256, hwbox receiver with --require-auth/--max-hosts/
+      --rate-limit-pps, [remote_udp] forwarding in watch, and opt-in
+      hwbox-receiver.service).
+    - Add offline read-only blackbox analyzer (`hwbox analyze --ring <PATH> [--json]`).
+    - Expand read-only Intel PCH and AMD FCH chipset reset whitelists with
+      classifier P1/P2/P3 linkage and zero raw memory or port I/O.
+    - Add Rust and C11 Channel B ingest reference clients under examples/.
+
+ -- hwbox Maintainers <maintainers@example.invalid>  Wed, 02 Dec 2026 23:00:00 +0900
+
 hwbox (0.1.3-1) unstable; urgency=medium
 
   * Release v0.1.3:

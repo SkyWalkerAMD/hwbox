@@ -1,5 +1,5 @@
 Name:           hwbox
-Version:        0.1.3
+Version:        0.2.0
 Release:        1%{?dist}
 Summary:        Read-only Linux hardware fault blackbox and reboot root-cause analyzer
 
@@ -37,10 +37,12 @@ rm -rf %{buildroot}
 install -D -m 0755 ./hwbox %{buildroot}%{_bindir}/hwbox
 install -D -m 0644 deploy/hwbox-collect.service %{buildroot}%{_unitdir}/hwbox-collect.service
 install -D -m 0644 deploy/hwbox-watch.service %{buildroot}%{_unitdir}/hwbox-watch.service
+install -D -m 0644 deploy/hwbox-receiver.service %{buildroot}%{_unitdir}/hwbox-receiver.service
 install -D -m 0644 deploy/hwbox.toml.example %{buildroot}%{_sysconfdir}/hwbox/hwbox.toml.example
 install -D -m 0644 deploy/providers.d.example/90-custom-json.toml.example \
     %{buildroot}%{_sysconfdir}/hwbox/providers.d/90-custom-json.toml.example
 install -d -m 0755 %{buildroot}%{_sharedstatedir}/hwbox
+install -d -m 0750 %{buildroot}%{_sharedstatedir}/hwbox/receiver
 install -d -m 0755 %{buildroot}%{_sysconfdir}/hwbox/providers.d
 
 %post
@@ -51,6 +53,7 @@ fi
 %preun
 if [ "$1" -eq 0 ] && command -v systemctl >/dev/null 2>&1; then
     systemctl --no-reload disable --now hwbox-watch.service >/dev/null 2>&1 || :
+    systemctl --no-reload disable --now hwbox-receiver.service >/dev/null 2>&1 || :
     systemctl --no-reload disable hwbox-collect.service >/dev/null 2>&1 || :
 fi
 
@@ -65,13 +68,23 @@ fi
 %{_bindir}/hwbox
 %{_unitdir}/hwbox-collect.service
 %{_unitdir}/hwbox-watch.service
+%{_unitdir}/hwbox-receiver.service
 %dir %{_sysconfdir}/hwbox
 %dir %attr(0755, root, root) %{_sysconfdir}/hwbox/providers.d
 %config(noreplace) %attr(0644, root, root) %{_sysconfdir}/hwbox/hwbox.toml.example
 %config(noreplace) %attr(0644, root, root) %{_sysconfdir}/hwbox/providers.d/90-custom-json.toml.example
 %dir %{_sharedstatedir}/hwbox
+%dir %attr(0750, root, root) %{_sharedstatedir}/hwbox/receiver
 
 %changelog
+* Wed Dec 02 2026 hwbox Maintainers <maintainers@example.invalid> - 0.2.0-1
+- Add 364-byte authenticated remote UDP blackbox mirroring (HwboxUdpPacketV1,
+  HMAC-SHA256, hwbox receiver, [remote_udp] forwarding, hwbox-receiver.service)
+  and offline ring analyzer (`hwbox analyze --ring <PATH> [--json]`).
+- Expand read-only Intel PCH and AMD FCH chipset reset whitelists (0 /dev/mem)
+  and wire chipset events into the P1/P2/P3 classifier.
+- Add zero-dependency Rust and C11 Channel B ingest reference clients.
+
 * Wed Dec 02 2026 hwbox Maintainers <maintainers@example.invalid> - 0.1.3-1
 - Switch Linux SystemClock::now_monotonic_ns() to kernel CLOCK_MONOTONIC so
   service restarts never reset blackbox frame mono_ns back to 0.

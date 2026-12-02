@@ -5,6 +5,12 @@ use std::io::Write;
 
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
+use hwbox_decode::chipset_reset::{
+    amd_chipset_reset_to_fault_events, decode_amd_fch_s5_reset_status, decode_intel_gen_pmcon,
+    extract_amd_s5_reset_status_from_logs, intel_chipset_reset_to_fault_events,
+    CODE_CHIPSET_AMD_SYNC_FLOOD, CODE_CHIPSET_GRACEFUL_SHUTDOWN, CODE_CHIPSET_PWR_FLR,
+    CODE_CHIPSET_THERMAL_TRIP, CODE_CHIPSET_WATCHDOG_RESET,
+};
 use hwbox_decode::classifier::{classify_incident, slice_tail_window, ClassificationInput};
 use hwbox_decode::cper::{
     cper_block_to_fault_events, format_uefi_guid, parse_bert_table_header, parse_cper_status_block,
@@ -1759,4 +1765,253 @@ fn v013_slice_tail_window_and_classifier_extreme_timestamp_fuzz() {
             assert!(!out.verdict.summary.is_empty());
         }
     }
+}
+
+#[test]
+fn deterministic_1000_iterations_chipset_reset_registers_and_logs_never_panic() {
+    let mut rng = XorShift64::new(0x0200_C419_5E70_5EED);
+    let wdt_identities: [Option<&str>; 5] = [
+        None,
+        Some("iTCO_wdt"),
+        Some("SP5100 TCO timer"),
+        Some("ipmi_watchdog"),
+        Some("custom\x1b[31mwdt\x07"),
+    ];
+    let log_templates: [&str; 10] = [
+        "amd_fch: S5_RESET_STATUS=0x01000000",
+        "kernel: PMxC0: 0x00000004 thermal event",
+        "kernel: S5_RESET_STATUS=0xffffffff invalid",
+        "kernel: S5_RESET_STATUS=0x",
+        "kernel: S5_RESET_STATUS=not_hex",
+        "kernel: PMxC0=0xdeadbeefcafebabe1234 overflow",
+        "kernel: AMD SyncFlood detected on socket 0",
+        "kernel: sync_flood status cleared\x1b[2J\x07",
+        "normal boot message without register",
+        "S5_RESET_STATUS: 0x20200000",
+    ];
+
+    for iter in 0..1_000usize {
+        let pmcon_a = match iter % 6 {
+            0 => 0,
+            1 => u32::MAX,
+            2 => 1u32 << (iter % 32),
+            _ => rng.next_u64() as u32,
+        };
+        let pmcon_b = match (iter / 6) % 6 {
+            0 => 0,
+            1 => u32::MAX,
+            2 => 1u32 << (iter % 32),
+            _ => rng.next_u64() as u32,
+        };
+        let amd_raw = match iter % 7 {
+            0 => 0,
+            1 => u32::MAX,
+            2 => 1u32 << (iter % 32),
+            _ => rng.next_u64() as u32,
+        };
+
+        let intel = decode_intel_gen_pmcon(pmcon_a, pmcon_b);
+        assert_eq!(intel.gen_pmcon_a, pmcon_a);
+        assert_eq!(intel.gen_pmcon_b, pmcon_b);
+        assert_eq!(intel.pwr_flr, (pmcon_b & (1 << 1)) != 0);
+
+        let amd = decode_amd_fch_s5_reset_status(amd_raw);
+        assert_eq!(amd.raw, amd_raw);
+        assert_eq!(amd.sync_flood, (amd_raw & (1 << 24)) != 0);
+        assert_eq!(amd.thermal_trip, (amd_raw & (1 << 2)) != 0);
+        assert_eq!(amd.watchdog_rst, (amd_raw & (1 << 21)) != 0);
+
+        // Build random + templated log lines and fuzz log extractor.
+        let line_count = (rng.next_u64() % 6) as usize;
+        let mut log_lines = Vec::with_capacity(line_count);
+        for _ in 0..line_count {
+            if rng.next_u64() % 2 == 0 {
+                let tpl = log_templates[(rng.next_u64() as usize) % log_templates.len()];
+                log_lines.push(tpl.to_string());
+            } else {
+                let rlen = (rng.next_u64() % 64) as usize;
+                let mut raw_bytes = vec![0u8; rlen];
+                for b in &mut raw_bytes {
+                    *b = (rng.next_u64() & 0xff) as u8;
+                }
+                let mut line = String::from_utf8_lossy(&raw_bytes).into_owned();
+                if rng.next_u64() % 3 == 0 {
+                    line.push_str(&format!(" S5_RESET_STATUS=0x{:x}", rng.next_u64() as u32));
+                }
+                log_lines.push(line);
+            }
+        }
+        if let Some((extracted_val, matched_line)) =
+            extract_amd_s5_reset_status_from_logs(&log_lines)
+        {
+            assert_ne!(extracted_val, u32::MAX);
+            assert!(
+                !matched_line.bytes().any(|b| b < 0x20 || b == 0x7f),
+                "control char leaked in matched AMD S5 log line: {matched_line:?}"
+            );
+            let _ = decode_amd_fch_s5_reset_status(extracted_val);
+        }
+
+        let bdf = if iter % 5 == 0 {
+            "0000:00:1f.0\x1b[31m\x07"
+        } else if iter % 5 == 1 {
+            ""
+        } else {
+            "0000:00:14.0"
+        };
+        let wdt_id = wdt_identities[(rng.next_u64() as usize) % wdt_identities.len()];
+        let wdt_bs = if rng.next_u64() % 2 == 0 {
+            Some(rng.next_u64() as u32)
+        } else {
+            None
+        };
+
+        let intel_evs =
+            intel_chipset_reset_to_fault_events(bdf, 0x8086, 0x7A84, &intel, wdt_id, wdt_bs);
+        let amd_evs = amd_chipset_reset_to_fault_events(
+            bdf,
+            0x1022,
+            0x790B,
+            if iter % 8 == 0 { None } else { Some(&amd) },
+            wdt_id,
+            wdt_bs,
+            if iter % 3 == 0 {
+                "journald_log\x07"
+            } else {
+                "sysfs_s5_reset_status"
+            },
+        );
+
+        for ev in intel_evs.iter().chain(amd_evs.iter()) {
+            assert!(
+                !ev.summary.bytes().any(|b| b < 0x20 || b == 0x7f),
+                "control char leaked in chipset FaultEvent summary: {:?}",
+                ev.summary
+            );
+        }
+
+        // Feed synthesized chipset events into `classify_incident` -> 0 panics.
+        let mut combined = intel_evs;
+        combined.extend(amd_evs);
+        let out = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &combined,
+            blackbox_frames: &[],
+            prev_boot_id: Some("boot-chipset-prev"),
+            current_boot_id: "boot-chipset-curr",
+            boot_changed: iter % 2 == 0,
+        });
+        assert!(!out.verdict.summary.is_empty());
+    }
+
+    // Explicit invariants for key Intel PCH & AMD FCH fault codes through `classify_incident`:
+    // 1. Intel PWR_FLR -> P1 PowerLoss.
+    let intel_pwr = decode_intel_gen_pmcon(0, 1 << 1);
+    let pwr_evs =
+        intel_chipset_reset_to_fault_events("0000:00:1f.0", 0x8086, 0x7A84, &intel_pwr, None, None);
+    assert!(pwr_evs.iter().any(|e| e.code == CODE_CHIPSET_PWR_FLR));
+    let pwr_out = classify_incident(&ClassificationInput {
+        kind: IncidentKind::BootCollect,
+        events: &pwr_evs,
+        blackbox_frames: &[],
+        prev_boot_id: Some("b-prev"),
+        current_boot_id: "b-curr",
+        boot_changed: true,
+    });
+    assert_eq!(pwr_out.verdict.priority, VerdictPriority::P1);
+    assert_eq!(pwr_out.verdict.category, RebootCategory::PowerLoss);
+
+    // 2. AMD SYNC_FLOOD -> P2 SyncFlood.
+    let amd_sf = decode_amd_fch_s5_reset_status(1 << 24);
+    let sf_evs = amd_chipset_reset_to_fault_events(
+        "0000:00:14.0",
+        0x1022,
+        0x790B,
+        Some(&amd_sf),
+        None,
+        None,
+        "journald_log",
+    );
+    assert!(sf_evs.iter().any(|e| e.code == CODE_CHIPSET_AMD_SYNC_FLOOD));
+    let sf_out = classify_incident(&ClassificationInput {
+        kind: IncidentKind::BootCollect,
+        events: &sf_evs,
+        blackbox_frames: &[],
+        prev_boot_id: Some("b-prev"),
+        current_boot_id: "b-curr",
+        boot_changed: true,
+    });
+    assert_eq!(sf_out.verdict.priority, VerdictPriority::P2);
+    assert_eq!(sf_out.verdict.category, RebootCategory::SyncFlood);
+
+    // 3. AMD THERMAL_TRIP -> P1 ThermalTrip; AMD WATCHDOG_RST -> P3 WatchdogTimeout.
+    let amd_th = decode_amd_fch_s5_reset_status(1 << 2);
+    let th_evs = amd_chipset_reset_to_fault_events(
+        "0000:00:14.0",
+        0x1022,
+        0x790B,
+        Some(&amd_th),
+        None,
+        None,
+        "sysfs_s5_reset_status",
+    );
+    assert!(th_evs.iter().any(|e| e.code == CODE_CHIPSET_THERMAL_TRIP));
+    let th_out = classify_incident(&ClassificationInput {
+        kind: IncidentKind::BootCollect,
+        events: &th_evs,
+        blackbox_frames: &[],
+        prev_boot_id: Some("b-prev"),
+        current_boot_id: "b-curr",
+        boot_changed: true,
+    });
+    assert_eq!(th_out.verdict.priority, VerdictPriority::P1);
+    assert_eq!(th_out.verdict.category, RebootCategory::ThermalTrip);
+
+    let amd_wdt = decode_amd_fch_s5_reset_status(1 << 21);
+    let wdt_evs = amd_chipset_reset_to_fault_events(
+        "0000:00:14.0",
+        0x1022,
+        0x790B,
+        Some(&amd_wdt),
+        None,
+        None,
+        "sysfs_s5_reset_status",
+    );
+    assert!(wdt_evs
+        .iter()
+        .any(|e| e.code == CODE_CHIPSET_WATCHDOG_RESET));
+    let wdt_out = classify_incident(&ClassificationInput {
+        kind: IncidentKind::BootCollect,
+        events: &wdt_evs,
+        blackbox_frames: &[],
+        prev_boot_id: Some("b-prev"),
+        current_boot_id: "b-curr",
+        boot_changed: true,
+    });
+    assert_eq!(wdt_out.verdict.priority, VerdictPriority::P3);
+    assert_eq!(wdt_out.verdict.category, RebootCategory::WatchdogTimeout);
+
+    // 4. Pure AMD SHUTDOWN/SOFTWARE_RST informational event never triggers P0-P3.
+    let amd_graceful = decode_amd_fch_s5_reset_status((1 << 18) | (1 << 22));
+    let gr_evs = amd_chipset_reset_to_fault_events(
+        "0000:00:14.0",
+        0x1022,
+        0x790B,
+        Some(&amd_graceful),
+        None,
+        None,
+        "sysfs_s5_reset_status",
+    );
+    assert!(gr_evs
+        .iter()
+        .any(|e| e.code == CODE_CHIPSET_GRACEFUL_SHUTDOWN));
+    let gr_out = classify_incident(&ClassificationInput {
+        kind: IncidentKind::BootCollect,
+        events: &gr_evs,
+        blackbox_frames: &[],
+        prev_boot_id: Some("b-prev"),
+        current_boot_id: "b-curr",
+        boot_changed: true,
+    });
+    assert_eq!(gr_out.verdict.priority, VerdictPriority::P4);
 }

@@ -1,11 +1,12 @@
 /*
- * c_layout_check.c - C11 ABI layout and canonical frame test vector verification
- * for `schemas/ingest-v1.h`.
+ * c_layout_check.c - C11 ABI layout and canonical packet/frame test vector
+ * verification for `schemas/ingest-v1.h` and `schemas/udp-v1.h`.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "../schemas/ingest-v1.h"
+#include "../schemas/udp-v1.h"
 
 #include <inttypes.h>
 #include <stddef.h>
@@ -45,11 +46,11 @@ static int host_is_little_endian(void) {
 
 int main(void) {
     if (!host_is_little_endian()) {
-        fprintf(stderr, "FAIL: hwbox-ingest-v1 wire layout test requires a little-endian host\n");
+        fprintf(stderr, "FAIL: hwbox wire layout test requires a little-endian host\n");
         return 1;
     }
 
-    /* Runtime verification of size and every struct field offset. */
+    /* Runtime verification of hwbox_ingest_frame_v1_t size and every field offset. */
     CHECK_EQ(sizeof(hwbox_ingest_frame_v1_t), 256u);
     CHECK_EQ(offsetof(hwbox_ingest_frame_v1_t, magic), 0u);
     CHECK_EQ(offsetof(hwbox_ingest_frame_v1_t, version), 4u);
@@ -134,9 +135,61 @@ int main(void) {
     CHECK_EQ(frame.presence_mask, UINT64_C(0x0000000000000219));
     CHECK_EQ(frame.crc32, UINT32_C(0x1446ed07));
 
+    /* Runtime verification of hwbox_udp_packet_v1_t size, constants, and all 8 field offsets. */
+    CHECK_EQ(sizeof(hwbox_udp_packet_v1_t), 364u);
+    CHECK_EQ(offsetof(hwbox_udp_packet_v1_t, magic), 0u);
+    CHECK_EQ(offsetof(hwbox_udp_packet_v1_t, version), 4u);
+    CHECK_EQ(offsetof(hwbox_udp_packet_v1_t, flags), 6u);
+    CHECK_EQ(offsetof(hwbox_udp_packet_v1_t, hostname_len), 8u);
+    CHECK_EQ(offsetof(hwbox_udp_packet_v1_t, reserved), 10u);
+    CHECK_EQ(offsetof(hwbox_udp_packet_v1_t, hostname), 12u);
+    CHECK_EQ(offsetof(hwbox_udp_packet_v1_t, hmac_sha256), 76u);
+    CHECK_EQ(offsetof(hwbox_udp_packet_v1_t, frame), 108u);
+
+    CHECK_EQ(HWBOX_UDP_PACKET_SIZE, 364u);
+    CHECK_EQ(HWBOX_UDP_VERSION, 1u);
+    CHECK_EQ(HWBOX_UDP_FLAG_HMAC_SHA256, 0x0001u);
+    CHECK_EQ(HWBOX_UDP_MAX_HOSTNAME_LEN, 64u);
+    CHECK_EQ(HWBOX_UDP_HMAC_LEN, 32u);
+    CHECK_EQ(HWBOX_UDP_FRAME_LEN, 256u);
+
+    /* Construct canonical hwbox_udp_packet_v1_t wrapping the canonical 256B frame. */
+    const char *hostname = "node-sim-01";
+    const size_t hostname_len = strlen(hostname);
+    hwbox_udp_packet_v1_t pkt;
+    memset(&pkt, 0, sizeof(pkt));
+
+    pkt.magic[0] = HWBOX_UDP_MAGIC_0;
+    pkt.magic[1] = HWBOX_UDP_MAGIC_1;
+    pkt.magic[2] = HWBOX_UDP_MAGIC_2;
+    pkt.magic[3] = HWBOX_UDP_MAGIC_3;
+    pkt.version = HWBOX_UDP_VERSION;
+    pkt.flags = 0u;
+    pkt.hostname_len = (uint16_t)hostname_len;
+    pkt.reserved = 0u;
+    memcpy(pkt.hostname, hostname, hostname_len);
+    memcpy(pkt.frame, &frame, sizeof(frame));
+
+    const uint8_t *raw_pkt = (const uint8_t *)&pkt;
+    CHECK_EQ(raw_pkt[0], (uint8_t)'H');
+    CHECK_EQ(raw_pkt[1], (uint8_t)'W');
+    CHECK_EQ(raw_pkt[2], (uint8_t)'B');
+    CHECK_EQ(raw_pkt[3], (uint8_t)'U');
+    CHECK_EQ(pkt.hostname_len, 11u);
+    CHECK_EQ(memcmp(pkt.hostname, hostname, hostname_len), 0);
+    CHECK_EQ(pkt.hostname[hostname_len], 0u);
+    CHECK_EQ(memcmp(&raw_pkt[108], &frame, HWBOX_UDP_FRAME_LEN), 0);
+    CHECK_EQ(raw_pkt[108], HWBOX_FRAME_MAGIC_0);
+    CHECK_EQ(raw_pkt[109], HWBOX_FRAME_MAGIC_1);
+    CHECK_EQ(raw_pkt[110], HWBOX_FRAME_MAGIC_2);
+    CHECK_EQ(raw_pkt[111], HWBOX_FRAME_MAGIC_3);
+    CHECK_EQ(ieee_crc32(&raw_pkt[108], 252u), UINT32_C(0x1446ed07));
+
     printf(
-        "c_layout_check: OK (size=%zu, boot_id_hash=0x%016" PRIx64 ", presence_mask=0x%016" PRIx64 ", crc32=0x%08" PRIx32 ")\n",
+        "c_layout_check: OK (ingest_size=%zu, udp_size=%zu, boot_id_hash=0x%016" PRIx64
+        ", presence_mask=0x%016" PRIx64 ", crc32=0x%08" PRIx32 ")\n",
         sizeof(hwbox_ingest_frame_v1_t),
+        sizeof(hwbox_udp_packet_v1_t),
         frame.boot_id_hash,
         frame.presence_mask,
         frame.crc32

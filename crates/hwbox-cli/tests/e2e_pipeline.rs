@@ -17,6 +17,7 @@ use flate2::Compression;
 use hwbox_decode::cper::GUID_PLATFORM_MEMORY;
 use hwbox_decode::wtmp::{UTMP_RECORD_SIZE, UT_BOOT_TIME, UT_RUN_LVL};
 use hwbox_os::fs_atomic::write_file_atomic;
+use hwbox_proto::hash::sha256_hex;
 use hwbox_proto::ingest::{
     IngestFrameV1, FRAME_MAGIC, FRAME_SIZE, FRAME_TYPE_FAULT_PULSE, FRAME_TYPE_MARKER,
     FRAME_TYPE_TELEMETRY, MARKER_RUNTIME_FAULT, MARKER_SERVICE_STOP, MARKER_SHUTDOWN_SIGNAL,
@@ -25,6 +26,10 @@ use hwbox_proto::ingest::{
     PRESENCE_THROTTLE, PRESENCE_TJMAX, PRESENCE_UNCORE_MHZ, PRESENCE_VCORE, PRESENCE_VRM_TEMP,
     PROVIDER_EXEC_JSON, PROVIDER_NATIVE, PROVIDER_STATE_FALLBACK, PROVIDER_STATE_OK,
     PROVIDER_TURBOSTAT, THROTTLE_PROCHOT, THROTTLE_PSU_REDUNDANCY_LOST, THROTTLE_THERMAL,
+};
+use hwbox_proto::udp::{
+    compute_packet_hmac, HwboxUdpPacketV1, UDP_OFF_HMAC_SHA256, UDP_OFF_HOSTNAME,
+    UDP_OFF_HOSTNAME_LEN,
 };
 use serde_json::Value;
 
@@ -3871,4 +3876,624 @@ fn e2e_22_v013_post_restart_prochot_tail_triggers_p1() {
         "expected blackbox:throttle_prochot in P1 primary evidence: {primary_ids:?}"
     );
     assert_eq!(report["silent_reset_summary"]["window_frames_10s"], 5);
+}
+
+fn write_test_psk_file(path: &Path, key: &[u8]) {
+    fs::write(path, key).expect("write test PSK file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("chmod 600 test PSK");
+    }
+}
+
+#[test]
+fn e2e_23_udp_watch_receiver_analyze_ring_hmac_loopback() {
+    let env = TestEnv::new("23-v020-udp-hmac-analyze-ring");
+    let watch_boot = "b2300000-0000-0000-0000-000000000001";
+    let burst_boot = "b2300000-0000-0000-0000-000000000002";
+    env.write_base_host(watch_boot, "node-sim-01");
+    env.write_sysfs("sys/class/hwmon/hwmon0/name", b"coretemp\n");
+    env.write_sysfs("sys/class/hwmon/hwmon0/temp1_input", b"71000\n");
+
+    let free_port = {
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("bind ephemeral udp port");
+        sock.local_addr().expect("local addr").port()
+    };
+    let bind_addr = format!("127.0.0.1:{free_port}");
+    let data_dir = env.root.join("receiver_data");
+    let psk_path = env.root.join("udp.psk");
+    let psk = b"hwbox-sim-psk-v020-32-bytes-key!";
+    write_test_psk_file(&psk_path, psk);
+
+    // Expect 14 total authenticated packets:
+    //   2 from real `hwbox watch --once` (`[remote_udp]` HMAC pipeline)
+    //  +11 telemetry frames across a 10s/3s window (`seq = 10..=20`)
+    //  + 1 `FRAME_TYPE_FAULT_PULSE` (`seq = 21`)
+    let mut receiver = ChildGuard::new(
+        Command::new(hwbox_bin())
+            .args([
+                "receiver",
+                "--bind",
+                &bind_addr,
+                "--data-dir",
+                &data_dir.to_string_lossy(),
+                "--psk-file",
+                &psk_path.to_string_lossy(),
+                "--require-auth",
+                "--ring-size-mib",
+                "1",
+                "--max-packets",
+                "14",
+                "--timeout-ms",
+                "10000",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn authenticated hwbox receiver"),
+    );
+
+    let ready_deadline = Instant::now() + Duration::from_secs(5);
+    while !data_dir.is_dir() {
+        assert!(
+            Instant::now() < ready_deadline,
+            "timed out waiting for receiver to bind {bind_addr}"
+        );
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    // 1. Run real `hwbox watch --once` configured with `[remote_udp]` HMAC forwarding.
+    let mut watch_toml = fs::read_to_string(&env.config_path).expect("read hwbox.toml");
+    watch_toml.push_str(&format!(
+        "\n[remote_udp]\n\
+         enabled = true\n\
+         targets = [{}]\n\
+         psk_file = {}\n\
+         hostname_override = \"node-sim-01\"\n\
+         send_every_n_frames = 1\n",
+        serde_json::to_string(&bind_addr).expect("quote target"),
+        toml_quote(&psk_path),
+    ));
+    fs::write(&env.config_path, watch_toml).expect("write [remote_udp] config");
+
+    let cfg = env.config_path.to_string_lossy().into_owned();
+    let state = env.state_dir.to_string_lossy().into_owned();
+    let watch_out = env.run_hwbox(&["watch", "--once", "--config", &cfg, "--state-dir", &state]);
+    assert!(
+        watch_out.status.success(),
+        "hwbox watch --once with [remote_udp] failed: {}",
+        String::from_utf8_lossy(&watch_out.stderr)
+    );
+
+    // 2. Send 11 HMAC-signed telemetry frames (`seq=10..=20`, 1s cadence) + 1 FAULT_PULSE (`seq=21`).
+    let sender = UdpSocket::bind("127.0.0.1:0").expect("bind test sender socket");
+    let base_wall_s = 1_700_230_000_i64;
+    for i in 0..=10u64 {
+        let seq = 10 + i;
+        let mut frame = IngestFrameV1::new_telemetry(
+            seq,
+            burst_boot,
+            (100 + i) * 1_000_000_000,
+            (base_wall_s + i as i64) * 1_000_000_000,
+        );
+        frame.provider_kind = PROVIDER_EXEC_JSON;
+        frame.provider_state = PROVIDER_STATE_OK;
+        // Last 3s window is seq=17..=20 (4 frames):
+        //   pkg: 220W -> 280W (+60.0W), busy: 50.0% -> 95.0% (+45.0%)
+        //   peak cpu temp: 86.5C, min vcore: 1185mV
+        let (pkg_mw, cpu_mc, vcore_mv, busy_bp) = match seq {
+            18 => (240_000, 79_000, 1_230, 6_500),
+            19 => (260_000, 83_000, 1_205, 8_000),
+            20 => (280_000, 86_500, 1_185, 9_500),
+            _ => (220_000, 75_000, 1_260, 5_000),
+        };
+        frame.set_pkg_power_mw(Some(pkg_mw));
+        frame.set_cpu_temp_max_mc(Some(cpu_mc));
+        frame.set_tjmax_mc(Some(100_000));
+        frame.set_vcore_mv(Some(vcore_mv));
+        frame.set_cpu_busy_bp(Some(busy_bp));
+
+        let pkt = HwboxUdpPacketV1::new("node-sim-01", frame)
+            .expect("build telemetry udp packet")
+            .encode(Some(psk))
+            .expect("sign telemetry udp packet");
+        sender
+            .send_to(&pkt, &bind_addr)
+            .expect("send telemetry udp packet");
+    }
+
+    let mut pulse = IngestFrameV1::new_marker(
+        21,
+        burst_boot,
+        111 * 1_000_000_000,
+        (base_wall_s + 11) * 1_000_000_000,
+        MARKER_RUNTIME_FAULT,
+        "edac-ce-spike",
+    );
+    pulse.frame_type = FRAME_TYPE_FAULT_PULSE;
+    let pulse_pkt = HwboxUdpPacketV1::new("node-sim-01", pulse)
+        .expect("build fault pulse udp packet")
+        .encode(Some(psk))
+        .expect("sign fault pulse udp packet");
+    sender
+        .send_to(&pulse_pkt, &bind_addr)
+        .expect("send fault pulse udp packet");
+
+    let recv_status = receiver.wait_with_timeout(Duration::from_secs(10));
+    assert!(
+        recv_status.success(),
+        "authenticated hwbox receiver exited with {recv_status:?}"
+    );
+
+    let host_dir = data_dir.join("node-sim-01");
+    let ring_path = host_dir.join("blackbox.ring");
+    assert!(
+        ring_path.is_file(),
+        "expected archived ring at {}",
+        ring_path.display()
+    );
+
+    // 3. Verify `hwbox api status --api 1 --state-dir <data-dir>/node-sim-01` reads the ring cleanly.
+    let api_status = env.run_hwbox(&[
+        "api",
+        "status",
+        "--api",
+        "1",
+        "--state-dir",
+        &host_dir.to_string_lossy(),
+    ]);
+    assert!(
+        api_status.status.success(),
+        "hwbox api status failed: {}",
+        String::from_utf8_lossy(&api_status.stderr)
+    );
+    assert!(
+        api_status.stderr.is_empty(),
+        "hwbox api status must emit 0 bytes stderr, got: {}",
+        String::from_utf8_lossy(&api_status.stderr)
+    );
+    let status_json: Value =
+        serde_json::from_slice(&api_status.stdout).expect("parse api status json");
+    assert_eq!(status_json["ok"], true);
+    assert_eq!(status_json["data"]["ring_exists"], true);
+    assert_eq!(status_json["data"]["ring_valid_frames"], 14);
+
+    // 4. Verify `hwbox analyze --ring <ring> --json` is strictly read-only (SHA-256 unchanged)
+    //    and reports exact 10s/3s telemetry statistics.
+    let sha_before = sha256_hex(&fs::read(&ring_path).expect("read ring before analyze"));
+    let analyze = env.run_hwbox(&["analyze", "--ring", &ring_path.to_string_lossy(), "--json"]);
+    assert!(
+        analyze.status.success(),
+        "hwbox analyze --ring --json failed: {}",
+        String::from_utf8_lossy(&analyze.stderr)
+    );
+    let sha_after = sha256_hex(&fs::read(&ring_path).expect("read ring after analyze"));
+    assert_eq!(
+        sha_before, sha_after,
+        "hwbox analyze --ring MUST NOT modify blackbox.ring bytes"
+    );
+
+    let report: Value =
+        serde_json::from_slice(&analyze.stdout).expect("parse analyze --ring --json");
+    assert_eq!(report["total_valid_frames"], 14);
+    assert_eq!(report["boot_frames"], 12);
+
+    let summary = &report["silent_reset_summary"];
+    assert_eq!(summary["window_frames_10s"], 11);
+    let peak_w = summary["peak_pkg_power_w"]
+        .as_f64()
+        .expect("peak_pkg_power_w");
+    assert!(
+        (peak_w - 280.0).abs() < 1e-3,
+        "expected peak_pkg_power_w == 280.0, got {peak_w}"
+    );
+    let peak_c = summary["peak_cpu_temp_c"]
+        .as_f64()
+        .expect("peak_cpu_temp_c");
+    assert!(
+        (peak_c - 86.5).abs() < 1e-3,
+        "expected peak_cpu_temp_c == 86.5, got {peak_c}"
+    );
+    assert_eq!(summary["min_vcore_mv"], 1185);
+    let delta_w = summary["delta_pkg_power_w"]
+        .as_f64()
+        .expect("delta_pkg_power_w");
+    assert!(
+        (delta_w - 60.0).abs() < 1e-3,
+        "expected delta_pkg_power_w == 60.0, got {delta_w}"
+    );
+    let delta_busy = summary["delta_cpu_busy_pct"]
+        .as_f64()
+        .expect("delta_cpu_busy_pct");
+    assert!(
+        (delta_busy - 45.0).abs() < 1e-3,
+        "expected delta_cpu_busy_pct == 45.0, got {delta_busy}"
+    );
+}
+
+#[test]
+fn e2e_24_udp_receiver_adversarial_security_and_limits() {
+    let env = TestEnv::new("24-v020-udp-security-limits");
+    let data_dir = env.root.join("recv_sec");
+
+    // 1. `--require-auth` without `--psk-file` MUST fail immediately with non-zero exit code.
+    let no_psk_out = env.run_hwbox(&[
+        "receiver",
+        "--bind",
+        "127.0.0.1:0",
+        "--data-dir",
+        &data_dir.to_string_lossy(),
+        "--require-auth",
+    ]);
+    assert!(
+        !no_psk_out.status.success(),
+        "receiver --require-auth without --psk-file must exit non-zero"
+    );
+
+    // 2. Spawn hardened receiver with `--require-auth --max-hosts 2 --rate-limit-pps 3 --max-packets 6`.
+    let free_port = {
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("bind ephemeral udp port");
+        sock.local_addr().expect("local addr").port()
+    };
+    let bind_addr = format!("127.0.0.1:{free_port}");
+    let psk_path = env.root.join("sec.psk");
+    let psk = b"hwbox-sec-psk-v020-32-bytes-key!";
+    write_test_psk_file(&psk_path, psk);
+
+    let mut receiver = ChildGuard::new(
+        Command::new(hwbox_bin())
+            .args([
+                "receiver",
+                "--bind",
+                &bind_addr,
+                "--data-dir",
+                &data_dir.to_string_lossy(),
+                "--psk-file",
+                &psk_path.to_string_lossy(),
+                "--require-auth",
+                "--ring-size-mib",
+                "1",
+                "--max-hosts",
+                "2",
+                "--rate-limit-pps",
+                "3",
+                "--max-packets",
+                "6",
+                "--timeout-ms",
+                "8000",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn hardened hwbox receiver"),
+    );
+
+    let ready_deadline = Instant::now() + Duration::from_secs(5);
+    while !data_dir.is_dir() {
+        assert!(
+            Instant::now() < ready_deadline,
+            "timed out waiting for hardened receiver to bind {bind_addr}"
+        );
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    let sender = UdpSocket::bind("127.0.0.1:0").expect("bind adversarial sender");
+    let boot_id = "b2400000-0000-0000-0000-000000000001";
+    let make_frame = |seq: u64| {
+        let mut f = IngestFrameV1::new_telemetry(
+            seq,
+            boot_id,
+            seq * 1_000_000_000,
+            1_700_240_000_000_000_000 + (seq as i64) * 1_000_000_000,
+        );
+        f.set_pkg_power_mw(Some(200_000));
+        f
+    };
+
+    // (a) 1-bit flipped HMAC packet -> rejected (no host dir created).
+    let mut bad_hmac = HwboxUdpPacketV1::new("bad-hmac-host", make_frame(1))
+        .expect("build bad-hmac packet")
+        .encode(Some(psk))
+        .expect("sign bad-hmac packet");
+    bad_hmac[UDP_OFF_HMAC_SHA256] ^= 0x01;
+    sender
+        .send_to(&bad_hmac, &bind_addr)
+        .expect("send bad-hmac packet");
+
+    // (b) Unsigned 364B HWBU packet AND legacy 256B HWBX packet under `--require-auth` -> rejected.
+    let unsigned_pkt = HwboxUdpPacketV1::new("unsigned-host", make_frame(1))
+        .expect("build unsigned packet")
+        .encode(None)
+        .expect("encode unsigned packet");
+    sender
+        .send_to(&unsigned_pkt, &bind_addr)
+        .expect("send unsigned packet");
+    let legacy_pkt = make_frame(1).encode();
+    sender
+        .send_to(&legacy_pkt, &bind_addr)
+        .expect("send legacy HWBX packet");
+
+    // (c) Forged `../evil` hostname packet with valid recomputed HMAC -> rejected (0 `evil` dir).
+    let mut forged_evil = HwboxUdpPacketV1::new("node-sim-01", make_frame(1))
+        .expect("build base for traversal packet")
+        .encode(Some(psk))
+        .expect("encode base for traversal packet");
+    let evil_host = b"../evil";
+    forged_evil[UDP_OFF_HOSTNAME_LEN..UDP_OFF_HOSTNAME_LEN + 2]
+        .copy_from_slice(&(evil_host.len() as u16).to_le_bytes());
+    forged_evil[UDP_OFF_HOSTNAME..UDP_OFF_HOSTNAME + 64].fill(0);
+    forged_evil[UDP_OFF_HOSTNAME..UDP_OFF_HOSTNAME + evil_host.len()].copy_from_slice(evil_host);
+    let evil_tag = compute_packet_hmac(psk, &forged_evil);
+    forged_evil[UDP_OFF_HMAC_SHA256..UDP_OFF_HMAC_SHA256 + 32].copy_from_slice(&evil_tag);
+    sender
+        .send_to(&forged_evil, &bind_addr)
+        .expect("send traversal packet");
+
+    // (d) Register host #1 (`node-sim-02`, 1 packet), then send tight burst of 8 packets for
+    //     host #2 (`node-sim-01`) exceeding `--rate-limit-pps 3` -> excess frames dropped.
+    let host2_p1 = HwboxUdpPacketV1::new("node-sim-02", make_frame(1))
+        .expect("node-sim-02 p1")
+        .encode(Some(psk))
+        .expect("sign node-sim-02 p1");
+    sender
+        .send_to(&host2_p1, &bind_addr)
+        .expect("send node-sim-02 p1");
+
+    for seq in 1..=8u64 {
+        let pkt = HwboxUdpPacketV1::new("node-sim-01", make_frame(seq))
+            .expect("node-sim-01 burst")
+            .encode(Some(psk))
+            .expect("sign node-sim-01 burst");
+        sender
+            .send_to(&pkt, &bind_addr)
+            .expect("send node-sim-01 burst");
+    }
+
+    // (e) Send 3 valid signed packets for host #3 (`node-sim-03`) -> all rejected by `--max-hosts 2`.
+    for seq in 1..=3u64 {
+        let pkt = HwboxUdpPacketV1::new("node-sim-03", make_frame(seq))
+            .expect("node-sim-03 pkt")
+            .encode(Some(psk))
+            .expect("sign node-sim-03 pkt");
+        sender
+            .send_to(&pkt, &bind_addr)
+            .expect("send node-sim-03 pkt");
+    }
+
+    // Brief pause so receiver processes `node-sim-03` rejections, then send remaining packets
+    // on `node-sim-02` to reach `--max-packets 6` cleanly without waiting for timeout.
+    thread::sleep(Duration::from_millis(30));
+    for seq in 2..=3u64 {
+        let pkt = HwboxUdpPacketV1::new("node-sim-02", make_frame(seq))
+            .expect("node-sim-02 completion")
+            .encode(Some(psk))
+            .expect("sign node-sim-02 completion");
+        sender
+            .send_to(&pkt, &bind_addr)
+            .expect("send node-sim-02 completion");
+    }
+
+    let status = receiver.wait_with_timeout(Duration::from_secs(10));
+    assert!(
+        status.success(),
+        "hardened hwbox receiver exited with {status:?}"
+    );
+
+    // Assert ZERO directories leaked for rejected hosts or path traversal.
+    for forbidden in [
+        data_dir.join("bad-hmac-host"),
+        data_dir.join("unsigned-host"),
+        data_dir.join("127.0.0.1"),
+        data_dir.join("evil"),
+        env.root.join("evil"),
+        data_dir.join("node-sim-03"),
+    ] {
+        assert!(
+            !forbidden.exists(),
+            "forbidden directory/file unexpectedly created: {}",
+            forbidden.display()
+        );
+    }
+
+    // Assert exact 2 host directories exist (`node-sim-01` and `node-sim-02`).
+    let mut host_dirs: Vec<String> = fs::read_dir(&data_dir)
+        .expect("read receiver data_dir")
+        .filter_map(Result::ok)
+        .filter(|e| e.path().is_dir())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    host_dirs.sort();
+    assert_eq!(
+        host_dirs,
+        vec!["node-sim-01".to_string(), "node-sim-02".to_string()],
+        "expected exactly 2 host directories under --max-hosts 2"
+    );
+
+    // Verify rate limiter dropped excess frames from the 8-packet burst to `node-sim-01`.
+    let host1_frames = read_ring_frames(&data_dir.join("node-sim-01").join("blackbox.ring"));
+    assert!(
+        !host1_frames.is_empty() && host1_frames.len() <= 4,
+        "expected rate limiter (--rate-limit-pps 3) to cap 8-packet burst to <=4 stored frames, got {}",
+        host1_frames.len()
+    );
+    let host2_frames = read_ring_frames(&data_dir.join("node-sim-02").join("blackbox.ring"));
+    assert!(
+        !host2_frames.is_empty(),
+        "expected stored frames for node-sim-02"
+    );
+}
+
+#[test]
+fn e2e_25_chipset_reset_intel_pch_amd_fch_and_non_whitelist_e2e() {
+    // (a) Intel whitelisted PCH (0x8086:0x7A84, class 0x060100, GEN_PMCON_B bit 1 PWR_FLR=1)
+    //     -> P1 + power_loss + CHIPSET_PWR_FLR.
+    {
+        let env = TestEnv::new("25a-v020-intel-pch-pwrflr");
+        let prev_boot = "b2500000-0000-0000-0000-000000000001";
+        let curr_boot = "b2500000-0000-0000-0000-000000000002";
+        env.write_base_host(curr_boot, "node-sim-01");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+        env.write_sysfs(
+            "sys/kernel/security/lockdown",
+            b"[none] integrity confidentiality\n",
+        );
+
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.0/vendor", b"0x8086\n");
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.0/device", b"0x7a84\n");
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.0/class", b"0x060100\n");
+        let mut pci_cfg = vec![0u8; 256];
+        pci_cfg[0xA0..0xA4].copy_from_slice(&0u32.to_le_bytes());
+        pci_cfg[0xA4..0xA8].copy_from_slice(&(1u32 << 1).to_le_bytes()); // PWR_FLR = 1
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.0/config", &pci_cfg);
+
+        env.run_collect();
+        let (_inc_dir, report) = env.load_latest_report();
+        assert_eq!(report["verdict"]["priority"], "P1");
+        assert_eq!(report["verdict"]["category"], "power_loss");
+        let events = report["events"].as_array().expect("events array");
+        assert!(
+            events.iter().any(|e| e["code"] == "CHIPSET_PWR_FLR"),
+            "expected CHIPSET_PWR_FLR event: {events:?}"
+        );
+    }
+
+    // (b) AMD FCH (0x1022:0x790B, S5_RESET_STATUS=0x01000000 sync_flood via var/log/journal_prev.log)
+    //     -> P2 + sync_flood + CHIPSET_AMD_SYNC_FLOOD.
+    {
+        let env = TestEnv::new("25b-v020-amd-fch-syncflood");
+        let prev_boot = "b2500000-0000-0000-0000-000000000003";
+        let curr_boot = "b2500000-0000-0000-0000-000000000004";
+        env.write_base_host(curr_boot, "node-sim-01");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+        env.write_sysfs(
+            "sys/kernel/security/lockdown",
+            b"[none] integrity confidentiality\n",
+        );
+
+        env.write_sysfs("sys/bus/pci/devices/0000_00_14.0/vendor", b"0x1022\n");
+        env.write_sysfs("sys/bus/pci/devices/0000_00_14.0/device", b"0x790b\n");
+        env.write_sysfs("sys/bus/pci/devices/0000_00_14.0/class", b"0x0c0500\n");
+        env.write_sysfs(
+            "var/log/journal_prev.log",
+            b"kernel: amd_fch: S5_RESET_STATUS=0x01000000\n",
+        );
+
+        env.run_collect();
+        let (_inc_dir, report) = env.load_latest_report();
+        assert_eq!(report["verdict"]["priority"], "P2");
+        assert_eq!(report["verdict"]["category"], "sync_flood");
+        let events = report["events"].as_array().expect("events array");
+        assert!(
+            events.iter().any(|e| e["code"] == "CHIPSET_AMD_SYNC_FLOOD"),
+            "expected CHIPSET_AMD_SYNC_FLOOD event: {events:?}"
+        );
+    }
+
+    // (c) AMD FCH (S5_RESET_STATUS=0x00000004 thermal_trip via fixture)
+    //     -> P1 + thermal_trip + CHIPSET_THERMAL_TRIP.
+    {
+        let env = TestEnv::new("25c-v020-amd-fch-thermtrip");
+        let prev_boot = "b2500000-0000-0000-0000-000000000005";
+        let curr_boot = "b2500000-0000-0000-0000-000000000006";
+        env.write_base_host(curr_boot, "node-sim-01");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+        env.write_sysfs(
+            "sys/kernel/security/lockdown",
+            b"[none] integrity confidentiality\n",
+        );
+
+        env.write_sysfs("sys/bus/pci/devices/0000_00_14.0/vendor", b"0x1022\n");
+        env.write_sysfs("sys/bus/pci/devices/0000_00_14.0/device", b"0x790b\n");
+        env.write_sysfs("sys/bus/pci/devices/0000_00_14.0/class", b"0x0c0500\n");
+        env.write_sysfs("hwbox_fixture/chipset/amd_s5_reset_status", b"0x00000004\n");
+
+        env.run_collect();
+        let (_inc_dir, report) = env.load_latest_report();
+        assert_eq!(report["verdict"]["priority"], "P1");
+        assert_eq!(report["verdict"]["category"], "thermal_trip");
+        let events = report["events"].as_array().expect("events array");
+        assert!(
+            events.iter().any(|e| e["code"] == "CHIPSET_THERMAL_TRIP"),
+            "expected CHIPSET_THERMAL_TRIP event: {events:?}"
+        );
+    }
+
+    // (d) AMD FCH (S5_RESET_STATUS=0x00200000 watchdog_rst via fixture)
+    //     -> P3 + watchdog_timeout + CHIPSET_WATCHDOG_RESET.
+    {
+        let env = TestEnv::new("25d-v020-amd-fch-watchdog");
+        let prev_boot = "b2500000-0000-0000-0000-000000000007";
+        let curr_boot = "b2500000-0000-0000-0000-000000000008";
+        env.write_base_host(curr_boot, "node-sim-01");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+        env.write_sysfs(
+            "sys/kernel/security/lockdown",
+            b"[none] integrity confidentiality\n",
+        );
+
+        env.write_sysfs("sys/bus/pci/devices/0000_00_14.0/vendor", b"0x1022\n");
+        env.write_sysfs("sys/bus/pci/devices/0000_00_14.0/device", b"0x790b\n");
+        env.write_sysfs("sys/bus/pci/devices/0000_00_14.0/class", b"0x0c0500\n");
+        env.write_sysfs("hwbox_fixture/chipset/amd_s5_reset_status", b"0x00200000\n");
+
+        env.run_collect();
+        let (_inc_dir, report) = env.load_latest_report();
+        assert_eq!(report["verdict"]["priority"], "P3");
+        assert_eq!(report["verdict"]["category"], "watchdog_timeout");
+        let events = report["events"].as_array().expect("events array");
+        assert!(
+            events.iter().any(|e| e["code"] == "CHIPSET_WATCHDOG_RESET"),
+            "expected CHIPSET_WATCHDOG_RESET event: {events:?}"
+        );
+    }
+
+    // (e) Non-whitelisted PCI device (0x8086:0x1234, class 0x020000, fake PWR_FLR=1 in config)
+    //     -> safely skipped (chipset_reset Unavailable, ZERO chipset fault events!).
+    {
+        let env = TestEnv::new("25e-v020-non-whitelist-skipped");
+        let prev_boot = "b2500000-0000-0000-0000-000000000009";
+        let curr_boot = "b2500000-0000-0000-0000-00000000000a";
+        env.write_base_host(curr_boot, "node-sim-01");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+        env.write_sysfs(
+            "sys/kernel/security/lockdown",
+            b"[none] integrity confidentiality\n",
+        );
+
+        env.write_sysfs("sys/bus/pci/devices/0000_00_02.0/vendor", b"0x8086\n");
+        env.write_sysfs("sys/bus/pci/devices/0000_00_02.0/device", b"0x1234\n");
+        env.write_sysfs("sys/bus/pci/devices/0000_00_02.0/class", b"0x020000\n");
+        let mut fake_cfg = vec![0u8; 256];
+        fake_cfg[0xA4..0xA8].copy_from_slice(&(1u32 << 1).to_le_bytes()); // fake PWR_FLR=1
+        env.write_sysfs("sys/bus/pci/devices/0000_00_02.0/config", &fake_cfg);
+
+        env.run_collect();
+        let (_inc_dir, report) = env.load_latest_report();
+        let chipset_status = report["collectors_status"]
+            .as_array()
+            .expect("collectors_status array")
+            .iter()
+            .find(|c| c["name"] == "chipset_reset")
+            .expect("chipset_reset status entry");
+        assert_eq!(
+            chipset_status["status"], "unavailable",
+            "non-whitelisted PCI device must report chipset_reset as unavailable: {chipset_status}"
+        );
+        let events = report["events"].as_array().expect("events array");
+        assert!(
+            !events.iter().any(|e| {
+                e["subsystem"] == "chipset_reset"
+                    || e["code"]
+                        .as_str()
+                        .is_some_and(|c| c.starts_with("CHIPSET_"))
+            }),
+            "non-whitelisted PCI device must emit ZERO chipset fault events: {events:?}"
+        );
+    }
 }
