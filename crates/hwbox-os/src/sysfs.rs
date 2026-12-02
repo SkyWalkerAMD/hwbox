@@ -172,6 +172,28 @@ impl SysfsAccess for RealSysfs {
     }
 }
 
+/// Read a PCIe device or parent bridge's `max_link_width` from `sys/bus/pci/devices/<entry>/max_link_width`.
+///
+/// Returns `None` when the file is absent, unreadable, invalid, `0`, or `255` (PCIe unknown sentinel).
+pub fn read_pcie_parent_max_link_width(sysfs: &dyn SysfsAccess, parent_entry: &str) -> Option<u32> {
+    let raw = sysfs
+        .read_to_string(&format!(
+            "sys/bus/pci/devices/{parent_entry}/max_link_width"
+        ))
+        .ok()?;
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix('x')
+        .or_else(|| trimmed.strip_prefix('X'))
+        .unwrap_or(trimmed);
+    let w = stripped.parse::<u32>().ok()?;
+    if w == 0 || w == 255 {
+        None
+    } else {
+        Some(w)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,6 +271,56 @@ mod tests {
         assert_eq!(
             sysfs.list_dir("sys/demo").unwrap(),
             vec!["a_file", "exact", "oversize", "z_file"]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_pcie_parent_max_link_width_variants() {
+        let dir = temp_root("pcie-width");
+        let base = dir.join("sys/bus/pci/devices");
+        for (entry, content) in [
+            ("0000_00_01.0", "4"),
+            ("0000_00_02.0", "x8\n"),
+            ("0000_00_03.0", "X16 \n"),
+            ("0000_00_04.0", "0\n"),
+            ("0000_00_05.0", "255\n"),
+            ("0000_00_06.0", "unknown\n"),
+        ] {
+            let dev_dir = base.join(entry);
+            fs::create_dir_all(&dev_dir).unwrap();
+            fs::write(dev_dir.join("max_link_width"), content).unwrap();
+        }
+
+        let sysfs = RealSysfs::with_root(&dir);
+        assert_eq!(
+            read_pcie_parent_max_link_width(&sysfs, "0000_00_01.0"),
+            Some(4)
+        );
+        assert_eq!(
+            read_pcie_parent_max_link_width(&sysfs, "0000_00_02.0"),
+            Some(8)
+        );
+        assert_eq!(
+            read_pcie_parent_max_link_width(&sysfs, "0000_00_03.0"),
+            Some(16)
+        );
+        assert_eq!(
+            read_pcie_parent_max_link_width(&sysfs, "0000_00_04.0"),
+            None
+        );
+        assert_eq!(
+            read_pcie_parent_max_link_width(&sysfs, "0000_00_05.0"),
+            None
+        );
+        assert_eq!(
+            read_pcie_parent_max_link_width(&sysfs, "0000_00_06.0"),
+            None
+        );
+        assert_eq!(
+            read_pcie_parent_max_link_width(&sysfs, "0000_00_99.0"),
+            None
         );
 
         let _ = fs::remove_dir_all(&dir);

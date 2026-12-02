@@ -1,3 +1,16 @@
+hwbox (0.1.1-1) unstable; urgency=medium
+
+  * Release v0.1.1:
+    - Skip PCIe bridge (0x0604xx) width alerts, clamp endpoint expected width by
+      parent max_link_width, downgrade static zero-AER mismatches to Info, and
+      escalate runtime link-width drops in watch.
+    - Filter removable/virtual/zero-size/optical block devices and split static
+      ioerr_cnt baselines (Info) from live runtime watch increments (Error).
+    - Add 5 read-only blackbox ring tail-frame fields to hwbox api status.
+    - Ensure canonical leading '/' on Linux paths shown by hwbox doctor.
+
+ -- hwbox Maintainers <maintainers@example.invalid>  Wed, 02 Dec 2026 18:30:00 +0900
+
 hwbox (0.1.0-1) unstable; urgency=medium
 
   * Initial public release (v0.1.0):

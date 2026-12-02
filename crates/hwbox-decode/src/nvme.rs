@@ -1,6 +1,8 @@
 //! NVMe Identify ELPE, SMART/Health Log (512B), Error Information Log (64B slots),
 //! and Linux block `ioerr_cnt` hex counter decoders.
 
+use std::collections::BTreeMap;
+
 use hwbox_proto::api::sanitize_control_chars;
 use hwbox_proto::fault::{CorrelationKey, FaultEvent, Severity, Subsystem};
 use serde::{Deserialize, Serialize};
@@ -160,6 +162,191 @@ pub fn parse_block_ioerr_cnt(text: &str) -> Result<u64, DecodeError> {
         context: "block_ioerr_cnt",
         detail: format!("invalid hexadecimal ioerr_cnt '{trimmed}': {e}"),
     })
+}
+
+/// Point-in-time Linux `/sys/block/<dev>` metadata and `ioerr_cnt` sample.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockDeviceSample {
+    pub name: String,
+    pub pcie_bdf: Option<String>,
+    pub ioerr_cnt: u64,
+    pub iodone_cnt: Option<u64>,
+    pub removable: Option<u8>,
+    pub size_sectors: Option<u64>,
+    pub scsi_type: Option<u32>,
+}
+
+/// Returns `true` if a block device is virtual, removable, zero-capacity, or CD/DVD-ROM
+/// and must be excluded from block `ioerr_cnt` fault alerts.
+pub fn is_filtered_virtual_or_removable_block(sample: &BlockDeviceSample) -> bool {
+    let name = sample.name.trim();
+    name.starts_with("sr")
+        || name.starts_with("fd")
+        || name.starts_with("loop")
+        || name.starts_with("ram")
+        || name.starts_with("dm-")
+        || name.starts_with("md")
+        || name.starts_with("zram")
+        || sample.removable == Some(1)
+        || sample.size_sectors == Some(0)
+        || sample.scsi_type == Some(5)
+}
+
+/// Evaluate boot-time static `/sys/block/*/device/ioerr_cnt` snapshots.
+///
+/// Returns `(events, skipped_removable_or_virtual)`.
+pub fn evaluate_block_ioerr_snapshot(samples: &[BlockDeviceSample]) -> (Vec<FaultEvent>, usize) {
+    let mut events = Vec::new();
+    let mut skipped_removable_or_virtual = 0usize;
+
+    for sample in samples {
+        if is_filtered_virtual_or_removable_block(sample) {
+            skipped_removable_or_virtual += 1;
+            continue;
+        }
+        if sample.ioerr_cnt == 0 {
+            continue;
+        }
+
+        let dev_clean = sanitize_control_chars(sample.name.trim());
+        let dev_slug = sanitize_id_segment(&dev_clean);
+        let norm_bdf = sample
+            .pcie_bdf
+            .as_deref()
+            .map(|b| sanitize_control_chars(b).trim().to_ascii_lowercase())
+            .filter(|b| !b.is_empty());
+        let corr_keys = match &norm_bdf {
+            Some(bdf) => vec![CorrelationKey::PcieBdf(bdf.clone())],
+            None => Vec::new(),
+        };
+
+        events.push(make_nvme_event(
+            format!("block-ioerr-{dev_slug}"),
+            Subsystem::StorageBlock,
+            Severity::Info,
+            "BLOCK_IOERR_CNT",
+            format!(
+                "Block device {dev_clean} static baseline ioerr_cnt={} (0x{:x})",
+                sample.ioerr_cnt, sample.ioerr_cnt
+            ),
+            corr_keys,
+            json!({
+                "source": "block_ioerr_cnt",
+                "mode": "static_baseline",
+                "device": dev_clean,
+                "ioerr_cnt": sample.ioerr_cnt,
+                "iodone_cnt": sample.iodone_cnt,
+                "removable": sample.removable,
+                "size_sectors": sample.size_sectors,
+                "scsi_type": sample.scsi_type,
+                "pcie_bdf": norm_bdf,
+            }),
+        ));
+    }
+
+    (events, skipped_removable_or_virtual)
+}
+
+/// Stateful runtime `/sys/block/*/device/ioerr_cnt` delta monitor for `hwbox watch`.
+#[derive(Debug, Clone, Default)]
+pub struct BlockIoErrMonitorState {
+    baselines: BTreeMap<String, u64>,
+    next_event_seq: u64,
+}
+
+impl BlockIoErrMonitorState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn update(&mut self, now_mono_ns: u64, samples: &[BlockDeviceSample]) -> Vec<FaultEvent> {
+        let mut events = Vec::new();
+        let ts_ns = i64::try_from(now_mono_ns).ok();
+
+        for sample in samples {
+            if is_filtered_virtual_or_removable_block(sample) {
+                continue;
+            }
+            let dev_clean = sanitize_control_chars(sample.name.trim());
+            if dev_clean.is_empty() {
+                continue;
+            }
+
+            let Some(prev) = self.baselines.get(&dev_clean).copied() else {
+                self.baselines.insert(dev_clean, sample.ioerr_cnt);
+                continue;
+            };
+
+            if sample.ioerr_cnt == prev {
+                continue;
+            }
+
+            let dev_slug = sanitize_id_segment(&dev_clean);
+            let norm_bdf = sample
+                .pcie_bdf
+                .as_deref()
+                .map(|b| sanitize_control_chars(b).trim().to_ascii_lowercase())
+                .filter(|b| !b.is_empty());
+            let corr_keys = match &norm_bdf {
+                Some(bdf) => vec![CorrelationKey::PcieBdf(bdf.clone())],
+                None => Vec::new(),
+            };
+
+            self.baselines.insert(dev_clean.clone(), sample.ioerr_cnt);
+            self.next_event_seq = self.next_event_seq.saturating_add(1);
+            let seq = self.next_event_seq;
+
+            if sample.ioerr_cnt < prev {
+                let mut ev = make_nvme_event(
+                    format!("block-ioerr-reset-{dev_slug}-{seq}"),
+                    Subsystem::StorageBlock,
+                    Severity::Info,
+                    "BLOCK_IOERR_COUNTER_RESET",
+                    format!(
+                        "Block device {dev_clean} ioerr_cnt reset from {prev} to {}; baseline re-initialized",
+                        sample.ioerr_cnt
+                    ),
+                    corr_keys,
+                    json!({
+                        "source": "block_ioerr_cnt",
+                        "mode": "runtime_delta",
+                        "device": dev_clean,
+                        "prev_ioerr_cnt": prev,
+                        "ioerr_cnt": sample.ioerr_cnt,
+                        "pcie_bdf": norm_bdf,
+                    }),
+                );
+                ev.timestamp_ns = ts_ns;
+                events.push(ev);
+            } else {
+                let delta = sample.ioerr_cnt - prev;
+                let mut ev = make_nvme_event(
+                    format!("block-ioerr-inc-{dev_slug}-{seq}"),
+                    Subsystem::StorageBlock,
+                    Severity::Error,
+                    "BLOCK_IOERR_INCREMENT",
+                    format!(
+                        "Block device {dev_clean} ioerr_cnt incremented by +{delta} ({prev} -> {})",
+                        sample.ioerr_cnt
+                    ),
+                    corr_keys,
+                    json!({
+                        "source": "block_ioerr_cnt",
+                        "mode": "runtime_delta",
+                        "device": dev_clean,
+                        "delta": delta,
+                        "prev_ioerr_cnt": prev,
+                        "ioerr_cnt": sample.ioerr_cnt,
+                        "pcie_bdf": norm_bdf,
+                    }),
+                );
+                ev.timestamp_ns = ts_ns;
+                events.push(ev);
+            }
+        }
+
+        events
+    }
 }
 
 /// Convert decoded NVMe SMART log, error log entries, and block `ioerr_cnt` into `FaultEvent`s.
@@ -349,12 +536,13 @@ pub fn nvme_to_fault_events(
             events.push(make_nvme_event(
                 format!("block-ioerr-{dev_slug}"),
                 Subsystem::StorageBlock,
-                Severity::Error,
+                Severity::Info,
                 "BLOCK_IOERR_CNT",
-                format!("Block device {dev_clean} reported ioerr_cnt={cnt} (0x{cnt:x})"),
+                format!("Block device {dev_clean} static baseline ioerr_cnt={cnt} (0x{cnt:x})"),
                 corr_keys,
                 json!({
                     "source": "block_ioerr_cnt",
+                    "mode": "static_baseline",
                     "device": dev_clean,
                     "pcie_bdf": norm_bdf,
                     "ioerr_cnt": cnt,
@@ -545,5 +733,199 @@ mod tests {
                 .correlation_keys
                 .contains(&CorrelationKey::PcieBdf("0000:01:00.0".to_string())));
         }
+        let ro_ev = events
+            .iter()
+            .find(|e| e.code == "NVME_SMART_READ_ONLY")
+            .unwrap();
+        assert_eq!(ro_ev.severity, Severity::Error);
+        let blk_ev = events.iter().find(|e| e.code == "BLOCK_IOERR_CNT").unwrap();
+        assert_eq!(blk_ev.severity, Severity::Info);
+        assert_eq!(blk_ev.details["mode"], "static_baseline");
+    }
+
+    #[test]
+    fn block_device_filter_covers_virtual_removable_zero_size_and_rom() {
+        let fixed_disk = BlockDeviceSample {
+            name: "sda".to_string(),
+            pcie_bdf: Some("0000:01:00.0".to_string()),
+            ioerr_cnt: 6,
+            iodone_cnt: Some(100),
+            removable: Some(0),
+            size_sectors: Some(1_000_000),
+            scsi_type: Some(0),
+        };
+        assert!(!is_filtered_virtual_or_removable_block(&fixed_disk));
+
+        for prefix_name in ["sr0", "fd0", "loop0", "ram0", "dm-0", "md0", "zram0"] {
+            let mut s = fixed_disk.clone();
+            s.name = prefix_name.to_string();
+            assert!(
+                is_filtered_virtual_or_removable_block(&s),
+                "expected {prefix_name} to be filtered"
+            );
+        }
+
+        let mut removable = fixed_disk.clone();
+        removable.removable = Some(1);
+        assert!(is_filtered_virtual_or_removable_block(&removable));
+
+        let mut zero_size = fixed_disk.clone();
+        zero_size.size_sectors = Some(0);
+        assert!(is_filtered_virtual_or_removable_block(&zero_size));
+
+        let mut rom = fixed_disk;
+        rom.scsi_type = Some(5);
+        assert!(is_filtered_virtual_or_removable_block(&rom));
+    }
+
+    #[test]
+    fn evaluate_block_ioerr_snapshot_emits_info_for_real_disk_and_skips_virtual() {
+        let samples = vec![
+            BlockDeviceSample {
+                name: "sda".to_string(),
+                pcie_bdf: Some("0000:02:00.0".to_string()),
+                ioerr_cnt: 6,
+                iodone_cnt: Some(4096),
+                removable: Some(0),
+                size_sectors: Some(1_000_000),
+                scsi_type: Some(0),
+            },
+            BlockDeviceSample {
+                name: "sdb".to_string(),
+                pcie_bdf: None,
+                ioerr_cnt: 0,
+                iodone_cnt: Some(100),
+                removable: Some(0),
+                size_sectors: Some(500_000),
+                scsi_type: Some(0),
+            },
+            BlockDeviceSample {
+                name: "sdc".to_string(),
+                pcie_bdf: None,
+                ioerr_cnt: 0x3de,
+                iodone_cnt: None,
+                removable: Some(1),
+                size_sectors: Some(0),
+                scsi_type: Some(0),
+            },
+            BlockDeviceSample {
+                name: "sr0".to_string(),
+                pcie_bdf: None,
+                ioerr_cnt: 99,
+                iodone_cnt: None,
+                removable: Some(1),
+                size_sectors: Some(2048),
+                scsi_type: Some(5),
+            },
+            BlockDeviceSample {
+                name: "loop0".to_string(),
+                pcie_bdf: None,
+                ioerr_cnt: 5,
+                iodone_cnt: None,
+                removable: Some(0),
+                size_sectors: Some(1024),
+                scsi_type: None,
+            },
+        ];
+
+        let (events, skipped) = evaluate_block_ioerr_snapshot(&samples);
+        assert_eq!(skipped, 3);
+        assert_eq!(events.len(), 1);
+
+        let ev = &events[0];
+        assert_eq!(ev.subsystem, Subsystem::StorageBlock);
+        assert_eq!(ev.severity, Severity::Info);
+        assert_eq!(ev.code, "BLOCK_IOERR_CNT");
+        assert!(ev
+            .correlation_keys
+            .contains(&CorrelationKey::PcieBdf("0000:02:00.0".to_string())));
+        assert_eq!(ev.details["source"], "block_ioerr_cnt");
+        assert_eq!(ev.details["mode"], "static_baseline");
+        assert_eq!(ev.details["device"], "sda");
+        assert_eq!(ev.details["ioerr_cnt"], 6);
+        assert_eq!(ev.details["iodone_cnt"], 4096);
+        assert_eq!(ev.details["removable"], 0);
+        assert_eq!(ev.details["size_sectors"], 1_000_000);
+        assert_eq!(ev.details["scsi_type"], 0);
+        assert_eq!(ev.details["pcie_bdf"], "0000:02:00.0");
+    }
+
+    #[test]
+    fn block_ioerr_monitor_state_tracks_delta_reset_and_ignores_virtual() {
+        let mut monitor = BlockIoErrMonitorState::new();
+
+        let real = |cnt: u64| BlockDeviceSample {
+            name: "sda".to_string(),
+            pcie_bdf: Some("0000:04:00.0".to_string()),
+            ioerr_cnt: cnt,
+            iodone_cnt: Some(1000),
+            removable: Some(0),
+            size_sectors: Some(2_000_000),
+            scsi_type: Some(0),
+        };
+        let usb_virtual = |cnt: u64| BlockDeviceSample {
+            name: "sdb".to_string(),
+            pcie_bdf: None,
+            ioerr_cnt: cnt,
+            iodone_cnt: None,
+            removable: Some(1),
+            size_sectors: Some(0),
+            scsi_type: Some(0),
+        };
+        let cdrom = |cnt: u64| BlockDeviceSample {
+            name: "sr0".to_string(),
+            pcie_bdf: None,
+            ioerr_cnt: cnt,
+            iodone_cnt: None,
+            removable: Some(1),
+            size_sectors: Some(1000),
+            scsi_type: Some(5),
+        };
+
+        // Tick 1: initial baseline establishes counts without emitting errors.
+        let evs1 = monitor.update(1_000_000_000, &[real(7), usb_virtual(10), cdrom(3)]);
+        assert!(evs1.is_empty());
+
+        // Tick 2: unchanged real disk + virtual deltas -> completely ignored.
+        let evs2 = monitor.update(2_000_000_000, &[real(7), usb_virtual(999), cdrom(42)]);
+        assert!(evs2.is_empty());
+
+        // Tick 3: real disk +3 delta -> Severity::Error BLOCK_IOERR_INCREMENT.
+        let evs3 = monitor.update(3_000_000_000, &[real(10), usb_virtual(1200)]);
+        assert_eq!(evs3.len(), 1);
+        let inc = &evs3[0];
+        assert_eq!(inc.subsystem, Subsystem::StorageBlock);
+        assert_eq!(inc.severity, Severity::Error);
+        assert_eq!(inc.code, "BLOCK_IOERR_INCREMENT");
+        assert_eq!(inc.timestamp_ns, Some(3_000_000_000));
+        assert!(inc
+            .correlation_keys
+            .contains(&CorrelationKey::PcieBdf("0000:04:00.0".to_string())));
+        assert_eq!(inc.details["source"], "block_ioerr_cnt");
+        assert_eq!(inc.details["mode"], "runtime_delta");
+        assert_eq!(inc.details["device"], "sda");
+        assert_eq!(inc.details["delta"], 3);
+        assert_eq!(inc.details["prev_ioerr_cnt"], 7);
+        assert_eq!(inc.details["ioerr_cnt"], 10);
+        assert_eq!(inc.details["pcie_bdf"], "0000:04:00.0");
+
+        // Tick 4: counter reset 10 -> 2 -> Severity::Info BLOCK_IOERR_COUNTER_RESET without underflow.
+        let evs4 = monitor.update(4_000_000_000, &[real(2)]);
+        assert_eq!(evs4.len(), 1);
+        let rst = &evs4[0];
+        assert_eq!(rst.subsystem, Subsystem::StorageBlock);
+        assert_eq!(rst.severity, Severity::Info);
+        assert_eq!(rst.code, "BLOCK_IOERR_COUNTER_RESET");
+        assert_eq!(rst.timestamp_ns, Some(4_000_000_000));
+        assert_eq!(rst.details["prev_ioerr_cnt"], 10);
+        assert_eq!(rst.details["ioerr_cnt"], 2);
+
+        // Tick 5: post-reset delta 2 -> 5 -> +3 BLOCK_IOERR_INCREMENT.
+        let evs5 = monitor.update(5_000_000_000, &[real(5)]);
+        assert_eq!(evs5.len(), 1);
+        assert_eq!(evs5[0].code, "BLOCK_IOERR_INCREMENT");
+        assert_eq!(evs5[0].details["delta"], 3);
+        assert_eq!(evs5[0].details["prev_ioerr_cnt"], 2);
+        assert_eq!(evs5[0].details["ioerr_cnt"], 5);
     }
 }

@@ -15,7 +15,9 @@ use hwbox_decode::ipmi::{
     walk_sel_chain,
 };
 use hwbox_decode::kmsg::{classify_kernel_log_line, parse_kmsg_line};
+use hwbox_decode::nvme::BlockIoErrMonitorState;
 use hwbox_decode::pcie_aer::PcieAerMonitorState;
+use hwbox_decode::smbios::SmbiosDimm;
 use hwbox_decode::timeline::{build_correlations, build_timeline};
 use hwbox_os::ipmi_ioctl::{LinuxIpmiDevice, IPMI_SESSION_DEADLINE_MS};
 use hwbox_os::kmsg_reader::KmsgReader;
@@ -28,7 +30,7 @@ use hwbox_proto::ingest::{
     MARKER_WATCH_START,
 };
 use hwbox_proto::report::{
-    BmcClockInfo, CollectorState, CollectorStatus, IncidentKind, IncidentReport,
+    BmcClockInfo, CollectorState, CollectorStatus, HostSummary, IncidentKind, IncidentReport,
     REPORT_SCHEMA_VERSION,
 };
 use serde_json::json;
@@ -36,8 +38,8 @@ use serde_json::json;
 use crate::blackbox::ring::RingBuffer;
 use crate::blackbox::udp::UdpMirror;
 use crate::commands::collect::{
-    collect_edac_samples, collect_nvme_and_block, collect_pcie_samples, read_boot_id,
-    read_host_summary, read_smbios_dimms,
+    collect_block_samples, collect_edac_samples, collect_nvme_and_block, collect_pcie_samples,
+    read_boot_id, read_host_summary, read_smbios_dimms,
 };
 use crate::config::HwboxConfig;
 use crate::store::IncidentStore;
@@ -117,71 +119,102 @@ pub fn run(args: &[String]) -> i32 {
     }
 }
 
-pub fn run_watch_with(
-    cfg: &HwboxConfig,
-    sysfs: &RealSysfs,
-    clock: Arc<dyn Clock>,
-    stop_flag: Arc<AtomicBool>,
-    once: bool,
-) -> Result<(), String> {
-    let ring_path = cfg.state_dir.join("blackbox.ring");
-    let mut ring = RingBuffer::open_or_create(&ring_path, cfg.ring_size_bytes)?;
-    let mirror = cfg
-        .udp_mirror
-        .as_deref()
-        .and_then(|target| match UdpMirror::new(target) {
-            Ok(m) => Some(m),
-            Err(e) => {
-                eprintln!("warning: udp_mirror disabled ({target}): {e}");
-                None
-            }
-        });
+struct WatchSession {
+    ring_path: PathBuf,
+    ring: RingBuffer,
+    mirror: Option<UdpMirror>,
+    store: IncidentStore,
+    tm: TelemetryManager,
+    edac_state: EdacMonitorState,
+    aer_state: PcieAerMonitorState,
+    block_state: BlockIoErrMonitorState,
+    prev_thermal: BTreeMap<String, u64>,
+    last_sel_watermark: Option<(u16, u32)>,
+    last_sel_check_ns: Option<u64>,
+    last_nvme_check_ns: Option<u64>,
+    boot_id: String,
+    host: HostSummary,
+    dimms: Vec<SmbiosDimm>,
+    nvme_bdfs: HashSet<String>,
+    kmsg_reader: Option<KmsgReader>,
+}
 
-    let store = IncidentStore::new(cfg.state_dir.clone(), cfg.retention_max_incidents);
-    let mut tm = TelemetryManager::new(cfg, clock.clone());
-    let mut edac_state = EdacMonitorState::default();
-    let mut aer_state = PcieAerMonitorState::default();
-    let mut prev_thermal: BTreeMap<String, u64> = BTreeMap::new();
-    let mut last_sel_watermark: Option<(u16, u32)> = None;
-    let mut last_sel_check_ns: Option<u64> = None;
-    let mut last_nvme_check_ns: Option<u64> = None;
+impl WatchSession {
+    fn start(cfg: &HwboxConfig, sysfs: &RealSysfs, clock: Arc<dyn Clock>) -> Result<Self, String> {
+        let ring_path = cfg.state_dir.join("blackbox.ring");
+        let mut ring = RingBuffer::open_or_create(&ring_path, cfg.ring_size_bytes)?;
+        let mirror = cfg
+            .udp_mirror
+            .as_deref()
+            .and_then(|target| match UdpMirror::new(target) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    eprintln!("warning: udp_mirror disabled ({target}): {e}");
+                    None
+                }
+            });
 
-    let boot_id = read_boot_id(sysfs, clock.as_ref());
-    let host = read_host_summary(sysfs);
-    let dimms = read_smbios_dimms(sysfs);
-    let nvme_bdfs = discover_nvme_bdfs(sysfs);
+        let store = IncidentStore::new(cfg.state_dir.clone(), cfg.retention_max_incidents);
+        let tm = TelemetryManager::new(cfg, clock.clone());
+        let boot_id = read_boot_id(sysfs, clock.as_ref());
+        let host = read_host_summary(sysfs);
+        let dimms = read_smbios_dimms(sysfs);
+        let nvme_bdfs = discover_nvme_bdfs(sysfs);
 
-    let mut kmsg_reader = if !sysfs.is_custom_root() {
-        KmsgReader::open().ok().map(|mut r| {
-            let _ = r.seek_to_end();
-            r
+        let kmsg_reader = if !sysfs.is_custom_root() {
+            KmsgReader::open().ok().map(|mut r| {
+                let _ = r.seek_to_end();
+                r
+            })
+        } else {
+            None
+        };
+
+        // Emit MARKER_WATCH_START on startup.
+        let start_frame = IngestFrameV1::new_marker(
+            ring.next_seq(),
+            &boot_id,
+            clock.now_monotonic_ns(),
+            clock.now_realtime_ns(),
+            MARKER_WATCH_START,
+            "watch_start",
+        );
+        emit_frame(&mut ring, mirror.as_ref(), &start_frame)?;
+
+        Ok(Self {
+            ring_path,
+            ring,
+            mirror,
+            store,
+            tm,
+            edac_state: EdacMonitorState::default(),
+            aer_state: PcieAerMonitorState::default(),
+            block_state: BlockIoErrMonitorState::default(),
+            prev_thermal: BTreeMap::new(),
+            last_sel_watermark: None,
+            last_sel_check_ns: None,
+            last_nvme_check_ns: None,
+            boot_id,
+            host,
+            dimms,
+            nvme_bdfs,
+            kmsg_reader,
         })
-    } else {
-        None
-    };
+    }
 
-    // Emit MARKER_WATCH_START on startup.
-    let start_frame = IngestFrameV1::new_marker(
-        ring.next_seq(),
-        &boot_id,
-        clock.now_monotonic_ns(),
-        clock.now_realtime_ns(),
-        MARKER_WATCH_START,
-        "watch_start",
-    );
-    emit_frame(&mut ring, mirror.as_ref(), &start_frame)?;
-
-    loop {
-        if is_stopped(&stop_flag) {
-            break;
-        }
-
+    fn step_tick(
+        &mut self,
+        sysfs: &RealSysfs,
+        clock: &dyn Clock,
+        once: bool,
+    ) -> Result<Vec<FaultEvent>, String> {
         let mono_ns = clock.now_monotonic_ns();
         let wall_ns = clock.now_realtime_ns();
         let wall_s = clock.now_realtime_s();
 
-        let mut frame = IngestFrameV1::new_telemetry(ring.next_seq(), &boot_id, mono_ns, wall_ns);
-        let _provider = tm.sample_into_frame(&mut frame, sysfs);
+        let mut frame =
+            IngestFrameV1::new_telemetry(self.ring.next_seq(), &self.boot_id, mono_ns, wall_ns);
+        let _provider = self.tm.sample_into_frame(&mut frame, sysfs);
 
         let mut tick_events: Vec<FaultEvent> = Vec::new();
         let mut nvme_trigger = false;
@@ -193,10 +226,10 @@ pub fn run_watch_with(
             let ue_sum: u64 = edac_samples.iter().map(|s| s.ue_count).sum();
             frame.set_edac_ce_total(Some(ce_sum));
             frame.set_edac_ue_total(Some(ue_sum));
-            tick_events.extend(edac_state.update(mono_ns, &edac_samples, &dimms));
+            tick_events.extend(self.edac_state.update(mono_ns, &edac_samples, &self.dimms));
         }
 
-        // PCIe AER delta check
+        // PCIe AER & link-width runtime drop delta check
         let aer_samples = collect_pcie_samples(sysfs);
         if !aer_samples.is_empty() {
             let aer_sum: u64 = aer_samples
@@ -209,10 +242,10 @@ pub fn run_watch_with(
                 })
                 .sum();
             frame.set_pcie_aer_total(Some(aer_sum));
-            let aer_events = aer_state.update(mono_ns, &aer_samples);
+            let aer_events = self.aer_state.update(mono_ns, &aer_samples);
             for ev in &aer_events {
                 if ev.correlation_keys.iter().any(|k| match k {
-                    CorrelationKey::PcieBdf(bdf) => nvme_bdfs.contains(bdf),
+                    CorrelationKey::PcieBdf(bdf) => self.nvme_bdfs.contains(bdf),
                     _ => false,
                 }) {
                     nvme_trigger = true;
@@ -221,8 +254,14 @@ pub fn run_watch_with(
             tick_events.extend(aer_events);
         }
 
+        // Block device ioerr_cnt runtime delta check (filters removable/virtual/zero-size/ROM)
+        let block_samples = collect_block_samples(sysfs);
+        if !block_samples.is_empty() {
+            tick_events.extend(self.block_state.update(mono_ns, &block_samples));
+        }
+
         // Non-blocking /dev/kmsg poll (Linux)
-        if let Some(ref mut reader) = kmsg_reader {
+        if let Some(ref mut reader) = self.kmsg_reader {
             if let Ok(lines) = reader.read_available_lines(128) {
                 for line in lines {
                     if let Some(rec) = parse_kmsg_line(&line) {
@@ -242,7 +281,7 @@ pub fn run_watch_with(
         // Thermal throttle counter delta check
         let thermal_counts = probe_thermal_throttle(sysfs);
         for (path, val) in thermal_counts {
-            if let Some(&prev) = prev_thermal.get(&path) {
+            if let Some(&prev) = self.prev_thermal.get(&path) {
                 if val > prev {
                     let delta = val - prev;
                     let mut ev = FaultEvent::new(
@@ -257,41 +296,41 @@ pub fn run_watch_with(
                     tick_events.push(ev);
                 }
             }
-            prev_thermal.insert(path, val);
+            self.prev_thermal.insert(path, val);
         }
 
         // Every 60s: check BMC SEL GetSelInfo watermark
-        let due_sel = match last_sel_check_ns {
+        let due_sel = match self.last_sel_check_ns {
             None => !once,
             Some(prev) => mono_ns.saturating_sub(prev) >= SEL_POLL_INTERVAL_NS,
         };
         if due_sel && !sysfs.is_custom_root() {
-            last_sel_check_ns = Some(mono_ns);
+            self.last_sel_check_ns = Some(mono_ns);
             poll_bmc_sel_watermark(
-                clock.as_ref(),
-                &store,
-                &mut last_sel_watermark,
+                clock,
+                &self.store,
+                &mut self.last_sel_watermark,
                 &mut tick_events,
             );
         }
 
         // Every 5m OR immediately on NVMe kmsg / same-BDF AER trigger: poll NVMe
         let due_nvme = nvme_trigger
-            || match last_nvme_check_ns {
+            || match self.last_nvme_check_ns {
                 None => false,
                 Some(prev) => mono_ns.saturating_sub(prev) >= NVME_POLL_INTERVAL_NS,
             };
         if due_nvme {
-            last_nvme_check_ns = Some(mono_ns);
+            self.last_nvme_check_ns = Some(mono_ns);
             let mut tmp_raw = Vec::new();
             let mut tmp_status = Vec::new();
             collect_nvme_and_block(sysfs, &mut tick_events, &mut tmp_raw, &mut tmp_status);
-        } else if last_nvme_check_ns.is_none() {
-            last_nvme_check_ns = Some(mono_ns);
+        } else if self.last_nvme_check_ns.is_none() {
+            self.last_nvme_check_ns = Some(mono_ns);
         }
 
         // Write sampled telemetry frame to blackbox ring + optional UDP mirror.
-        emit_frame(&mut ring, mirror.as_ref(), &frame)?;
+        emit_frame(&mut self.ring, self.mirror.as_ref(), &frame)?;
 
         // Check for immediate runtime fault pulse & immutable incident freeze.
         let trigger_code = tick_events
@@ -300,45 +339,45 @@ pub fn run_watch_with(
             .map(|ev| ev.code.clone());
         if let Some(trigger_code) = trigger_code {
             let mut pulse = IngestFrameV1::new_marker(
-                ring.next_seq(),
-                &boot_id,
+                self.ring.next_seq(),
+                &self.boot_id,
                 clock.now_monotonic_ns(),
                 clock.now_realtime_ns(),
                 MARKER_RUNTIME_FAULT,
                 &trigger_code,
             );
             pulse.frame_type = FRAME_TYPE_FAULT_PULSE;
-            emit_frame(&mut ring, mirror.as_ref(), &pulse)?;
+            emit_frame(&mut self.ring, self.mirror.as_ref(), &pulse)?;
 
-            let recent_frames = RingBuffer::read_valid_frames(&ring_path).unwrap_or_default();
-            let correlations = build_correlations(&tick_events, &dimms);
+            let recent_frames = RingBuffer::read_valid_frames(&self.ring_path).unwrap_or_default();
+            let correlations = build_correlations(&tick_events, &self.dimms);
             let timeline = build_timeline(&tick_events);
             let class_out = classify_incident(&ClassificationInput {
                 kind: IncidentKind::RuntimeFault,
                 events: &tick_events,
                 blackbox_frames: &recent_frames,
-                prev_boot_id: Some(&boot_id),
-                current_boot_id: &boot_id,
+                prev_boot_id: Some(&self.boot_id),
+                current_boot_id: &self.boot_id,
                 boot_changed: false,
             });
 
             let created_at_s = clock.now_realtime_s();
-            let incident_id = store.allocate_incident_id(created_at_s, &boot_id);
+            let incident_id = self.store.allocate_incident_id(created_at_s, &self.boot_id);
             let report = IncidentReport {
                 schema_version: REPORT_SCHEMA_VERSION,
                 incident_id,
                 kind: IncidentKind::RuntimeFault,
                 created_at_s,
-                boot_id: boot_id.clone(),
-                prev_boot_id: Some(boot_id.clone()),
-                host: host.clone(),
+                boot_id: self.boot_id.clone(),
+                prev_boot_id: Some(self.boot_id.clone()),
+                host: self.host.clone(),
                 verdict: class_out.verdict,
                 bmc_clock: BmcClockInfo::default(),
                 silent_reset_summary: class_out.silent_reset_summary,
                 baseline_snapshot: None,
                 correlations,
                 timeline,
-                events: tick_events,
+                events: tick_events.clone(),
                 collectors_status: vec![CollectorStatus {
                     name: "watch_runtime".to_string(),
                     status: CollectorState::Ok,
@@ -346,10 +385,42 @@ pub fn run_watch_with(
                 }],
             };
 
-            if let Err(e) = store.save_incident(&report, &[]) {
+            if let Err(e) = self.store.save_incident(&report, &[]) {
                 eprintln!("warning: failed to persist runtime fault incident: {e}");
             }
         }
+
+        Ok(tick_events)
+    }
+
+    fn emit_shutdown_signal(&mut self, clock: &dyn Clock) -> Result<(), String> {
+        let stop_frame = IngestFrameV1::new_marker(
+            self.ring.next_seq(),
+            &self.boot_id,
+            clock.now_monotonic_ns(),
+            clock.now_realtime_ns(),
+            MARKER_SHUTDOWN_SIGNAL,
+            "shutdown_signal",
+        );
+        emit_frame(&mut self.ring, self.mirror.as_ref(), &stop_frame)
+    }
+}
+
+pub fn run_watch_with(
+    cfg: &HwboxConfig,
+    sysfs: &RealSysfs,
+    clock: Arc<dyn Clock>,
+    stop_flag: Arc<AtomicBool>,
+    once: bool,
+) -> Result<(), String> {
+    let mut session = WatchSession::start(cfg, sysfs, clock.clone())?;
+
+    loop {
+        if is_stopped(&stop_flag) {
+            break;
+        }
+
+        let _events = session.step_tick(sysfs, clock.as_ref(), once)?;
 
         if once {
             break;
@@ -360,15 +431,7 @@ pub fn run_watch_with(
 
     // Write MARKER_SHUTDOWN_SIGNAL strictly when a shutdown signal triggered termination.
     if is_stopped(&stop_flag) {
-        let stop_frame = IngestFrameV1::new_marker(
-            ring.next_seq(),
-            &boot_id,
-            clock.now_monotonic_ns(),
-            clock.now_realtime_ns(),
-            MARKER_SHUTDOWN_SIGNAL,
-            "shutdown_signal",
-        );
-        emit_frame(&mut ring, mirror.as_ref(), &stop_frame)?;
+        session.emit_shutdown_signal(clock.as_ref())?;
     }
 
     Ok(())
@@ -382,7 +445,11 @@ fn is_runtime_fault_trigger(ev: &FaultEvent) -> bool {
     ev.severity == Severity::Fatal
         || matches!(
             ev.code.as_str(),
-            "EDAC_CE_STORM" | "PCIE_AER_FATAL" | "PCIE_AER_NONFATAL"
+            "EDAC_CE_STORM"
+                | "PCIE_AER_FATAL"
+                | "PCIE_AER_NONFATAL"
+                | "PCIE_LINK_WIDTH_RUNTIME_DROP"
+                | "BLOCK_IOERR_INCREMENT"
         )
 }
 
@@ -517,6 +584,14 @@ mod tests {
         dir
     }
 
+    fn write_fixture(root: &std::path::Path, rel: &str, bytes: &[u8]) {
+        let full = root.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).expect("create parent");
+        }
+        fs::write(full, bytes).expect("write fixture");
+    }
+
     #[test]
     fn watch_once_writes_start_and_telemetry_without_shutdown_marker() {
         let base = temp_dir("once");
@@ -582,6 +657,102 @@ mod tests {
         assert_eq!(frames[0].marker_code, MARKER_WATCH_START);
         assert_eq!(frames[1].frame_type, FRAME_TYPE_MARKER);
         assert_eq!(frames[1].marker_code, MARKER_SHUTDOWN_SIGNAL);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn watch_block_ioerr_delta_freezes_real_disk_and_ignores_removable_virtual() {
+        let base = temp_dir("block-delta");
+        let sysroot = base.join("sysroot");
+        let state_dir = base.join("state");
+        write_fixture(
+            &sysroot,
+            "proc/sys/kernel/random/boot_id",
+            b"bbbbbbbb-1111-2222-3333-444444444444\n",
+        );
+        write_fixture(&sysroot, "proc/sys/kernel/hostname", b"node-sim-01\n");
+
+        // Real fixed SSD sda (static baseline ioerr_cnt=0x6)
+        write_fixture(&sysroot, "sys/block/sda/removable", b"0\n");
+        write_fixture(&sysroot, "sys/block/sda/size", b"1000000\n");
+        write_fixture(&sysroot, "sys/block/sda/device/type", b"0\n");
+        write_fixture(&sysroot, "sys/block/sda/device/ioerr_cnt", b"0x6\n");
+
+        // Removable virtual BMC media sdb (removable=1, size=0, ioerr_cnt=0x3de)
+        write_fixture(&sysroot, "sys/block/sdb/removable", b"1\n");
+        write_fixture(&sysroot, "sys/block/sdb/size", b"0\n");
+        write_fixture(&sysroot, "sys/block/sdb/device/type", b"0\n");
+        write_fixture(&sysroot, "sys/block/sdb/device/ioerr_cnt", b"0x3de\n");
+
+        // Optical drive sr0 (type=5)
+        write_fixture(&sysroot, "sys/block/sr0/removable", b"1\n");
+        write_fixture(&sysroot, "sys/block/sr0/size", b"2048\n");
+        write_fixture(&sysroot, "sys/block/sr0/device/type", b"5\n");
+        write_fixture(&sysroot, "sys/block/sr0/device/ioerr_cnt", b"0x10\n");
+
+        let cfg = HwboxConfig {
+            state_dir: state_dir.clone(),
+            providers_dirs: Vec::new(),
+            ring_size_bytes: 4096,
+            enable_turbostat: false,
+            enable_sensors: false,
+            ..HwboxConfig::default()
+        };
+        let sysfs = RealSysfs::with_root(&sysroot);
+        let mock_clock = Arc::new(MockClock::from_secs(1_700_000_000, 10));
+        let mut session = WatchSession::start(&cfg, &sysfs, mock_clock.clone()).expect("start");
+
+        // Tick 1 establishes baseline; static ioerr_cnt must NOT emit runtime fault or freeze incident
+        let ev1 = session
+            .step_tick(&sysfs, mock_clock.as_ref(), false)
+            .expect("tick 1");
+        assert!(
+            ev1.is_empty(),
+            "baseline tick should emit no block delta: {ev1:?}"
+        );
+        let store = IncidentStore::new(state_dir.clone(), 50);
+        assert!(store.list_incidents().unwrap().is_empty());
+
+        // Tick 2: increment ONLY removable/virtual media sdb & sr0 -> must be ignored completely
+        mock_clock.advance_secs(1);
+        write_fixture(&sysroot, "sys/block/sdb/device/ioerr_cnt", b"0x3ff\n");
+        write_fixture(&sysroot, "sys/block/sr0/device/ioerr_cnt", b"0x20\n");
+        let ev2 = session
+            .step_tick(&sysfs, mock_clock.as_ref(), false)
+            .expect("tick 2");
+        assert!(
+            ev2.is_empty(),
+            "removable/virtual deltas must be ignored: {ev2:?}"
+        );
+        assert!(store.list_incidents().unwrap().is_empty());
+
+        // Tick 3: increment real disk sda ioerr_cnt (0x6 -> 0x9, delta=+3) -> BLOCK_IOERR_INCREMENT + FAULT_PULSE + RuntimeFault freeze!
+        mock_clock.advance_secs(1);
+        write_fixture(&sysroot, "sys/block/sda/device/ioerr_cnt", b"0x9\n");
+        let ev3 = session
+            .step_tick(&sysfs, mock_clock.as_ref(), false)
+            .expect("tick 3");
+        assert_eq!(ev3.len(), 1);
+        assert_eq!(ev3[0].code, "BLOCK_IOERR_INCREMENT");
+        assert_eq!(ev3[0].severity, Severity::Error);
+        assert_eq!(ev3[0].details["device"], "sda");
+        assert_eq!(ev3[0].details["delta"], 3);
+
+        let frames = RingBuffer::read_valid_frames(&state_dir.join("blackbox.ring"))
+            .expect("read ring frames");
+        let pulse = frames
+            .iter()
+            .find(|f| f.frame_type == FRAME_TYPE_FAULT_PULSE)
+            .expect("expected FAULT_PULSE on BLOCK_IOERR_INCREMENT");
+        assert_eq!(pulse.marker_code, MARKER_RUNTIME_FAULT);
+        assert_eq!(pulse.marker_detail_str(), "BLOCK_IOERR_INCREMENT");
+
+        let inc = store
+            .load_incident("latest")
+            .expect("load frozen runtime incident");
+        assert_eq!(inc.kind, IncidentKind::RuntimeFault);
+        assert!(inc.events.iter().any(|e| e.code == "BLOCK_IOERR_INCREMENT"));
 
         let _ = fs::remove_dir_all(&base);
     }

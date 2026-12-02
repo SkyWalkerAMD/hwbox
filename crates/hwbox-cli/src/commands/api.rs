@@ -9,12 +9,15 @@
 use std::io::{self, ErrorKind, Write};
 use std::path::PathBuf;
 
+use hwbox_os::{Clock, SystemClock};
 use hwbox_proto::api::{
     is_valid_request_id, parse_api_version, ApiEnvelope, ApiErrorCode, ApiMode,
     SUPPORTED_API_VERSION,
 };
+use hwbox_proto::ingest::{provider_kind_name, provider_state_name};
 use serde_json::json;
 
+use crate::blackbox::ring::RingBuffer;
 use crate::config::HwboxConfig;
 use crate::store::{validate_incident_id, IncidentStore};
 
@@ -264,6 +267,17 @@ pub fn execute_api(args: &[String]) -> (ApiEnvelope, i32) {
 }
 
 fn handle_status(store: &IncidentStore, request_id: Option<String>) -> (ApiEnvelope, i32) {
+    handle_status_with_clock(store, &SystemClock, request_id)
+}
+
+/// Strictly read-only `status` handler using an injectable `Clock` for deterministic tests.
+///
+/// Never creates, opens for write, or touches `blackbox.ring` or `ingest.sock`.
+pub(crate) fn handle_status_with_clock(
+    store: &IncidentStore,
+    clock: &dyn Clock,
+    request_id: Option<String>,
+) -> (ApiEnvelope, i32) {
     let incidents = match store.list_incidents() {
         Ok(list) => list,
         Err(e) => {
@@ -283,7 +297,27 @@ fn handle_status(store: &IncidentStore, request_id: Option<String>) -> (ApiEnvel
         }
     };
     let latest_incident_id = incidents.first().cloned();
-    let ring_exists = store.state_dir().join("blackbox.ring").is_file();
+    let ring_path = store.state_dir().join("blackbox.ring");
+    let ring_exists = ring_path.is_file();
+
+    let frames = if ring_exists {
+        RingBuffer::read_valid_frames(&ring_path).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let ring_valid_frames = frames.len() as u64;
+    let tail = frames.last();
+    let last_seq: Option<u64> = tail.map(|f| f.seq);
+    let last_frame_age_s: Option<i64> = tail.and_then(|f| {
+        (f.wall_ns > 0).then(|| {
+            clock
+                .now_realtime_s()
+                .saturating_sub(f.wall_ns.div_euclid(1_000_000_000))
+                .max(0)
+        })
+    });
+    let active_provider_kind: Option<&str> = tail.map(|f| provider_kind_name(f.provider_kind));
+    let provider_state: Option<&str> = tail.map(|f| provider_state_name(f.provider_state));
 
     (
         ApiEnvelope::ok(
@@ -295,6 +329,11 @@ fn handle_status(store: &IncidentStore, request_id: Option<String>) -> (ApiEnvel
                 "incident_count": incidents.len(),
                 "latest_incident_id": latest_incident_id,
                 "ring_exists": ring_exists,
+                "ring_valid_frames": ring_valid_frames,
+                "last_seq": last_seq,
+                "last_frame_age_s": last_frame_age_s,
+                "active_provider_kind": active_provider_kind,
+                "provider_state": provider_state,
             }),
         ),
         0,
@@ -897,5 +936,122 @@ mod tests {
             map_store_error_code("invalid JSON in report.json", "load_failed"),
             (ApiErrorCode::Internal, "load_failed")
         );
+    }
+
+    #[test]
+    fn status_tail_frame_observability_readonly_and_edge_cases() {
+        use hwbox_os::MockClock;
+        use hwbox_proto::ingest::{
+            IngestFrameV1, FRAME_SIZE, PROVIDER_NATIVE, PROVIDER_STATE_FALLBACK, PROVIDER_STATE_OK,
+            PROVIDER_TURBOSTAT,
+        };
+
+        // (a) Missing ring: strictly read-only (does not create blackbox.ring), all 4 Option fields null
+        let dir_missing = temp_dir("status-missing");
+        let store_missing = IncidentStore::new(dir_missing.clone(), 50);
+        let clock = MockClock::from_secs(1_700_000_100, 100);
+        let (env, code) = handle_status_with_clock(&store_missing, &clock, Some("req-a".into()));
+        assert_eq!(code, 0);
+        assert!(env.ok);
+        assert_eq!(env.product_version, "0.1.1");
+        assert!(!dir_missing.join("blackbox.ring").exists());
+        let d = env.data.as_ref().unwrap();
+        assert_eq!(d["ring_exists"], false);
+        assert_eq!(d["ring_valid_frames"], 0);
+        assert_eq!(d["last_seq"], json!(null));
+        assert_eq!(d["last_frame_age_s"], json!(null));
+        assert_eq!(d["active_provider_kind"], json!(null));
+        assert_eq!(d["provider_state"], json!(null));
+        let _ = fs::remove_dir_all(&dir_missing);
+
+        // (b) Empty 0B ring file
+        let dir_empty = temp_dir("status-empty");
+        fs::write(dir_empty.join("blackbox.ring"), b"").expect("write 0B ring");
+        let store_empty = IncidentStore::new(dir_empty.clone(), 50);
+        let (env_b, code_b) = handle_status_with_clock(&store_empty, &clock, None);
+        assert_eq!(code_b, 0);
+        let db = env_b.data.as_ref().unwrap();
+        assert_eq!(db["ring_exists"], true);
+        assert_eq!(db["ring_valid_frames"], 0);
+        assert_eq!(db["last_seq"], json!(null));
+        assert_eq!(db["last_frame_age_s"], json!(null));
+        assert_eq!(db["active_provider_kind"], json!(null));
+        assert_eq!(db["provider_state"], json!(null));
+        let _ = fs::remove_dir_all(&dir_empty);
+
+        // (c) Multi-frame ring with a torn/corrupted slot + turbostat/ok + exact last_frame_age_s
+        let dir_multi = temp_dir("status-multi");
+        let ring_path = dir_multi.join("blackbox.ring");
+        {
+            let mut ring = RingBuffer::open_or_create(&ring_path, 6 * FRAME_SIZE).expect("ring");
+            let mut f1 = IngestFrameV1::new_telemetry(
+                1,
+                "boot-1",
+                1_000_000_000,
+                1_700_000_080i64 * 1_000_000_000,
+            );
+            f1.provider_kind = PROVIDER_NATIVE;
+            f1.provider_state = PROVIDER_STATE_FALLBACK;
+            ring.write_frame(&f1).expect("w1");
+
+            let mut f2 = IngestFrameV1::new_telemetry(
+                2,
+                "boot-1",
+                2_000_000_000,
+                1_700_000_090i64 * 1_000_000_000,
+            );
+            f2.provider_kind = PROVIDER_TURBOSTAT;
+            f2.provider_state = PROVIDER_STATE_OK;
+            ring.write_frame(&f2).expect("w2");
+
+            let mut f3 = IngestFrameV1::new_telemetry(
+                3,
+                "boot-1",
+                3_000_000_000,
+                1_700_000_095i64 * 1_000_000_000,
+            );
+            f3.provider_kind = PROVIDER_TURBOSTAT;
+            f3.provider_state = PROVIDER_STATE_OK;
+            ring.write_frame(&f3).expect("w3");
+        }
+        // Corrupt slot 2 (seq=2 -> slot 2 % 6 = 2) to simulate a torn write
+        let mut raw = fs::read(&ring_path).expect("read ring");
+        raw[2 * FRAME_SIZE + 10] ^= 0xFF;
+        fs::write(&ring_path, &raw).expect("corrupt slot 2");
+
+        let store_multi = IncidentStore::new(dir_multi.clone(), 50);
+        let (env_c, code_c) = handle_status_with_clock(&store_multi, &clock, Some("req-c".into()));
+        assert_eq!(code_c, 0);
+        let dc = env_c.data.as_ref().unwrap();
+        assert_eq!(dc["ring_exists"], true);
+        assert_eq!(dc["ring_valid_frames"], 2);
+        assert_eq!(dc["last_seq"], 3);
+        assert_eq!(dc["last_frame_age_s"], 5);
+        assert_eq!(dc["active_provider_kind"], "turbostat");
+        assert_eq!(dc["provider_state"], "ok");
+        assert!(!env_c.to_single_line_json().contains('\n'));
+        let _ = fs::remove_dir_all(&dir_multi);
+
+        // (d) wall_ns <= 0 -> last_frame_age_s: null while other fields populated
+        let dir_nowall = temp_dir("status-nowall");
+        let ring_nowall = dir_nowall.join("blackbox.ring");
+        {
+            let mut ring = RingBuffer::open_or_create(&ring_nowall, 2 * FRAME_SIZE).expect("ring");
+            let mut f = IngestFrameV1::new_telemetry(7, "boot-2", 5_000_000_000, 0);
+            f.provider_kind = PROVIDER_NATIVE;
+            f.provider_state = PROVIDER_STATE_FALLBACK;
+            ring.write_frame(&f).expect("write");
+        }
+        let store_nowall = IncidentStore::new(dir_nowall.clone(), 50);
+        let (env_d, code_d) = handle_status_with_clock(&store_nowall, &clock, None);
+        assert_eq!(code_d, 0);
+        let dd = env_d.data.as_ref().unwrap();
+        assert_eq!(dd["ring_valid_frames"], 1);
+        assert_eq!(dd["last_seq"], 7);
+        assert_eq!(dd["last_frame_age_s"], json!(null));
+        // (e) native/fallback
+        assert_eq!(dd["active_provider_kind"], "native");
+        assert_eq!(dd["provider_state"], "fallback");
+        let _ = fs::remove_dir_all(&dir_nowall);
     }
 }

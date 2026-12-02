@@ -24,6 +24,28 @@ pub const PROVIDER_STATE_OK: u8 = 0;
 pub const PROVIDER_STATE_DEGRADED: u8 = 1;
 pub const PROVIDER_STATE_FALLBACK: u8 = 2;
 
+/// Canonical lowercase string name for a frame `provider_kind` code.
+pub fn provider_kind_name(kind: u8) -> &'static str {
+    match kind {
+        PROVIDER_INGEST => "ingest",
+        PROVIDER_EXEC_JSON => "exec_json",
+        PROVIDER_TURBOSTAT => "turbostat",
+        PROVIDER_SENSORS => "sensors",
+        PROVIDER_NATIVE => "native",
+        _ => "unknown",
+    }
+}
+
+/// Canonical lowercase string name for a frame `provider_state` code.
+pub fn provider_state_name(state: u8) -> &'static str {
+    match state {
+        PROVIDER_STATE_OK => "ok",
+        PROVIDER_STATE_DEGRADED => "degraded",
+        PROVIDER_STATE_FALLBACK => "fallback",
+        _ => "degraded",
+    }
+}
+
 pub const PRESENCE_PKG_POWER: u64 = 1 << 0;
 pub const PRESENCE_DRAM_POWER: u64 = 1 << 1;
 pub const PRESENCE_PSU_INPUT: u64 = 1 << 2;
@@ -772,6 +794,22 @@ mod tests {
             IngestFrameV1::decode(&corrupted),
             Err(FrameError::CrcMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn provider_kind_and_state_name_mappings() {
+        assert_eq!(provider_kind_name(PROVIDER_UNKNOWN), "unknown");
+        assert_eq!(provider_kind_name(PROVIDER_INGEST), "ingest");
+        assert_eq!(provider_kind_name(PROVIDER_EXEC_JSON), "exec_json");
+        assert_eq!(provider_kind_name(PROVIDER_TURBOSTAT), "turbostat");
+        assert_eq!(provider_kind_name(PROVIDER_SENSORS), "sensors");
+        assert_eq!(provider_kind_name(PROVIDER_NATIVE), "native");
+        assert_eq!(provider_kind_name(99), "unknown");
+
+        assert_eq!(provider_state_name(PROVIDER_STATE_OK), "ok");
+        assert_eq!(provider_state_name(PROVIDER_STATE_DEGRADED), "degraded");
+        assert_eq!(provider_state_name(PROVIDER_STATE_FALLBACK), "fallback");
+        assert_eq!(provider_state_name(99), "degraded");
     }
 
     #[test]

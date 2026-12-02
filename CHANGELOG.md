@@ -3,6 +3,27 @@
 All notable changes to `hwbox` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [0.1.1] - 2026-12-02
+
+Real-hardware noise-reduction, block-device filtering, `api status` observability, and diagnostic polish release.
+
+### Fixed
+- **PCIe Bridge, Parent-Slot & Static Zero-AER Noise Reduction (`hwbox-decode`, `hwbox-os`, `hwbox-cli`)**:
+  - Skipped PCI-to-PCI bridge class devices (`0x0604xx`) from emitting `PCIE_LINK_WIDTH_*` alerts while keeping their AER counters and Root Port correlation active.
+  - Added parent bridge `max_link_width` resolution (`effective_max = min(device_max, parent_max)`) so endpoints installed in physically narrower slots do not trigger false warnings.
+  - Downgraded static boot-time link-width mismatches with zero AER on both endpoint and upstream Root Port to `Severity::Info` (`PCIE_LINK_WIDTH_STATIC_MISMATCH`, `static_zero_aer = true`), excluded from `verdict.secondary_evidence_ids` and P4 `precursor_soft_errors_5m`.
+  - Escalated live runtime link-width drops in `hwbox watch` to `Severity::Warning` (`PCIE_LINK_WIDTH_RUNTIME_DROP`) triggering immediate `FRAME_TYPE_FAULT_PULSE` and `RuntimeFault` incident freezes.
+- **Block Device Removable/Virtual Filtering & Static/Runtime `ioerr_cnt` Split (`hwbox-os`, `hwbox-decode`, `hwbox-cli`)**:
+  - Added `/sys/block/<dev>` metadata probing (`removable`, `size`, `device/type`, `ioerr_cnt`, `iodone_cnt`, `address`) and filtered virtual/removable/zero-size/optical devices (`sr*`, `fd*`, `loop*`, `ram*`, `dm-*`, `md*`, `zram*`, `removable == 1`, `size == 0`, SCSI `type == 5` CD/DVD-ROM), reporting `skipped_removable_or_virtual` in the `nvme` collector status.
+  - Split real-disk `ioerr_cnt` reporting into static boot-time baselines (`Severity::Info` `BLOCK_IOERR_CNT`, `mode = "static_baseline"`, excluded from `secondary_evidence_ids` and P4 precursors) vs live runtime deltas (`BlockIoErrMonitorState` in `hwbox watch` escalating `Δioerr_cnt > 0` to `Severity::Error` `BLOCK_IOERR_INCREMENT` with `RuntimeFault` freeze and underflow-safe `BLOCK_IOERR_COUNTER_RESET`).
+- **`hwbox doctor` Canonical Leading `/` Paths (`hwbox-cli`)**:
+  - Normalized all Linux system paths printed by `hwbox doctor` (including `/sys/fs/pstore`, `/sys/firmware/acpi/tables/BERT`, `/sys/devices/system/edac/mc`, `/var/crash`, `/var/log/journal`, `/dev/ipmi0`, `/var/lib/hwbox/blackbox.ring`, `/run/hwbox/ingest.sock`) to include canonical leading `/`.
+
+### Added
+- **`hwbox api status --api 1` Tail-Frame Observability (`hwbox-cli`, `schemas/`, `tests/`)**:
+  - Extended `api status` `data` with 5 read-only blackbox ring tail-frame fields (`ring_valid_frames`, `last_seq`, `last_frame_age_s`, `active_provider_kind`, `provider_state`) without ever creating or touching `blackbox.ring` or `ingest.sock`.
+  - Added strict `ApiStatusData` Draft-07 schema binding in `schemas/hwbox-api-v1.schema.json` with positive and negative validation fixtures in `tests/validate_schemas.py`.
+
 ## [0.1.0] - 2026-12-02
 
 Initial public release of `hwbox`, a read-only Linux hardware fault blackbox and reboot root-cause analyzer.

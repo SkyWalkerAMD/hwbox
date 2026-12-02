@@ -158,7 +158,9 @@ impl ApiEnvelope {
     /// Serialize to a single-line JSON string guaranteed free of unescaped newlines.
     pub fn to_single_line_json(&self) -> String {
         serde_json::to_string(self).unwrap_or_else(|_| {
-            r#"{"api":1,"action":"internal","ok":false,"product":"hwbox","product_version":"0.1.0","request_id":null,"mode":"ro","error":{"code":"internal","reason":"serialization_failed","changed":"no","product_exit":null,"message":"failed to serialize response","details":{}}}"#.to_string()
+            format!(
+                r#"{{"api":1,"action":"internal","ok":false,"product":"hwbox","product_version":"{PRODUCT_VERSION}","request_id":null,"mode":"ro","error":{{"code":"internal","reason":"serialization_failed","changed":"no","product_exit":null,"message":"failed to serialize response","details":{{}}}}}}"#
+            )
         })
     }
 }

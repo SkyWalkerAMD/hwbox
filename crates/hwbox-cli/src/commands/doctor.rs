@@ -134,7 +134,7 @@ pub fn run_doctor(cfg: &HwboxConfig, sysfs: &RealSysfs) -> DoctorReport {
         checks.push(DoctorCheck {
             name: "acpi_bert".to_string(),
             status: "ok".to_string(),
-            detail: "ACPI BERT table and data/BERT available".to_string(),
+            detail: "ACPI BERT table (/sys/firmware/acpi/tables/BERT) and /sys/firmware/acpi/tables/data/BERT available".to_string(),
             hint: None,
         });
     } else if has_bert {
@@ -142,10 +142,10 @@ pub fn run_doctor(cfg: &HwboxConfig, sysfs: &RealSysfs) -> DoctorReport {
             name: "acpi_bert".to_string(),
             status: "warn".to_string(),
             detail:
-                "ACPI BERT table present but data/BERT missing (bert_data_unavailable_old_kernel)"
+                "ACPI BERT table (/sys/firmware/acpi/tables/BERT) present but /sys/firmware/acpi/tables/data/BERT missing (bert_data_unavailable_old_kernel)"
                     .to_string(),
             hint: Some(
-                "Upgrade to Linux >= 5.10 with CONFIG_ACPI_APEI_BERT to expose sysfs data/BERT"
+                "Upgrade to Linux >= 5.10 with CONFIG_ACPI_APEI_BERT to expose /sys/firmware/acpi/tables/data/BERT"
                     .to_string(),
             ),
         });
@@ -153,7 +153,9 @@ pub fn run_doctor(cfg: &HwboxConfig, sysfs: &RealSysfs) -> DoctorReport {
         checks.push(DoctorCheck {
             name: "acpi_bert".to_string(),
             status: "info".to_string(),
-            detail: "no ACPI BERT table exposed (normal if no previous boot error)".to_string(),
+            detail:
+                "no /sys/firmware/acpi/tables/BERT table exposed (normal if no previous boot error)"
+                    .to_string(),
             hint: Some(
                 "Ensure WHEA/APEI BERT reporting is enabled in BIOS RAS settings".to_string(),
             ),
@@ -165,13 +167,13 @@ pub fn run_doctor(cfg: &HwboxConfig, sysfs: &RealSysfs) -> DoctorReport {
         Ok(entries) => checks.push(DoctorCheck {
             name: "pstore".to_string(),
             status: "ok".to_string(),
-            detail: format!("sys/fs/pstore mounted ({} entries)", entries.len()),
+            detail: format!("/sys/fs/pstore mounted ({} entries)", entries.len()),
             hint: None,
         }),
         Err(_) => checks.push(DoctorCheck {
             name: "pstore".to_string(),
             status: "warn".to_string(),
-            detail: "sys/fs/pstore not accessible".to_string(),
+            detail: "/sys/fs/pstore not accessible".to_string(),
             hint: Some(
                 "Mount pstorefs (`mount -t pstore pstore /sys/fs/pstore`) and enable EFI/ERST pstore"
                     .to_string(),
@@ -260,7 +262,7 @@ pub fn run_doctor(cfg: &HwboxConfig, sysfs: &RealSysfs) -> DoctorReport {
                     name: "edac".to_string(),
                     status: "warn".to_string(),
                     detail: format!(
-                        "edac/mc exists with 0 controllers; rasdaemon={rasdaemon_state}"
+                        "/sys/devices/system/edac/mc exists with 0 controllers; rasdaemon={rasdaemon_state}"
                     ),
                     hint: Some(
                         "Ensure ECC is enabled in BIOS and platform EDAC driver is loaded"
@@ -296,14 +298,17 @@ pub fn run_doctor(cfg: &HwboxConfig, sysfs: &RealSysfs) -> DoctorReport {
         checks.push(DoctorCheck {
             name: "pcie_aer".to_string(),
             status: "ok".to_string(),
-            detail: format!("{aer_count} PCIe device(s) exposing sysfs AER counters"),
+            detail: format!(
+                "{aer_count} PCIe device(s) under /sys/bus/pci/devices exposing AER counters"
+            ),
             hint: None,
         });
     } else {
         checks.push(DoctorCheck {
             name: "pcie_aer".to_string(),
             status: "warn".to_string(),
-            detail: "no PCIe devices with sysfs AER counters detected".to_string(),
+            detail: "no PCIe devices under /sys/bus/pci/devices with AER counters detected"
+                .to_string(),
             hint: Some(
                 "Verify CONFIG_PCIEAER=y, remove pci=noaer, and check BIOS PCIe AER ownership"
                     .to_string(),
@@ -322,7 +327,7 @@ pub fn run_doctor(cfg: &HwboxConfig, sysfs: &RealSysfs) -> DoctorReport {
         checks.push(DoctorCheck {
             name: "watchdog".to_string(),
             status: "ok".to_string(),
-            detail: format!("watchdog bootstatus available: {summary}"),
+            detail: format!("/sys/class/watchdog/watchdog*/bootstatus available: {summary}"),
             hint: None,
         });
     } else {
@@ -343,7 +348,7 @@ pub fn run_doctor(cfg: &HwboxConfig, sysfs: &RealSysfs) -> DoctorReport {
         checks.push(DoctorCheck {
             name: "lockdown".to_string(),
             status: "info".to_string(),
-            detail: format!("kernel lockdown active: [{lockdown_mode}]"),
+            detail: format!("/sys/kernel/security/lockdown active: [{lockdown_mode}]"),
             hint: Some(
                 "Chipset PCI config probing is automatically skipped under enforced lockdown; all standard sysfs/APEI/IPMI/NVMe collectors remain active"
                     .to_string(),
@@ -353,7 +358,7 @@ pub fn run_doctor(cfg: &HwboxConfig, sysfs: &RealSysfs) -> DoctorReport {
         checks.push(DoctorCheck {
             name: "lockdown".to_string(),
             status: "ok".to_string(),
-            detail: format!("kernel lockdown mode: [{lockdown_mode}]"),
+            detail: format!("/sys/kernel/security/lockdown mode: [{lockdown_mode}]"),
             hint: None,
         });
     }
@@ -472,6 +477,70 @@ mod tests {
             .any(|c| c.name == "lockdown" && c.detail.contains("integrity")));
         assert!(!report.providers.is_empty());
 
+        // Missing pstore must use leading `/sys/fs/pstore`
+        let pstore_missing = report
+            .checks
+            .iter()
+            .find(|c| c.name == "pstore")
+            .expect("pstore check");
+        assert_eq!(pstore_missing.detail, "/sys/fs/pstore not accessible");
+        assert!(!pstore_missing.detail.starts_with("sys/fs/pstore"));
+
+        // Verify zero bare `sys/fs/pstore` or `edac/mc` paths across all check details & hints
+        for check in &report.checks {
+            assert_no_bare_linux_paths(&check.detail);
+            if let Some(ref hint) = check.hint {
+                assert_no_bare_linux_paths(hint);
+            }
+        }
+
+        // Mounted pstore + empty edac/mc must ALSO carry canonical leading `/`
+        fs::create_dir_all(sysroot.join("sys/fs/pstore")).expect("mkdir pstore");
+        fs::write(sysroot.join("sys/fs/pstore/dmesg-0"), b"ok").expect("write pstore");
+        fs::create_dir_all(sysroot.join("sys/devices/system/edac/mc")).expect("mkdir edac/mc");
+        let report_mounted = run_doctor(&cfg, &sysfs);
+        let pstore_ok = report_mounted
+            .checks
+            .iter()
+            .find(|c| c.name == "pstore")
+            .expect("pstore mounted check");
+        assert_eq!(pstore_ok.detail, "/sys/fs/pstore mounted (1 entries)");
+        let edac_empty = report_mounted
+            .checks
+            .iter()
+            .find(|c| c.name == "edac")
+            .expect("edac check");
+        assert!(edac_empty
+            .detail
+            .starts_with("/sys/devices/system/edac/mc exists with 0 controllers"));
+        for check in &report_mounted.checks {
+            assert_no_bare_linux_paths(&check.detail);
+            if let Some(ref hint) = check.hint {
+                assert_no_bare_linux_paths(hint);
+            }
+        }
+
         let _ = fs::remove_dir_all(&base);
+    }
+
+    fn assert_no_bare_linux_paths(text: &str) {
+        for bare in [
+            "sys/fs/pstore",
+            "sys/firmware/",
+            "sys/devices/",
+            "sys/bus/",
+            "sys/class/",
+        ] {
+            let mut search_from = 0;
+            while let Some(pos) = text[search_from..].find(bare) {
+                let abs = search_from + pos;
+                let preceded_by_slash = abs > 0 && text.as_bytes()[abs - 1] == b'/';
+                assert!(
+                    preceded_by_slash,
+                    "found bare Linux path '{bare}' without leading '/' in: {text}"
+                );
+                search_from = abs + bare.len();
+            }
+        }
     }
 }

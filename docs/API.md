@@ -59,7 +59,7 @@ Every response is a JSON object with the following fields:
 | `action` | string | Requested action (or `"usage"` / `"internal"` if unresolved) |
 | `ok` | boolean | `true` on success, `false` on error |
 | `product` | string | Always `"hwbox"` |
-| `product_version` | string | Package SemVer string (e.g. `"0.1.0"`) |
+| `product_version` | string | Package SemVer string (e.g. `"0.1.1"`) |
 | `request_id` | string \| null | Validated `--request-id` or `null` |
 | `mode` | string | `"ro"` (schema also reserves `"rw"` for future mutating endpoints) |
 | `data` | any JSON value | **Required** when `ok == true`; **omitted (forbidden)** when `ok == false` |
@@ -87,19 +87,41 @@ hwbox api version --api 1 --request-id probe-01
 ```
 
 ```json
-{"api":1,"action":"version","ok":true,"product":"hwbox","product_version":"0.1.0","request_id":"probe-01","mode":"ro","data":{"api_versions":[1]}}
+{"api":1,"action":"version","ok":true,"product":"hwbox","product_version":"0.1.1","request_id":"probe-01","mode":"ro","data":{"api_versions":[1]}}
 ```
 
 ### `status`
 
-Returns state directory metadata, stored incident count, latest incident ID (if any), and blackbox ring presence.
+Returns state directory metadata, stored incident count, latest incident ID (if any), and read-only blackbox ring tail-frame observability.
+
+**Strict Read-Only Guarantee**: `hwbox api status` NEVER creates, modifies, or unlinks `blackbox.ring` or `ingest.sock`. When `blackbox.ring` does not exist or contains no valid frames, `ring_valid_frames` is `0` and the four tail-frame fields (`last_seq`, `last_frame_age_s`, `active_provider_kind`, `provider_state`) are `null`.
+
+| `data` Field | Type | Description |
+| --- | --- | --- |
+| `state_dir` | string | Active state directory path (e.g. `/var/lib/hwbox`). |
+| `incident_count` | integer (`>= 0`) | Total stored incident directories. |
+| `latest_incident_id` | string \| null | Newest stored incident ID, or `null` when none exist. |
+| `ring_exists` | boolean | `true` if `<state_dir>/blackbox.ring` exists as a regular file. |
+| `ring_valid_frames` | integer (`>= 0`) | Count of CRC32-valid frames (`seq >= 1`) currently in `blackbox.ring` (`0` when absent/empty). |
+| `last_seq` | integer (`>= 1`) \| null | Monotonic `seq` of the newest valid tail frame, or `null`. |
+| `last_frame_age_s` | integer (`>= 0`) \| null | Non-negative wall-clock age in seconds of the newest valid tail frame relative to current host time (`null` when no valid frames exist or `wall_ns <= 0`). |
+| `active_provider_kind` | string \| null | Active telemetry provider name of the tail frame: `"ingest"`, `"exec_json"`, `"turbostat"`, `"sensors"`, `"native"`, `"unknown"`, or `null`. |
+| `provider_state` | string \| null | Provider health state of the tail frame: `"ok"`, `"degraded"`, `"fallback"`, or `null`. |
 
 ```bash
 hwbox api status --api 1 --state-dir /var/lib/hwbox
 ```
 
+Active ring example:
+
 ```json
-{"api":1,"action":"status","ok":true,"product":"hwbox","product_version":"0.1.0","request_id":null,"mode":"ro","data":{"state_dir":"/var/lib/hwbox","incident_count":3,"latest_incident_id":"20261202T073000Z-11111111","ring_exists":true}}
+{"api":1,"action":"status","ok":true,"product":"hwbox","product_version":"0.1.1","request_id":null,"mode":"ro","data":{"state_dir":"/var/lib/hwbox","incident_count":3,"latest_incident_id":"20261202T073000Z-11111111","ring_exists":true,"ring_valid_frames":128,"last_seq":128,"last_frame_age_s":1,"active_provider_kind":"turbostat","provider_state":"ok"}}
+```
+
+Absent ring example:
+
+```json
+{"api":1,"action":"status","ok":true,"product":"hwbox","product_version":"0.1.1","request_id":"status-check","mode":"ro","data":{"state_dir":"/var/lib/hwbox","incident_count":0,"latest_incident_id":null,"ring_exists":false,"ring_valid_frames":0,"last_seq":null,"last_frame_age_s":null,"active_provider_kind":null,"provider_state":null}}
 ```
 
 ### `latest`
@@ -119,7 +141,7 @@ hwbox api list --api 1 --limit 10
 ```
 
 ```json
-{"api":1,"action":"list","ok":true,"product":"hwbox","product_version":"0.1.0","request_id":null,"mode":"ro","data":{"incidents":["20261202T073000Z-11111111","20261201T211500Z-aaaaaaaa"]}}
+{"api":1,"action":"list","ok":true,"product":"hwbox","product_version":"0.1.1","request_id":null,"mode":"ro","data":{"incidents":["20261202T073000Z-11111111","20261201T211500Z-aaaaaaaa"]}}
 ```
 
 ### `report`
@@ -133,7 +155,7 @@ hwbox api report --api 1 --incident 20261202T073000Z-11111111
 Missing `--incident` returns `usage`; an unknown ID returns `not_found`:
 
 ```json
-{"api":1,"action":"report","ok":false,"product":"hwbox","product_version":"0.1.0","request_id":null,"mode":"ro","error":{"code":"not_found","reason":"incident_not_found","changed":"no","product_exit":null,"message":"incident not found: missing-id","details":{"incident_id":"missing-id"}}}
+{"api":1,"action":"report","ok":false,"product":"hwbox","product_version":"0.1.1","request_id":null,"mode":"ro","error":{"code":"not_found","reason":"incident_not_found","changed":"no","product_exit":null,"message":"incident not found: missing-id","details":{"incident_id":"missing-id"}}}
 ```
 
 ---

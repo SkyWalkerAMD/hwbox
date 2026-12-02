@@ -9,7 +9,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use flate2::read::{GzDecoder, ZlibDecoder};
 use flate2::write::ZlibEncoder;
@@ -22,7 +22,7 @@ use hwbox_proto::ingest::{
     FRAME_TYPE_TELEMETRY, MARKER_RUNTIME_FAULT, MARKER_SHUTDOWN_SIGNAL, MARKER_WATCH_START,
     PRESENCE_CPU_TEMP, PRESENCE_DRAM_POWER, PRESENCE_PKG_POWER, PRESENCE_VRM_TEMP,
     PROVIDER_EXEC_JSON, PROVIDER_NATIVE, PROVIDER_STATE_FALLBACK, PROVIDER_STATE_OK,
-    THROTTLE_PROCHOT, THROTTLE_PSU_REDUNDANCY_LOST, THROTTLE_THERMAL,
+    PROVIDER_TURBOSTAT, THROTTLE_PROCHOT, THROTTLE_PSU_REDUNDANCY_LOST, THROTTLE_THERMAL,
 };
 use serde_json::Value;
 
@@ -548,6 +548,132 @@ fn assert_matches_draft7_schema(schema_rel: &str, json_path: &Path) {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+fn assert_json_stdin_matches_draft7_schema(schema_rel: &str, json_str: &str) {
+    let root = repo_root();
+    let script = root.join("tests").join("validate_schemas.py");
+    let schema = root.join(schema_rel);
+
+    let mut cmd = match detect_schema_runner() {
+        SchemaRunner::Python(py) => {
+            let mut c = Command::new(py);
+            c.arg(&script).arg("--schema").arg(&schema).arg("-");
+            c
+        }
+        SchemaRunner::Uv => {
+            let mut c = Command::new("uv");
+            c.args(["run", "--with", "jsonschema", "python"])
+                .arg(&script)
+                .arg("--schema")
+                .arg(&schema)
+                .arg("-");
+            c
+        }
+    };
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn validate_schemas.py");
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(json_str.as_bytes())
+            .expect("write json to validate_schemas.py stdin");
+    }
+    let out = child
+        .wait_with_output()
+        .expect("wait for validate_schemas.py");
+    assert!(
+        out.status.success(),
+        "Draft-07 stdin schema validation FAILED against {schema_rel}:\ninput={json_str}\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_pcie_fixture(
+    env: &TestEnv,
+    dir_name: &str,
+    vendor: &str,
+    device: &str,
+    class_hex: &str,
+    cur_width: u32,
+    max_width: u32,
+    parent_bdf: Option<&str>,
+    aer_nonfatal: Option<&str>,
+) {
+    let base = format!("sys/bus/pci/devices/{dir_name}");
+    env.write_sysfs(&format!("{base}/vendor"), format!("{vendor}\n").as_bytes());
+    env.write_sysfs(&format!("{base}/device"), format!("{device}\n").as_bytes());
+    env.write_sysfs(
+        &format!("{base}/class"),
+        format!("{class_hex}\n").as_bytes(),
+    );
+    env.write_sysfs(&format!("{base}/current_link_speed"), b"16.0 GT/s PCIe\n");
+    env.write_sysfs(&format!("{base}/max_link_speed"), b"16.0 GT/s PCIe\n");
+    env.write_sysfs(
+        &format!("{base}/current_link_width"),
+        format!("{cur_width}\n").as_bytes(),
+    );
+    env.write_sysfs(
+        &format!("{base}/max_link_width"),
+        format!("{max_width}\n").as_bytes(),
+    );
+    if let Some(parent) = parent_bdf {
+        env.write_sysfs(
+            &format!("{base}/parent_bdf"),
+            format!("{parent}\n").as_bytes(),
+        );
+    }
+    env.write_sysfs(&format!("{base}/aer_dev_correctable"), b"TOTAL_ERR_COR 0\n");
+    env.write_sysfs(
+        &format!("{base}/aer_dev_nonfatal"),
+        aer_nonfatal.unwrap_or("TOTAL_ERR_NONFATAL 0\n").as_bytes(),
+    );
+    env.write_sysfs(&format!("{base}/aer_dev_fatal"), b"TOTAL_ERR_FATAL 0\n");
+}
+
+fn write_block_fixture(
+    env: &TestEnv,
+    name: &str,
+    removable: u8,
+    size_sectors: u64,
+    scsi_type: Option<u32>,
+    ioerr_hex: &str,
+) {
+    let base = format!("sys/block/{name}");
+    env.write_sysfs(
+        &format!("{base}/removable"),
+        format!("{removable}\n").as_bytes(),
+    );
+    env.write_sysfs(
+        &format!("{base}/size"),
+        format!("{size_sectors}\n").as_bytes(),
+    );
+    if let Some(st) = scsi_type {
+        env.write_sysfs(&format!("{base}/device/type"), format!("{st}\n").as_bytes());
+    }
+    env.write_sysfs(
+        &format!("{base}/device/ioerr_cnt"),
+        format!("{ioerr_hex}\n").as_bytes(),
+    );
+}
+
+fn assert_no_bare_pstore_path(text: &str) {
+    let needle = "sys/fs/pstore";
+    let mut search_from = 0usize;
+    while let Some(rel_idx) = text[search_from..].find(needle) {
+        let abs_idx = search_from + rel_idx;
+        let has_leading_slash = abs_idx > 0 && text.as_bytes()[abs_idx - 1] == b'/';
+        assert!(
+            has_leading_slash,
+            "found bare 'sys/fs/pstore' without leading '/' at byte {abs_idx} in:\n{text}"
+        );
+        search_from = abs_idx + needle.len();
+    }
 }
 
 #[test]
@@ -1955,4 +2081,665 @@ fn e2e_10_fifo_55_to_50_quota_and_bundle_redact() {
         "redaction leaks detected in bundle --redact:\n{}",
         leaks.join("\n")
     );
+}
+
+#[test]
+fn e2e_11_v011_pcie_bridge_and_block_static_noise_reduction() {
+    let env = TestEnv::new("11-v011-noise");
+    let prev_boot = "b1111111-0000-0000-0000-000000000001";
+    let curr_boot = "b1111111-0000-0000-0000-000000000002";
+    env.write_base_host(curr_boot, "node-sim-01");
+    fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+        .expect("write last_boot_id");
+
+    // 4 PCIe bridges (0x060400, zero AER) with various width values — NEVER emit width events.
+    write_pcie_fixture(
+        &env,
+        "0000_00_01.0",
+        "0x8086",
+        "0x352a",
+        "0x060400",
+        4,
+        16,
+        None,
+        None,
+    );
+    write_pcie_fixture(
+        &env,
+        "0000_00_02.0",
+        "0x8086",
+        "0x352b",
+        "0x060400",
+        2,
+        16,
+        None,
+        None,
+    );
+    write_pcie_fixture(
+        &env,
+        "0000_00_03.0",
+        "0x8086",
+        "0x352c",
+        "0x060400",
+        2,
+        8,
+        None,
+        None,
+    );
+    write_pcie_fixture(
+        &env,
+        "0000_00_04.0",
+        "0x8086",
+        "0x352d",
+        "0x060400",
+        4,
+        4,
+        None,
+        None,
+    );
+
+    // 1 PCIe endpoint NIC (x2 / max x4, parent bridge max x8, zero AER -> Info static mismatch).
+    write_pcie_fixture(
+        &env,
+        "0000_10_00.0",
+        "0x8086",
+        "0x15fb",
+        "0x020000",
+        2,
+        4,
+        Some("0000:00:03.0"),
+        None,
+    );
+
+    // 1 PCIe endpoint (x4 / max x8, parent bridge max x4 -> effective max x4, ZERO event!).
+    write_pcie_fixture(
+        &env,
+        "0000_20_00.0",
+        "0x144d",
+        "0xa808",
+        "0x010802",
+        4,
+        8,
+        Some("0000:00:04.0"),
+        None,
+    );
+
+    // 2 real non-removable SSDs (sda, sdb) with static baseline ioerr_cnt=0x6 -> Info only.
+    write_block_fixture(&env, "sda", 0, 1_000_000_000, Some(0), "0x6");
+    write_block_fixture(&env, "sdb", 0, 1_000_000_000, Some(0), "0x6");
+    // 1 USB virtual disk (sdc: removable=1, size=0, ioerr_cnt=0x3de [990]) -> filtered!
+    write_block_fixture(&env, "sdc", 1, 0, None, "0x3de");
+    // 1 virtual CD-ROM (sr0: removable=1, size=2048, scsi_type=5, ioerr_cnt=0x21 [33]) -> filtered!
+    write_block_fixture(&env, "sr0", 1, 2048, Some(5), "0x21");
+
+    // Previous-boot blackbox frames with clean telemetry -> triggers P4 silent_hard_reset.
+    let mut frames = Vec::new();
+    for t in 0..5u64 {
+        let mut f = IngestFrameV1::new_telemetry(
+            t + 1,
+            prev_boot,
+            (500 + t) * 1_000_000_000,
+            (1_700_011_000 + t as i64) * 1_000_000_000,
+        );
+        f.set_pkg_power_mw(Some(190_000));
+        f.set_cpu_temp_max_mc(Some(64_000));
+        f.set_tjmax_mc(Some(100_000));
+        frames.push(f);
+    }
+    env.write_ring(&frames, 16);
+
+    env.run_collect_force();
+
+    let (_inc_dir, report) = env.load_latest_report();
+    assert_eq!(report["verdict"]["priority"], "P4");
+    assert_eq!(report["verdict"]["category"], "silent_hard_reset");
+
+    // Precursors and secondary_evidence_ids MUST be strictly empty.
+    let precursors = report["silent_reset_summary"]["precursor_soft_errors_5m"]
+        .as_array()
+        .expect("precursor_soft_errors_5m array");
+    assert!(
+        precursors.is_empty(),
+        "expected empty precursor_soft_errors_5m, got: {precursors:?}"
+    );
+    let secondary = report["verdict"]["secondary_evidence_ids"]
+        .as_array()
+        .expect("secondary_evidence_ids array");
+    assert!(
+        secondary.is_empty(),
+        "expected empty secondary_evidence_ids, got: {secondary:?}"
+    );
+
+    // ZERO warning/error/fatal events across report.events; only static Info baselines allowed.
+    let events = report["events"].as_array().expect("events array");
+    for ev in events {
+        assert_eq!(
+            ev["severity"], "info",
+            "unexpected non-info event in static clean boot: {ev}"
+        );
+    }
+
+    // Zero bridge events, zero sdc/sr0 events, zero event for parent-clamped 0000:20:00.0.
+    for forbidden_bdf in [
+        "0000:00:01.0",
+        "0000:00:02.0",
+        "0000:00:03.0",
+        "0000:00:04.0",
+        "0000:20:00.0",
+    ] {
+        assert!(
+            !events
+                .iter()
+                .any(|e| e["details"]["bdf"].as_str() == Some(forbidden_bdf)),
+            "unexpected event for {forbidden_bdf}: {events:?}"
+        );
+    }
+    for filtered_blk in ["sdc", "sr0"] {
+        assert!(
+            !events
+                .iter()
+                .any(|e| e["details"]["device"].as_str() == Some(filtered_blk)),
+            "filtered block device {filtered_blk} leaked an event: {events:?}"
+        );
+    }
+
+    // NIC static mismatch + sda/sdb static baselines present as Info.
+    let nic_ev = events
+        .iter()
+        .find(|e| {
+            e["code"] == "PCIE_LINK_WIDTH_STATIC_MISMATCH"
+                && e["details"]["bdf"].as_str() == Some("0000:10:00.0")
+        })
+        .expect("expected Info PCIE_LINK_WIDTH_STATIC_MISMATCH for 0000:10:00.0");
+    assert_eq!(nic_ev["severity"], "info");
+    assert_eq!(nic_ev["details"]["static_zero_aer"], true);
+    assert_eq!(nic_ev["details"]["effective_max_link_width"], 4);
+    assert_eq!(nic_ev["details"]["parent_max_link_width"], 8);
+
+    for ssd in ["sda", "sdb"] {
+        let blk_ev = events
+            .iter()
+            .find(|e| {
+                e["code"] == "BLOCK_IOERR_CNT" && e["details"]["device"].as_str() == Some(ssd)
+            })
+            .unwrap_or_else(|| panic!("expected Info BLOCK_IOERR_CNT for {ssd}"));
+        assert_eq!(blk_ev["severity"], "info");
+        assert_eq!(blk_ev["details"]["mode"], "static_baseline");
+        assert_eq!(blk_ev["details"]["ioerr_cnt"], 6);
+    }
+
+    // collectors_status for nvme reports skipped_removable_or_virtual=2.
+    let nvme_status = report["collectors_status"]
+        .as_array()
+        .expect("collectors_status array")
+        .iter()
+        .find(|c| c["name"] == "nvme")
+        .expect("nvme collector status");
+    assert!(
+        nvme_status["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("skipped_removable_or_virtual=2"),
+        "unexpected nvme collector detail: {nvme_status}"
+    );
+}
+
+#[test]
+fn e2e_12_v011_pcie_aer_and_watch_runtime_escalations() {
+    // Part (a): PCIe endpoint (x2/max x4, parent_max=8) WITH non-zero aer_dev_nonfatal ->
+    // emits PCIE_AER_NONFATAL (error) + PCIE_LINK_WIDTH_DEGRADED (warning, static_zero_aer=false),
+    // populates correlations & secondary_evidence_ids.
+    {
+        let env = TestEnv::new("12a-v011-aer-esc");
+        env.write_base_host("b1222222-0000-0000-0000-000000000001", "node-sim-01");
+        write_pcie_fixture(
+            &env,
+            "0000_00_03.0",
+            "0x8086",
+            "0x352c",
+            "0x060400",
+            8,
+            8,
+            None,
+            None,
+        );
+        write_pcie_fixture(
+            &env,
+            "0000_10_00.0",
+            "0x8086",
+            "0x15fb",
+            "0x020000",
+            2,
+            4,
+            Some("0000:00:03.0"),
+            Some("CmpltTO 2\nTOTAL_ERR_NONFATAL 2\n"),
+        );
+
+        env.run_collect_force();
+        let (_inc_dir, report) = env.load_latest_report();
+        let events = report["events"].as_array().expect("events array");
+
+        let aer_ev = events
+            .iter()
+            .find(|e| e["code"] == "PCIE_AER_NONFATAL")
+            .expect("expected PCIE_AER_NONFATAL");
+        assert_eq!(aer_ev["severity"], "error");
+        let aer_id = aer_ev["event_id"].as_str().expect("aer event_id");
+
+        let width_ev = events
+            .iter()
+            .find(|e| e["code"] == "PCIE_LINK_WIDTH_DEGRADED")
+            .expect("expected PCIE_LINK_WIDTH_DEGRADED");
+        assert_eq!(width_ev["severity"], "warning");
+        assert_eq!(width_ev["details"]["static_zero_aer"], false);
+        assert_eq!(width_ev["details"]["effective_max_link_width"], 4);
+        let width_id = width_ev["event_id"].as_str().expect("width event_id");
+
+        let correlations = report["correlations"]
+            .as_array()
+            .expect("correlations array");
+        assert!(
+            correlations.iter().any(|g| {
+                g["key"]["kind"] == "pcie_bdf"
+                    && g["key"]["value"] == "0000:10:00.0"
+                    && g["event_ids"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter().any(|id| id == aer_id)
+                                && arr.iter().any(|id| id == width_id)
+                        })
+                        .unwrap_or(false)
+            }),
+            "expected correlation on 0000:10:00.0 linking {aer_id} and {width_id}: {correlations:?}"
+        );
+
+        let secondary: Vec<&str> = report["verdict"]["secondary_evidence_ids"]
+            .as_array()
+            .expect("secondary_evidence_ids")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            secondary.contains(&aer_id) && secondary.contains(&width_id),
+            "expected both {aer_id} and {width_id} in secondary_evidence_ids: {secondary:?}"
+        );
+    }
+
+    // Part (b): Live multi-tick `hwbox watch` runtime escalations:
+    // mutate endpoint current_link_width 8 -> 4 AND sda ioerr_cnt 0x6 -> 0x9 (while bumping
+    // removable sdc ioerr_cnt) -> emits PCIE_LINK_WIDTH_RUNTIME_DROP (warning) +
+    // BLOCK_IOERR_INCREMENT (error, delta=3), ignores sdc, writes FRAME_TYPE_FAULT_PULSE,
+    // and freezes RuntimeFault incident(s).
+    {
+        let env = TestEnv::new("12b-v011-watch-esc");
+        env.write_base_host("b1222222-0000-0000-0000-000000000002", "node-sim-01");
+        env.write_config(&[], None, 120);
+
+        write_pcie_fixture(
+            &env,
+            "0000_00_03.0",
+            "0x8086",
+            "0x352c",
+            "0x060400",
+            8,
+            8,
+            None,
+            None,
+        );
+        write_pcie_fixture(
+            &env,
+            "0000_10_00.0",
+            "0x8086",
+            "0x15fb",
+            "0x020000",
+            8,
+            8,
+            Some("0000:00:03.0"),
+            None,
+        );
+        write_block_fixture(&env, "sda", 0, 1_000_000_000, Some(0), "0x6");
+        write_block_fixture(&env, "sdc", 1, 0, None, "0x10");
+
+        let cfg = env.config_path.to_string_lossy().into_owned();
+        let state = env.state_dir.to_string_lossy().into_owned();
+        let mut watch = ChildGuard::new(
+            Command::new(hwbox_bin())
+                .args(["watch", "--config", &cfg, "--state-dir", &state])
+                .env("HWBOX_SYSFS_ROOT", &env.sysroot)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn hwbox watch"),
+        );
+
+        // Wait for tick 1 telemetry frame so initial baselines are established.
+        let ring_path = env.state_dir.join("blackbox.ring");
+        let base_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if ring_path.is_file() {
+                let frames = read_ring_frames(&ring_path);
+                if frames.iter().any(|f| f.frame_type == FRAME_TYPE_TELEMETRY) {
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < base_deadline,
+                "timed out waiting for watch tick 1 baseline"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            env.list_incident_dirs().is_empty(),
+            "baseline tick must not freeze any incident"
+        );
+
+        // Atomically mutate PCIe endpoint width (8 -> 4), real SSD sda ioerr_cnt (0x6 -> 0x9),
+        // and removable USB sdc ioerr_cnt (0x10 -> 0x50).
+        let mutations = [
+            (
+                env.sysroot
+                    .join("sys/bus/pci/devices/0000_10_00.0/current_link_width"),
+                &b"4\n"[..],
+            ),
+            (
+                env.sysroot.join("sys/block/sda/device/ioerr_cnt"),
+                &b"0x9\n"[..],
+            ),
+            (
+                env.sysroot.join("sys/block/sdc/device/ioerr_cnt"),
+                &b"0x50\n"[..],
+            ),
+        ];
+        for (path, bytes) in mutations {
+            let mut ok = false;
+            for _ in 0..20 {
+                if write_file_atomic(&path, bytes).is_ok() {
+                    ok = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            assert!(ok, "failed atomic mutation on {}", path.display());
+        }
+
+        // Wait until both runtime events are persisted across frozen runtime_fault incident(s)
+        // and FRAME_TYPE_FAULT_PULSE is present in blackbox.ring.
+        let esc_deadline = Instant::now() + Duration::from_secs(5);
+        let all_reports: Vec<Value> = loop {
+            let mut reports = Vec::new();
+            let mut saw_width_drop = false;
+            let mut saw_block_inc = false;
+            for dir in env.list_incident_dirs() {
+                let raw =
+                    fs::read_to_string(dir.join("report.json")).expect("read frozen report.json");
+                let rep: Value = serde_json::from_str(&raw).expect("parse frozen report.json");
+                if let Some(evs) = rep["events"].as_array() {
+                    if evs.iter().any(|e| {
+                        e["code"] == "PCIE_LINK_WIDTH_RUNTIME_DROP" && e["severity"] == "warning"
+                    }) {
+                        saw_width_drop = true;
+                    }
+                    if evs.iter().any(|e| {
+                        e["code"] == "BLOCK_IOERR_INCREMENT"
+                            && e["severity"] == "error"
+                            && e["details"]["device"] == "sda"
+                            && e["details"]["delta"] == 3
+                    }) {
+                        saw_block_inc = true;
+                    }
+                }
+                reports.push(rep);
+            }
+            let has_pulse = read_ring_frames(&ring_path)
+                .iter()
+                .any(|f| f.frame_type == FRAME_TYPE_FAULT_PULSE);
+            if saw_width_drop && saw_block_inc && has_pulse {
+                break reports;
+            }
+            assert!(
+                Instant::now() < esc_deadline,
+                "timed out waiting for watch escalations (width_drop={saw_width_drop}, block_inc={saw_block_inc}, has_pulse={has_pulse})"
+            );
+            thread::sleep(Duration::from_millis(30));
+        };
+
+        watch.kill_and_wait();
+
+        assert!(!all_reports.is_empty());
+        for rep in &all_reports {
+            assert_eq!(rep["kind"], "runtime_fault");
+            for ev in rep["events"].as_array().expect("events array") {
+                assert_ne!(
+                    ev["details"]["device"].as_str(),
+                    Some("sdc"),
+                    "removable sdc must be ignored by watch: {ev}"
+                );
+            }
+        }
+
+        let frames = read_ring_frames(&ring_path);
+        let pulse = frames
+            .iter()
+            .find(|f| f.frame_type == FRAME_TYPE_FAULT_PULSE)
+            .expect("expected FRAME_TYPE_FAULT_PULSE");
+        assert_eq!(pulse.marker_code, MARKER_RUNTIME_FAULT);
+        let detail = pulse.marker_detail_str();
+        assert!(
+            detail == "PCIE_LINK_WIDTH_RUNTIME_DROP" || detail == "BLOCK_IOERR_INCREMENT",
+            "unexpected fault pulse detail: {detail}"
+        );
+    }
+}
+
+#[test]
+fn e2e_13_v011_api_status_tail_observability_and_schema() {
+    let env = TestEnv::new("13-v011-api-status");
+    let boot_id = "b1333333-0000-0000-0000-000000000001";
+    env.write_base_host(boot_id, "node-sim-01");
+
+    let cfg = env.config_path.to_string_lossy().into_owned();
+    let state = env.state_dir.to_string_lossy().into_owned();
+    let ring_path = env.state_dir.join("blackbox.ring");
+
+    let call_status = |req_id: &str| -> (String, Value) {
+        let out = env.run_hwbox(&[
+            "api",
+            "status",
+            "--api",
+            "1",
+            "--request-id",
+            req_id,
+            "--config",
+            &cfg,
+            "--state-dir",
+            &state,
+        ]);
+        assert!(
+            out.stderr.is_empty(),
+            "hwbox api status MUST emit 0 bytes stderr, got: {:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.code(), Some(0));
+        let stdout = String::from_utf8(out.stdout).expect("utf8 stdout");
+        assert!(stdout.ends_with('\n'));
+        let line = stdout.strip_suffix('\n').unwrap_or(&stdout);
+        assert!(
+            !line.contains('\n') && !line.contains('\r'),
+            "status envelope must be single-line: {line:?}"
+        );
+        assert_json_stdin_matches_draft7_schema("schemas/hwbox-api-v1.schema.json", line);
+        let val: Value = serde_json::from_str(line).expect("parse status json");
+        assert_eq!(val["ok"], true);
+        assert_eq!(val["product_version"], "0.1.1");
+        assert_eq!(val["request_id"], req_id);
+        (line.to_string(), val)
+    };
+
+    // State (1): No blackbox.ring -> all tail fields null/0 and ring MUST NOT be created.
+    assert!(!ring_path.exists());
+    let (_s1_line, s1) = call_status("req-status-1");
+    assert!(
+        !ring_path.exists(),
+        "api status must NEVER create blackbox.ring"
+    );
+    assert_eq!(s1["data"]["ring_exists"], false);
+    assert_eq!(s1["data"]["ring_valid_frames"], 0);
+    assert_eq!(s1["data"]["last_seq"], Value::Null);
+    assert_eq!(s1["data"]["last_frame_age_s"], Value::Null);
+    assert_eq!(s1["data"]["active_provider_kind"], Value::Null);
+    assert_eq!(s1["data"]["provider_state"], Value::Null);
+
+    // State (2): 5 valid turbostat/ok frames + 1 torn/corrupted trailing slot.
+    let now_s = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system time")
+        .as_secs() as i64;
+    let total_slots = 16usize;
+    let mut ring_buf = vec![0u8; total_slots * FRAME_SIZE];
+    for seq in 1..=5u64 {
+        let wall_ns = (now_s - (10 - seq as i64)).saturating_mul(1_000_000_000);
+        let mut f = IngestFrameV1::new_telemetry(seq, boot_id, seq * 1_000_000_000, wall_ns);
+        f.provider_kind = PROVIDER_TURBOSTAT;
+        f.provider_state = PROVIDER_STATE_OK;
+        f.set_pkg_power_mw(Some(240_000));
+        let off = ((seq as usize) % total_slots) * FRAME_SIZE;
+        ring_buf[off..off + FRAME_SIZE].copy_from_slice(&f.encode());
+    }
+    // Write torn/corrupted trailing slot at slot 6 (valid prefix + garbage suffix -> CRC fails).
+    let mut torn = IngestFrameV1::new_telemetry(
+        6,
+        boot_id,
+        6_000_000_000,
+        (now_s - 4).saturating_mul(1_000_000_000),
+    )
+    .encode();
+    for b in &mut torn[128..FRAME_SIZE] {
+        *b = 0xA5;
+    }
+    ring_buf[6 * FRAME_SIZE..7 * FRAME_SIZE].copy_from_slice(&torn);
+    fs::write(&ring_path, &ring_buf).expect("write state 2 ring");
+
+    let (_s2_line, s2) = call_status("req-status-2");
+    assert_eq!(s2["data"]["ring_exists"], true);
+    assert_eq!(s2["data"]["ring_valid_frames"], 5);
+    assert_eq!(s2["data"]["last_seq"], 5);
+    let age2 = s2["data"]["last_frame_age_s"]
+        .as_i64()
+        .expect("non-null integer last_frame_age_s");
+    assert!(age2 >= 0, "expected last_frame_age_s >= 0, got {age2}");
+    assert_eq!(s2["data"]["active_provider_kind"], "turbostat");
+    assert_eq!(s2["data"]["provider_state"], "ok");
+
+    // State (3): Replace slot 6 with a valid degraded native/fallback tail frame.
+    let mut fallback_frame = IngestFrameV1::new_telemetry(
+        6,
+        boot_id,
+        6_000_000_000,
+        (now_s - 2).saturating_mul(1_000_000_000),
+    );
+    fallback_frame.provider_kind = PROVIDER_NATIVE;
+    fallback_frame.provider_state = PROVIDER_STATE_FALLBACK;
+    fallback_frame.set_cpu_temp_max_mc(Some(72_000));
+    ring_buf[6 * FRAME_SIZE..7 * FRAME_SIZE].copy_from_slice(&fallback_frame.encode());
+    fs::write(&ring_path, &ring_buf).expect("write state 3 ring");
+
+    let (_s3_line, s3) = call_status("req-status-3");
+    assert_eq!(s3["data"]["ring_exists"], true);
+    assert_eq!(s3["data"]["ring_valid_frames"], 6);
+    assert_eq!(s3["data"]["last_seq"], 6);
+    let age3 = s3["data"]["last_frame_age_s"]
+        .as_i64()
+        .expect("non-null integer last_frame_age_s");
+    assert!(age3 >= 0, "expected last_frame_age_s >= 0, got {age3}");
+    assert_eq!(s3["data"]["active_provider_kind"], "native");
+    assert_eq!(s3["data"]["provider_state"], "fallback");
+}
+
+#[test]
+fn e2e_14_v011_doctor_leading_slash_paths() {
+    // Case A: Mounted sys/fs/pstore -> "/sys/fs/pstore mounted" with zero bare "sys/fs/pstore".
+    {
+        let env = TestEnv::new("14a-v011-doc-pstore-ok");
+        env.write_base_host("b1444444-0000-0000-0000-000000000001", "node-sim-01");
+        env.write_sysfs("sys/fs/pstore/dmesg-efi-1", b"clean boot\n");
+
+        let cfg = env.config_path.to_string_lossy().into_owned();
+        let state = env.state_dir.to_string_lossy().into_owned();
+
+        let human = env.run_hwbox(&["doctor", "--config", &cfg, "--state-dir", &state]);
+        assert!(
+            human.status.success(),
+            "hwbox doctor failed: {}",
+            String::from_utf8_lossy(&human.stderr)
+        );
+        let human_out = String::from_utf8_lossy(&human.stdout);
+        assert!(
+            human_out.contains("/sys/fs/pstore mounted"),
+            "missing '/sys/fs/pstore mounted' in human output:\n{human_out}"
+        );
+        assert_no_bare_pstore_path(&human_out);
+
+        let json_out_res =
+            env.run_hwbox(&["doctor", "--json", "--config", &cfg, "--state-dir", &state]);
+        assert!(
+            json_out_res.status.success(),
+            "hwbox doctor --json failed: {}",
+            String::from_utf8_lossy(&json_out_res.stderr)
+        );
+        let json_text = String::from_utf8(json_out_res.stdout).expect("utf8 doctor json");
+        assert_no_bare_pstore_path(&json_text);
+        let doc: Value = serde_json::from_str(&json_text).expect("parse doctor json");
+        let pstore_chk = doc["checks"]
+            .as_array()
+            .expect("checks array")
+            .iter()
+            .find(|c| c["name"] == "pstore")
+            .expect("pstore check");
+        assert_eq!(pstore_chk["status"], "ok");
+        assert!(pstore_chk["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("/sys/fs/pstore mounted"));
+    }
+
+    // Case B: Missing sys/fs/pstore -> "/sys/fs/pstore not accessible" with zero bare "sys/fs/pstore".
+    {
+        let env = TestEnv::new("14b-v011-doc-pstore-missing");
+        env.write_base_host("b1444444-0000-0000-0000-000000000002", "node-sim-01");
+
+        let cfg = env.config_path.to_string_lossy().into_owned();
+        let state = env.state_dir.to_string_lossy().into_owned();
+
+        let human = env.run_hwbox(&["doctor", "--config", &cfg, "--state-dir", &state]);
+        assert!(
+            human.status.success(),
+            "hwbox doctor failed: {}",
+            String::from_utf8_lossy(&human.stderr)
+        );
+        let human_out = String::from_utf8_lossy(&human.stdout);
+        assert!(
+            human_out.contains("/sys/fs/pstore not accessible"),
+            "missing '/sys/fs/pstore not accessible' in human output:\n{human_out}"
+        );
+        assert_no_bare_pstore_path(&human_out);
+
+        let json_out_res =
+            env.run_hwbox(&["doctor", "--json", "--config", &cfg, "--state-dir", &state]);
+        assert!(
+            json_out_res.status.success(),
+            "hwbox doctor --json failed: {}",
+            String::from_utf8_lossy(&json_out_res.stderr)
+        );
+        let json_text = String::from_utf8(json_out_res.stdout).expect("utf8 doctor json");
+        assert_no_bare_pstore_path(&json_text);
+        let doc: Value = serde_json::from_str(&json_text).expect("parse doctor json");
+        let pstore_chk = doc["checks"]
+            .as_array()
+            .expect("checks array")
+            .iter()
+            .find(|c| c["name"] == "pstore")
+            .expect("pstore check");
+        assert_eq!(pstore_chk["status"], "warn");
+        assert_eq!(pstore_chk["detail"], "/sys/fs/pstore not accessible");
+    }
 }

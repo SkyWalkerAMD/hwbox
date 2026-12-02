@@ -4,6 +4,7 @@
 **只读型 Linux 硬件故障黑匣子与重启根因分析工具**
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![Version: 0.1.1](https://img.shields.io/badge/Version-0.1.1-green.svg)](CHANGELOG.md)
 
 ---
 
@@ -92,7 +93,7 @@ sudo hwbox doctor --json
 | `hwbox events [--subsystem NAME] [--severity LEVEL] [--limit N] [--state-dir DIR]` | Query and filter normalized `FaultEvent` records across stored incidents. |
 | `hwbox bundle [latest\|<incident_id>] -o <out.tar.gz> [--redact] [--state-dir DIR]` | Export a deterministic `.tar.gz` forensic bundle (`report.json` + `raw/`), optionally redacting hostnames and serial numbers (`--redact`). |
 | `hwbox receiver --bind <ip:port> --out <dir> [--max-packets N]` | Run a lightweight off-box UDP blackbox mirror receiver writing per-source `blackbox.ring` files with sequence gap & out-of-order accounting. |
-| `hwbox api <version\|status\|latest\|list\|report> --api <V> [--request-id ID] [--incident ID] [--limit N] [--state-dir DIR]` | Machine-readable `hwbox-api-v1` interface emitting single-line JSON on stdout with strictly 0 bytes on stderr. |
+| `hwbox api <version\|status\|latest\|list\|report> --api <V> [--request-id ID] [--incident ID] [--limit N] [--state-dir DIR]` | Machine-readable `hwbox-api-v1` interface emitting single-line JSON on stdout with strictly 0 bytes on stderr (`api status` includes read-only blackbox ring tail-frame observability: `ring_valid_frames`, `last_seq`, `last_frame_age_s`, `active_provider_kind`, `provider_state`). |
 
 ---
 

@@ -17,8 +17,9 @@ use hwbox_decode::ipmi::{
 };
 use hwbox_decode::kmsg::parse_kernel_logs;
 use hwbox_decode::nvme::{
-    nvme_to_fault_events, parse_block_ioerr_cnt, parse_nvme_error_log, parse_nvme_identify_elpe,
-    parse_nvme_smart_log,
+    evaluate_block_ioerr_snapshot, is_filtered_virtual_or_removable_block, nvme_to_fault_events,
+    parse_block_ioerr_cnt, parse_nvme_error_log, parse_nvme_identify_elpe, parse_nvme_smart_log,
+    BlockDeviceSample,
 };
 use hwbox_decode::pcie_aer::{
     parse_aer_kv_text, PcieAerCounters, PcieAerMonitorState, PcieDeviceSample,
@@ -32,10 +33,10 @@ use hwbox_os::chipset_reset::{detect_lockdown_mode, probe_chipset_reset, Chipset
 use hwbox_os::ipmi_ioctl::{LinuxIpmiDevice, IPMI_SESSION_DEADLINE_MS};
 use hwbox_os::nvme_ioctl::LinuxNvmeDevice;
 use hwbox_os::pstore_kdump::{
-    probe_kdump_dir, probe_thermal_throttle, probe_watchdog_bootstatus,
+    probe_block_devices, probe_kdump_dir, probe_thermal_throttle, probe_watchdog_bootstatus,
     read_previous_journald_logs, read_wtmp_bytes, salvage_pstore,
 };
-use hwbox_os::sysfs::RealSysfs;
+use hwbox_os::sysfs::{read_pcie_parent_max_link_width, RealSysfs};
 use hwbox_os::{Clock, IpmiTransport, NvmeTransport, ReadOnlyIpmiCmd, SysfsAccess, SystemClock};
 use hwbox_proto::api::sanitize_control_chars;
 use hwbox_proto::fault::{CorrelationKey, FaultEvent, Severity, Subsystem};
@@ -837,8 +838,9 @@ pub(crate) fn collect_pcie_samples(sysfs: &dyn SysfsAccess) -> Vec<PcieDeviceSam
         return Vec::new();
     };
     let mut samples = Vec::new();
-    for bdf in devs {
-        let base = format!("sys/bus/pci/devices/{bdf}");
+    for entry in devs {
+        let base = format!("sys/bus/pci/devices/{entry}");
+        let bdf = normalize_pcie_bdf_entry(&entry);
         let vendor = read_trimmed(sysfs, &format!("{base}/vendor")).unwrap_or_default();
         let device = read_trimmed(sysfs, &format!("{base}/device")).unwrap_or_default();
         let class = read_trimmed(sysfs, &format!("{base}/class")).unwrap_or_default();
@@ -867,7 +869,23 @@ pub(crate) fn collect_pcie_samples(sysfs: &dyn SysfsAccess) -> Vec<PcieDeviceSam
         let root_port_bdf = sysfs
             .read_link(&base)
             .ok()
-            .and_then(|target| extract_parent_bdf(&target, &bdf));
+            .and_then(|target| extract_parent_bdf(&target, &bdf))
+            .or_else(|| {
+                read_trimmed(sysfs, &format!("{base}/parent_bdf"))
+                    .map(|p| normalize_pcie_bdf_entry(&p))
+                    .filter(|p| !p.is_empty() && *p != bdf)
+            });
+
+        let parent_max_link_width = root_port_bdf.as_deref().and_then(|parent_bdf| {
+            read_pcie_parent_max_link_width(sysfs, parent_bdf).or_else(|| {
+                let win_safe = parent_bdf.replace(':', "_");
+                if win_safe != parent_bdf {
+                    read_pcie_parent_max_link_width(sysfs, &win_safe)
+                } else {
+                    None
+                }
+            })
+        });
 
         samples.push(PcieDeviceSample {
             bdf,
@@ -879,6 +897,7 @@ pub(crate) fn collect_pcie_samples(sysfs: &dyn SysfsAccess) -> Vec<PcieDeviceSam
             max_link_speed,
             current_link_width,
             max_link_width,
+            parent_max_link_width,
             aer: PcieAerCounters {
                 correctable,
                 nonfatal,
@@ -887,6 +906,38 @@ pub(crate) fn collect_pcie_samples(sysfs: &dyn SysfsAccess) -> Vec<PcieDeviceSam
         });
     }
     samples
+}
+
+/// Probe `/sys/block/*` devices into structured `BlockDeviceSample` records for `collect` and `watch`.
+pub(crate) fn collect_block_samples(sysfs: &dyn SysfsAccess) -> Vec<BlockDeviceSample> {
+    probe_block_devices(sysfs)
+        .into_iter()
+        .map(|raw| {
+            let ioerr_cnt = raw
+                .ioerr_cnt_raw
+                .as_deref()
+                .and_then(|s| parse_block_ioerr_cnt(s).ok())
+                .unwrap_or(0);
+            let iodone_cnt = raw
+                .iodone_cnt_raw
+                .as_deref()
+                .and_then(|s| parse_block_ioerr_cnt(s).ok());
+            let pcie_bdf = raw
+                .pcie_address
+                .as_deref()
+                .map(|s| normalize_pcie_bdf_entry(s.trim()))
+                .filter(|s| !s.is_empty());
+            BlockDeviceSample {
+                name: raw.name,
+                pcie_bdf,
+                ioerr_cnt,
+                iodone_cnt,
+                removable: raw.removable,
+                size_sectors: raw.size_sectors,
+                scsi_type: raw.scsi_type,
+            }
+        })
+        .collect()
 }
 
 fn collect_pcie_aer(
@@ -920,15 +971,13 @@ pub(crate) fn collect_nvme_and_block(
     raw_files: &mut Vec<(String, Vec<u8>)>,
     status: &mut Vec<CollectorStatus>,
 ) {
-    // 1. Read block ioerr_cnt map across sys/block/*/device/ioerr_cnt
+    // 1. Probe structured /sys/block/* metadata and build non-filtered NVMe ioerr_cnt map
+    let block_samples = collect_block_samples(sysfs);
+    let total_block_devs = block_samples.len();
     let mut block_ioerrs: BTreeMap<String, u64> = BTreeMap::new();
-    if let Ok(blocks) = sysfs.list_dir("sys/block") {
-        for blk in blocks {
-            if let Ok(raw) = sysfs.read_to_string(&format!("sys/block/{blk}/device/ioerr_cnt")) {
-                if let Ok(cnt) = parse_block_ioerr_cnt(&raw) {
-                    block_ioerrs.insert(blk, cnt);
-                }
-            }
+    for sample in &block_samples {
+        if !is_filtered_virtual_or_removable_block(sample) {
+            block_ioerrs.insert(sample.name.clone(), sample.ioerr_cnt);
         }
     }
 
@@ -1022,34 +1071,16 @@ pub(crate) fn collect_nvme_and_block(
         }
     }
 
-    // 4. Remaining block devices with non-zero ioerr_cnt
-    for (blk, cnt) in &block_ioerrs {
-        if covered_blocks.contains(blk) || *cnt == 0 {
-            continue;
-        }
-        if blk.starts_with("nvme") {
-            let bdf = read_trimmed(sysfs, &format!("sys/block/{blk}/device/address"));
-            events.extend(nvme_to_fault_events(
-                blk,
-                bdf.as_deref(),
-                None,
-                &[],
-                Some(*cnt),
-            ));
-        } else {
-            let mut ev = FaultEvent::new(
-                format!("block-ioerr-{blk}"),
-                Subsystem::StorageBlock,
-                Severity::Error,
-                "BLOCK_IOERR_CNT",
-                format!("Block device {blk} reports ioerr_cnt={cnt}"),
-            );
-            ev.details = json!({ "device": blk, "ioerr_cnt": cnt });
-            events.push(ev);
-        }
-    }
+    // 4. Evaluate remaining uncovered block devices via static baseline filter (skipping removable/virtual)
+    let remaining_samples: Vec<BlockDeviceSample> = block_samples
+        .into_iter()
+        .filter(|s| !covered_blocks.contains(&s.name))
+        .collect();
+    let (blk_events, skipped_removable_or_virtual) =
+        evaluate_block_ioerr_snapshot(&remaining_samples);
+    events.extend(blk_events);
 
-    let st = if nvme_devs_checked > 0 || !block_ioerrs.is_empty() {
+    let st = if nvme_devs_checked > 0 || total_block_devs > 0 {
         CollectorState::Ok
     } else {
         CollectorState::Unavailable
@@ -1058,8 +1089,7 @@ pub(crate) fn collect_nvme_and_block(
         name: "nvme".to_string(),
         status: st,
         detail: Some(format!(
-            "{nvme_devs_checked} nvme controllers, {} block devices",
-            block_ioerrs.len()
+            "{nvme_devs_checked} nvme controllers, {total_block_devs} block devices, skipped_removable_or_virtual={skipped_removable_or_virtual}"
         )),
     });
 }
@@ -1416,15 +1446,43 @@ fn read_link_width(sysfs: &dyn SysfsAccess, rel: &str) -> Option<u32> {
     }
 }
 
+fn normalize_pcie_bdf_entry(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if is_pci_bdf(trimmed) {
+        return trimmed.to_ascii_lowercase();
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 12
+        && bytes[4] == b'_'
+        && bytes[7] == b'_'
+        && bytes[10] == b'.'
+        && bytes[0..4].iter().all(u8::is_ascii_hexdigit)
+        && bytes[5..7].iter().all(u8::is_ascii_hexdigit)
+        && bytes[8..10].iter().all(u8::is_ascii_hexdigit)
+        && bytes[11].is_ascii_hexdigit()
+    {
+        return format!(
+            "{}:{}:{}.{}",
+            &trimmed[0..4],
+            &trimmed[5..7],
+            &trimmed[8..10],
+            &trimmed[11..12]
+        )
+        .to_ascii_lowercase();
+    }
+    trimmed.to_string()
+}
+
 fn extract_parent_bdf(link_target: &str, self_bdf: &str) -> Option<String> {
-    let parts: Vec<&str> = link_target.split('/').collect();
+    let self_norm = normalize_pcie_bdf_entry(self_bdf);
     let mut parent = None;
-    for seg in parts {
-        if seg == self_bdf {
+    for seg in link_target.split(['/', '\\']) {
+        let norm = normalize_pcie_bdf_entry(seg);
+        if norm == self_norm {
             break;
         }
-        if is_pci_bdf(seg) {
-            parent = Some(seg.to_string());
+        if is_pci_bdf(&norm) {
+            parent = Some(norm);
         }
     }
     parent
@@ -1590,5 +1648,61 @@ mod tests {
         let from_19 = decode_sel_entries_fixture(&resp19, None);
         assert_eq!(from_19.len(), 1);
         assert_eq!(from_19[0].record_id, 1);
+    }
+
+    #[test]
+    fn collect_pcie_samples_normalizes_underscore_bdf_and_reads_parent_max_width() {
+        let base = temp_dir("pcie-parent");
+        let sysroot = base.join("sysroot");
+        write_fixture(
+            &sysroot,
+            "sys/bus/pci/devices/0000_16_00.0/class",
+            b"0x060400\n",
+        );
+        write_fixture(
+            &sysroot,
+            "sys/bus/pci/devices/0000_16_00.0/max_link_width",
+            b"4\n",
+        );
+        write_fixture(
+            &sysroot,
+            "sys/bus/pci/devices/0000_16_00.0/current_link_width",
+            b"4\n",
+        );
+        write_fixture(
+            &sysroot,
+            "sys/bus/pci/devices/0000_17_00.0/class",
+            b"0x020000\n",
+        );
+        write_fixture(
+            &sysroot,
+            "sys/bus/pci/devices/0000_17_00.0/max_link_width",
+            b"8\n",
+        );
+        write_fixture(
+            &sysroot,
+            "sys/bus/pci/devices/0000_17_00.0/current_link_width",
+            b"4\n",
+        );
+        write_fixture(
+            &sysroot,
+            "sys/bus/pci/devices/0000_17_00.0/parent_bdf",
+            b"0000_16_00.0\n",
+        );
+
+        let sysfs = RealSysfs::with_root(&sysroot);
+        let samples = collect_pcie_samples(&sysfs);
+        assert_eq!(samples.len(), 2);
+
+        let ep = samples
+            .iter()
+            .find(|s| s.bdf == "0000:17:00.0")
+            .expect("normalized endpoint BDF");
+        assert_eq!(ep.root_port_bdf.as_deref(), Some("0000:16:00.0"));
+        assert_eq!(ep.max_link_width, Some(8));
+        assert_eq!(ep.current_link_width, Some(4));
+        assert_eq!(ep.parent_max_link_width, Some(4));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

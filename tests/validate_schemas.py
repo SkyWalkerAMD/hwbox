@@ -170,11 +170,80 @@ def make_valid_api_ok() -> dict[str, Any]:
         "action": "version",
         "ok": True,
         "product": "hwbox",
-        "product_version": "0.1.0",
+        "product_version": "0.1.1",
         "request_id": "req-01.abc_XYZ",
         "mode": "ro",
         "data": {
             "api_versions": [1],
+        },
+    }
+
+
+def make_valid_api_status_no_ring() -> dict[str, Any]:
+    return {
+        "api": 1,
+        "action": "status",
+        "ok": True,
+        "product": "hwbox",
+        "product_version": "0.1.1",
+        "request_id": "status-no-ring",
+        "mode": "ro",
+        "data": {
+            "state_dir": "/var/lib/hwbox",
+            "incident_count": 0,
+            "latest_incident_id": None,
+            "ring_exists": False,
+            "ring_valid_frames": 0,
+            "last_seq": None,
+            "last_frame_age_s": None,
+            "active_provider_kind": None,
+            "provider_state": None,
+        },
+    }
+
+
+def make_valid_api_status_active_turbostat() -> dict[str, Any]:
+    return {
+        "api": 1,
+        "action": "status",
+        "ok": True,
+        "product": "hwbox",
+        "product_version": "0.1.1",
+        "request_id": "status-active-1",
+        "mode": "ro",
+        "data": {
+            "state_dir": "/var/lib/hwbox",
+            "incident_count": 3,
+            "latest_incident_id": "20261202T073000Z-11111111",
+            "ring_exists": True,
+            "ring_valid_frames": 128,
+            "last_seq": 128,
+            "last_frame_age_s": 1,
+            "active_provider_kind": "turbostat",
+            "provider_state": "ok",
+        },
+    }
+
+
+def make_valid_api_status_degraded_native() -> dict[str, Any]:
+    return {
+        "api": 1,
+        "action": "status",
+        "ok": True,
+        "product": "hwbox",
+        "product_version": "0.1.1",
+        "request_id": None,
+        "mode": "ro",
+        "data": {
+            "state_dir": "/var/lib/hwbox",
+            "incident_count": 1,
+            "latest_incident_id": "20261202T073000Z-11111111",
+            "ring_exists": True,
+            "ring_valid_frames": 42,
+            "last_seq": 42,
+            "last_frame_age_s": 3,
+            "active_provider_kind": "native",
+            "provider_state": "fallback",
         },
     }
 
@@ -185,7 +254,7 @@ def make_valid_api_err() -> dict[str, Any]:
         "action": "report",
         "ok": False,
         "product": "hwbox",
-        "product_version": "0.1.0",
+        "product_version": "0.1.1",
         "request_id": None,
         "mode": "ro",
         "error": {
@@ -311,8 +380,46 @@ def run_self_tests() -> int:
     valid_ok = make_valid_api_ok()
     expect_valid("hwbox-api-v1 ok=true canonical", api_validator, valid_ok)
 
+    valid_status_no_ring = make_valid_api_status_no_ring()
+    expect_valid("hwbox-api-v1 status no-ring all-nulls", api_validator, valid_status_no_ring)
+
+    valid_status_turbostat = make_valid_api_status_active_turbostat()
+    expect_valid("hwbox-api-v1 status active turbostat/ok", api_validator, valid_status_turbostat)
+
+    valid_status_native = make_valid_api_status_degraded_native()
+    expect_valid("hwbox-api-v1 status degraded native/fallback", api_validator, valid_status_native)
+
     valid_err = make_valid_api_err()
     expect_valid("hwbox-api-v1 ok=false canonical", api_validator, valid_err)
+
+    valid_status_err = copy.deepcopy(valid_err)
+    valid_status_err["action"] = "status"
+    valid_status_err["error"]["code"] = "permission_denied"
+    expect_valid("hwbox-api-v1 status error envelope unaffected by ApiStatusData", api_validator, valid_status_err)
+
+    bad_status_missing = copy.deepcopy(valid_status_turbostat)
+    del bad_status_missing["data"]["ring_valid_frames"]
+    expect_invalid("hwbox-api-v1 status missing ring_valid_frames rejected", api_validator, bad_status_missing)
+
+    bad_status_provider = copy.deepcopy(valid_status_turbostat)
+    bad_status_provider["data"]["active_provider_kind"] = "bogus"
+    expect_invalid("hwbox-api-v1 status invalid active_provider_kind rejected", api_validator, bad_status_provider)
+
+    bad_status_state = copy.deepcopy(valid_status_turbostat)
+    bad_status_state["data"]["provider_state"] = "broken"
+    expect_invalid("hwbox-api-v1 status invalid provider_state rejected", api_validator, bad_status_state)
+
+    bad_status_age = copy.deepcopy(valid_status_turbostat)
+    bad_status_age["data"]["last_frame_age_s"] = -1
+    expect_invalid("hwbox-api-v1 status negative last_frame_age_s rejected", api_validator, bad_status_age)
+
+    bad_status_seq = copy.deepcopy(valid_status_turbostat)
+    bad_status_seq["data"]["last_seq"] = 0
+    expect_invalid("hwbox-api-v1 status zero last_seq rejected", api_validator, bad_status_seq)
+
+    bad_status_extra = copy.deepcopy(valid_status_turbostat)
+    bad_status_extra["data"]["unexpected"] = 123
+    expect_invalid("hwbox-api-v1 status extra field rejected", api_validator, bad_status_extra)
 
     bad_api_both = copy.deepcopy(valid_ok)
     bad_api_both["error"] = valid_err["error"]

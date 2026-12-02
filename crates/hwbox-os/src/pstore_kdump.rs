@@ -143,6 +143,64 @@ pub fn probe_rasdaemon_status(sysfs: &dyn SysfsAccess) -> String {
     }
 }
 
+/// Raw read-only sysfs metadata probed for each `/sys/block/<dev>` entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RawBlockDeviceInfo {
+    pub name: String,
+    pub ioerr_cnt_raw: Option<String>,
+    pub iodone_cnt_raw: Option<String>,
+    pub removable: Option<u8>,
+    pub size_sectors: Option<u64>,
+    pub scsi_type: Option<u32>,
+    pub pcie_address: Option<String>,
+}
+
+/// Probe `/sys/block/*` read-only metadata (`removable`, `size`, `device/type`,
+/// `device/ioerr_cnt`, `device/iodone_cnt`, `device/address`).
+pub fn probe_block_devices(sysfs: &dyn SysfsAccess) -> Vec<RawBlockDeviceInfo> {
+    let Ok(entries) = sysfs.list_dir("sys/block") else {
+        return Vec::new();
+    };
+
+    let read_trimmed_nonempty = |path: String| -> Option<String> {
+        sysfs
+            .read_to_string(&path)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+
+    let mut out = Vec::with_capacity(entries.len());
+    for blk in entries {
+        let removable = sysfs
+            .read_to_string(&format!("sys/block/{blk}/removable"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u8>().ok());
+        let size_sectors = sysfs
+            .read_to_string(&format!("sys/block/{blk}/size"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        let scsi_type = sysfs
+            .read_to_string(&format!("sys/block/{blk}/device/type"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        let ioerr_cnt_raw = read_trimmed_nonempty(format!("sys/block/{blk}/device/ioerr_cnt"));
+        let iodone_cnt_raw = read_trimmed_nonempty(format!("sys/block/{blk}/device/iodone_cnt"));
+        let pcie_address = read_trimmed_nonempty(format!("sys/block/{blk}/device/address"));
+
+        out.push(RawBlockDeviceInfo {
+            name: blk,
+            ioerr_cnt_raw,
+            iodone_cnt_raw,
+            removable,
+            size_sectors,
+            scsi_type,
+            pcie_address,
+        });
+    }
+    out
+}
+
 /// Read raw `var/log/wtmp` bytes through [`SysfsAccess`].
 pub fn read_wtmp_bytes(sysfs: &dyn SysfsAccess) -> Result<Vec<u8>, OsError> {
     sysfs.read_bytes("var/log/wtmp")
@@ -424,5 +482,88 @@ mod tests {
         assert!(out.status.success());
         assert!(String::from_utf8_lossy(&out.stdout).contains("hwbox-ok"));
         assert!(out.stderr.is_empty());
+    }
+
+    #[test]
+    fn probes_block_devices_real_usb_rom_and_minimal_old_kernel() {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "hwbox-block-probe-test-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let sysfs = RealSysfs::with_root(&root);
+        // Absent sys/block returns empty vec cleanly.
+        assert!(probe_block_devices(&sysfs).is_empty());
+
+        // Real fixed SSD (sda)
+        fs::create_dir_all(root.join("sys/block/sda/device")).unwrap();
+        fs::write(root.join("sys/block/sda/removable"), b"0\n").unwrap();
+        fs::write(root.join("sys/block/sda/size"), b"1000000\n").unwrap();
+        fs::write(root.join("sys/block/sda/device/type"), b"0\n").unwrap();
+        fs::write(root.join("sys/block/sda/device/ioerr_cnt"), b"0x6\n").unwrap();
+        fs::write(root.join("sys/block/sda/device/iodone_cnt"), b"0x100\n").unwrap();
+        fs::write(root.join("sys/block/sda/device/address"), b"0000:01:00.0\n").unwrap();
+
+        // USB virtual disk (sdb)
+        fs::create_dir_all(root.join("sys/block/sdb/device")).unwrap();
+        fs::write(root.join("sys/block/sdb/removable"), b"1\n").unwrap();
+        fs::write(root.join("sys/block/sdb/size"), b"0\n").unwrap();
+        fs::write(root.join("sys/block/sdb/device/ioerr_cnt"), b"0x3de\n").unwrap();
+
+        // CD/DVD-ROM (sr0)
+        fs::create_dir_all(root.join("sys/block/sr0/device")).unwrap();
+        fs::write(root.join("sys/block/sr0/removable"), b"1\n").unwrap();
+        fs::write(root.join("sys/block/sr0/device/type"), b"5\n").unwrap();
+
+        // Minimal old-kernel entry missing optional sysfs files
+        fs::create_dir_all(root.join("sys/block/loop0")).unwrap();
+
+        let probed = probe_block_devices(&sysfs);
+        assert_eq!(
+            probed,
+            vec![
+                RawBlockDeviceInfo {
+                    name: "loop0".to_string(),
+                    ioerr_cnt_raw: None,
+                    iodone_cnt_raw: None,
+                    removable: None,
+                    size_sectors: None,
+                    scsi_type: None,
+                    pcie_address: None,
+                },
+                RawBlockDeviceInfo {
+                    name: "sda".to_string(),
+                    ioerr_cnt_raw: Some("0x6".to_string()),
+                    iodone_cnt_raw: Some("0x100".to_string()),
+                    removable: Some(0),
+                    size_sectors: Some(1_000_000),
+                    scsi_type: Some(0),
+                    pcie_address: Some("0000:01:00.0".to_string()),
+                },
+                RawBlockDeviceInfo {
+                    name: "sdb".to_string(),
+                    ioerr_cnt_raw: Some("0x3de".to_string()),
+                    iodone_cnt_raw: None,
+                    removable: Some(1),
+                    size_sectors: Some(0),
+                    scsi_type: None,
+                    pcie_address: None,
+                },
+                RawBlockDeviceInfo {
+                    name: "sr0".to_string(),
+                    ioerr_cnt_raw: None,
+                    iodone_cnt_raw: None,
+                    removable: Some(1),
+                    size_sectors: None,
+                    scsi_type: Some(5),
+                    pcie_address: None,
+                },
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

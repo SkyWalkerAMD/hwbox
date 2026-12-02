@@ -25,12 +25,14 @@ use hwbox_decode::kmsg::{
     classify_kernel_log_line, extract_pcie_bdfs, parse_kernel_logs, parse_kmsg_line,
 };
 use hwbox_decode::nvme::{
-    nvme_to_fault_events, parse_block_ioerr_cnt, parse_nvme_error_log, parse_nvme_identify_elpe,
-    parse_nvme_smart_log, NVME_ERROR_LOG_ENTRY_LEN, NVME_IDENTIFY_ELPE_MIN_LEN, NVME_SMART_LOG_LEN,
+    evaluate_block_ioerr_snapshot, is_filtered_virtual_or_removable_block, nvme_to_fault_events,
+    parse_block_ioerr_cnt, parse_nvme_error_log, parse_nvme_identify_elpe, parse_nvme_smart_log,
+    BlockDeviceSample, BlockIoErrMonitorState, NVME_ERROR_LOG_ENTRY_LEN,
+    NVME_IDENTIFY_ELPE_MIN_LEN, NVME_SMART_LOG_LEN,
 };
 use hwbox_decode::pcie_aer::{
-    evaluate_snapshot, parse_aer_kv_text, total_excluding_aggregate, PcieAerCounters,
-    PcieAerMonitorState, PcieDeviceSample,
+    effective_max_link_width, evaluate_snapshot, is_pcie_bridge_class, parse_aer_kv_text,
+    total_excluding_aggregate, PcieAerCounters, PcieAerMonitorState, PcieDeviceSample,
 };
 use hwbox_decode::pstore::{
     decode_pstore_file, decompress_pstore_zlib, pstore_to_fault_events,
@@ -994,6 +996,7 @@ EmptyVal
         max_link_speed: Some("inf GT/s".to_string()),
         current_link_width: Some(0),
         max_link_width: Some(u32::MAX),
+        parent_max_link_width: None,
         aer: PcieAerCounters {
             correctable: aer_map.clone(),
             nonfatal: aer_map.clone(),
@@ -1153,5 +1156,247 @@ fn deterministic_1000_iterations_fuzz_all_binary_and_text_decoders() {
         let _ = ts_parser.feed_line(&text);
         let aer_map: BTreeMap<String, u64> = parse_aer_kv_text(&text);
         let _ = total_excluding_aggregate(&aer_map);
+
+        // v0.1.1 PCIe bridge class, parent width clamp, and block ioerr fuzzing.
+        let _ = is_pcie_bridge_class(&text);
+        let fuzz_pcie = PcieDeviceSample {
+            bdf: text.chars().take(24).collect(),
+            root_port_bdf: Some(text.chars().skip(4).take(24).collect()),
+            vendor: "0x8086".to_string(),
+            device: "0x15fb".to_string(),
+            class: text.chars().take(16).collect(),
+            current_link_speed: None,
+            max_link_speed: None,
+            current_link_width: Some((rng.next_u64() as u32) % 33),
+            max_link_width: Some(rng.next_u64() as u32),
+            parent_max_link_width: (iter % 3 != 0).then_some(rng.next_u64() as u32),
+            aer: PcieAerCounters::default(),
+        };
+        let _ = effective_max_link_width(&fuzz_pcie);
+        let _ = evaluate_snapshot(&[fuzz_pcie]);
+
+        let fuzz_blk = BlockDeviceSample {
+            name: text.chars().take(24).collect(),
+            pcie_bdf: Some(text.chars().skip(2).take(24).collect()),
+            ioerr_cnt: rng.next_u64(),
+            iodone_cnt: (iter % 2 == 0).then_some(rng.next_u64()),
+            removable: (iter % 3 == 0).then_some(rng.next_u8()),
+            size_sectors: (iter % 4 != 0).then_some(rng.next_u64()),
+            scsi_type: (iter % 5 == 0).then_some((rng.next_u64() % 16) as u32),
+        };
+        let _ = is_filtered_virtual_or_removable_block(&fuzz_blk);
+        let _ = evaluate_block_ioerr_snapshot(std::slice::from_ref(&fuzz_blk));
+        let mut blk_mon = BlockIoErrMonitorState::new();
+        let _ = blk_mon.update(rng.next_u64(), std::slice::from_ref(&fuzz_blk));
+        let mut blk_next = fuzz_blk;
+        blk_next.ioerr_cnt = rng.next_u64();
+        let _ = blk_mon.update(rng.next_u64(), &[blk_next]);
     }
+}
+
+#[test]
+fn v011_pcie_bridge_parent_width_and_block_ioerr_adversarial() {
+    // 1. is_pcie_bridge_class boundary, malformed, overflow, Unicode, and control-char inputs.
+    for valid_bridge in [
+        "0x060400",
+        "0x060401",
+        "0x0604ff",
+        "0X060400",
+        "  0x060400 \n",
+        "060400",
+        "00060401",
+    ] {
+        assert!(
+            is_pcie_bridge_class(valid_bridge),
+            "expected bridge class for {valid_bridge:?}"
+        );
+    }
+    for non_bridge_or_malformed in [
+        "",
+        "   ",
+        "0x",
+        "0X",
+        "0x020000",
+        "0x010802",
+        "0x060000",
+        "0x060500",
+        "0x1060400",
+        "0x06040000",
+        "0xFFFFFFFF",
+        "0xFFFFFFFFFFFFFFFF",
+        "-0x060400",
+        "+0x060400",
+        "0x0604GG",
+        "not-hex",
+        "0x060400 trailing",
+        "0x060400\x00",
+        "\x070x060400\x1b",
+        "日本語",
+    ] {
+        assert!(
+            !is_pcie_bridge_class(non_bridge_or_malformed),
+            "expected non-bridge for {non_bridge_or_malformed:?}"
+        );
+    }
+
+    // 2. effective_max_link_width extreme combinations (0, 1, u32::MAX, None).
+    let width_cases: &[(Option<u32>, Option<u32>, Option<u32>)] = &[
+        (None, None, None),
+        (None, Some(8), None),
+        (Some(0), None, None),
+        (Some(0), Some(0), None),
+        (Some(0), Some(u32::MAX), None),
+        (Some(8), None, Some(8)),
+        (Some(8), Some(0), Some(8)),
+        (Some(8), Some(4), Some(4)),
+        (Some(4), Some(8), Some(4)),
+        (Some(8), Some(u32::MAX), Some(8)),
+        (Some(u32::MAX), Some(0), Some(u32::MAX)),
+        (Some(u32::MAX), Some(16), Some(16)),
+        (Some(u32::MAX), Some(u32::MAX), Some(u32::MAX)),
+    ];
+    for &(dev_max, parent_max, expected) in width_cases {
+        let s = PcieDeviceSample {
+            bdf: "0000:10:00.0".to_string(),
+            class: "0x020000".to_string(),
+            current_link_width: Some(1),
+            max_link_width: dev_max,
+            parent_max_link_width: parent_max,
+            ..PcieDeviceSample::default()
+        };
+        assert_eq!(
+            effective_max_link_width(&s),
+            expected,
+            "effective_max_link_width({dev_max:?}, {parent_max:?})"
+        );
+        let _ = evaluate_snapshot(&[s]);
+    }
+
+    // 3. BlockDeviceSample, evaluate_block_ioerr_snapshot, and BlockIoErrMonitorState extremes.
+    let extreme_samples = vec![
+        BlockDeviceSample {
+            name: "sda\x07\x1b".to_string(),
+            pcie_bdf: Some("0000:10:00.0\x07".to_string()),
+            ioerr_cnt: u64::MAX,
+            iodone_cnt: Some(u64::MAX),
+            removable: Some(0),
+            size_sectors: Some(u64::MAX),
+            scsi_type: Some(0),
+        },
+        BlockDeviceSample {
+            name: "   \x00\x07  ".to_string(),
+            pcie_bdf: None,
+            ioerr_cnt: 5,
+            iodone_cnt: None,
+            removable: Some(0),
+            size_sectors: Some(1024),
+            scsi_type: Some(0),
+        },
+        BlockDeviceSample {
+            name: "日本語disk".to_string(),
+            pcie_bdf: Some("not-a-bdf".to_string()),
+            ioerr_cnt: 1,
+            iodone_cnt: Some(0),
+            removable: Some(255),
+            size_sectors: None,
+            scsi_type: Some(u32::MAX),
+        },
+        BlockDeviceSample {
+            name: "sdc".to_string(),
+            pcie_bdf: None,
+            ioerr_cnt: u64::MAX,
+            iodone_cnt: None,
+            removable: Some(1),
+            size_sectors: Some(0),
+            scsi_type: Some(0),
+        },
+        BlockDeviceSample {
+            name: "sr0".to_string(),
+            pcie_bdf: None,
+            ioerr_cnt: 99,
+            iodone_cnt: None,
+            removable: Some(0),
+            size_sectors: Some(2048),
+            scsi_type: Some(5),
+        },
+        BlockDeviceSample {
+            name: "loop0".to_string(),
+            pcie_bdf: None,
+            ioerr_cnt: 12,
+            iodone_cnt: None,
+            removable: Some(0),
+            size_sectors: Some(4096),
+            scsi_type: None,
+        },
+        BlockDeviceSample {
+            name: "zram0".to_string(),
+            pcie_bdf: None,
+            ioerr_cnt: 7,
+            iodone_cnt: None,
+            removable: Some(0),
+            size_sectors: Some(4096),
+            scsi_type: None,
+        },
+        BlockDeviceSample {
+            name: "mmcblk0".to_string(),
+            pcie_bdf: None,
+            ioerr_cnt: 3,
+            iodone_cnt: None,
+            removable: Some(0),
+            size_sectors: Some(4096),
+            scsi_type: None,
+        },
+    ];
+
+    let (snap_evs, skipped) = evaluate_block_ioerr_snapshot(&extreme_samples);
+    assert_eq!(skipped, 4, "sdc, sr0, loop0, zram0 must be filtered");
+    assert!(
+        snap_evs.iter().all(|e| e.severity == Severity::Info),
+        "static snapshot events must all be Info"
+    );
+    assert!(
+        snap_evs
+            .iter()
+            .any(|e| e.details["device"] == "mmcblk0" && e.details["ioerr_cnt"] == 3),
+        "mmcblk0 must NOT be falsely filtered by md prefix"
+    );
+    for ev in &snap_evs {
+        assert!(
+            !ev.summary.bytes().any(|b| b < 0x20 || b == 0x7f),
+            "control chars leaked in block summary: {:?}",
+            ev.summary
+        );
+    }
+
+    // Monitor wraparound: u64::MAX -> 0 (counter reset, no underflow) -> u64::MAX (delta == u64::MAX).
+    let mut monitor = BlockIoErrMonitorState::new();
+    let s_max = BlockDeviceSample {
+        name: "sda\x07".to_string(),
+        pcie_bdf: None,
+        ioerr_cnt: u64::MAX,
+        iodone_cnt: None,
+        removable: Some(0),
+        size_sectors: Some(1_000_000),
+        scsi_type: Some(0),
+    };
+    let s_zero = BlockDeviceSample {
+        ioerr_cnt: 0,
+        ..s_max.clone()
+    };
+    assert!(monitor
+        .update(u64::MAX, std::slice::from_ref(&s_max))
+        .is_empty());
+
+    let reset_evs = monitor.update(0, std::slice::from_ref(&s_zero));
+    assert_eq!(reset_evs.len(), 1);
+    assert_eq!(reset_evs[0].code, "BLOCK_IOERR_COUNTER_RESET");
+    assert_eq!(reset_evs[0].severity, Severity::Info);
+    assert_eq!(reset_evs[0].details["prev_ioerr_cnt"], u64::MAX);
+    assert_eq!(reset_evs[0].details["ioerr_cnt"], 0);
+
+    let max_inc_evs = monitor.update(u64::MAX, &[s_max]);
+    assert_eq!(max_inc_evs.len(), 1);
+    assert_eq!(max_inc_evs[0].code, "BLOCK_IOERR_INCREMENT");
+    assert_eq!(max_inc_evs[0].severity, Severity::Error);
+    assert_eq!(max_inc_evs[0].details["delta"], u64::MAX);
 }

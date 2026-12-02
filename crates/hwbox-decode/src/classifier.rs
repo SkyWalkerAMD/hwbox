@@ -242,9 +242,10 @@ pub fn classify_incident(input: &ClassificationInput<'_>) -> ClassificationOutpu
             }
         }
 
-        // Attach remaining non-primary events as secondary evidence.
+        // Attach remaining non-primary, non-informational-baseline events as secondary evidence.
         for ev in input.events {
-            if !primary_evidence_ids.contains(&ev.event_id)
+            if !is_informational_static_baseline(ev)
+                && !primary_evidence_ids.contains(&ev.event_id)
                 && !secondary_evidence_ids.contains(&ev.event_id)
             {
                 secondary_evidence_ids.push(ev.event_id.clone());
@@ -293,8 +294,12 @@ pub fn classify_incident(input: &ClassificationInput<'_>) -> ClassificationOutpu
     };
 
     let summary_stats = compute_silent_reset_summary(input.events, &selected_frames);
-    let secondary_evidence_ids: Vec<String> =
-        input.events.iter().map(|e| e.event_id.clone()).collect();
+    let secondary_evidence_ids: Vec<String> = input
+        .events
+        .iter()
+        .filter(|e| !is_informational_static_baseline(e))
+        .map(|e| e.event_id.clone())
+        .collect();
 
     let summary = if is_silent_reset {
         format!(
@@ -361,7 +366,7 @@ fn classify_runtime_fault(
     }
 
     for ev in input.events {
-        if !primary_ids.contains(&ev.event_id) {
+        if !is_informational_static_baseline(ev) && !primary_ids.contains(&ev.event_id) {
             secondary_ids.push(ev.event_id.clone());
         }
     }
@@ -777,7 +782,23 @@ fn compute_silent_reset_summary(
     summary
 }
 
+fn is_informational_static_baseline(ev: &FaultEvent) -> bool {
+    if ev.severity != Severity::Info {
+        return false;
+    }
+    ev.code == "PCIE_LINK_WIDTH_STATIC_MISMATCH"
+        || ev.details.get("static_zero_aer").and_then(|v| v.as_bool()) == Some(true)
+        || ev.details.get("mode").and_then(|v| v.as_str()) == Some("static_baseline")
+        || ev.code == "BLOCK_IOERR_CNT"
+        || ev.code == "EDAC_COUNTER_RESET"
+        || ev.code == "PCIE_AER_COUNTER_RESET"
+        || ev.code == "BLOCK_IOERR_COUNTER_RESET"
+}
+
 fn is_precursor_soft_error(ev: &FaultEvent) -> bool {
+    if is_informational_static_baseline(ev) {
+        return false;
+    }
     let upper = ev.code.to_ascii_uppercase();
     matches!(
         ev.subsystem,
@@ -1276,5 +1297,151 @@ mod tests {
                 .window_frames_10s,
             1
         );
+    }
+
+    #[test]
+    fn static_informational_baselines_excluded_from_secondary_and_precursors_while_real_faults_kept(
+    ) {
+        let mut pcie_static = FaultEvent::new(
+            "pcie-static-1",
+            Subsystem::PcieAer,
+            Severity::Info,
+            "PCIE_LINK_WIDTH_STATIC_MISMATCH",
+            "PCIe 0000:3b:00.0 static link width x2 below effective max x4 (zero AER)",
+        );
+        pcie_static.details = json!({"static_zero_aer": true});
+
+        let mut block_static = FaultEvent::new(
+            "blk-static-1",
+            Subsystem::StorageBlock,
+            Severity::Info,
+            "BLOCK_IOERR_CNT",
+            "Block device sda static baseline ioerr_cnt=6",
+        );
+        block_static.details = json!({"mode": "static_baseline"});
+
+        let counter_reset = FaultEvent::new(
+            "edac-reset-1",
+            Subsystem::MemoryEdac,
+            Severity::Info,
+            "EDAC_COUNTER_RESET",
+            "EDAC counter reset",
+        );
+
+        let pcie_degraded = FaultEvent::new(
+            "pcie-deg-1",
+            Subsystem::PcieAer,
+            Severity::Warning,
+            "PCIE_LINK_WIDTH_DEGRADED",
+            "PCIe 0000:3b:00.0 link width degraded with AER errors",
+        );
+
+        let pcie_drop = FaultEvent::new(
+            "pcie-drop-1",
+            Subsystem::PcieAer,
+            Severity::Warning,
+            "PCIE_LINK_WIDTH_RUNTIME_DROP",
+            "PCIe 0000:3b:00.0 runtime link width drop: x16 -> x8",
+        );
+
+        let mut blk_inc = FaultEvent::new(
+            "blk-inc-1",
+            Subsystem::StorageBlock,
+            Severity::Error,
+            "BLOCK_IOERR_INCREMENT",
+            "Block device sda ioerr_cnt incremented (+3)",
+        );
+        blk_inc.details = json!({"mode": "runtime_delta"});
+
+        // 1. P4 silent reset with ONLY static baseline Info events -> empty secondary & precursors!
+        let out_clean_p4 = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[
+                pcie_static.clone(),
+                block_static.clone(),
+                counter_reset.clone(),
+            ],
+            blackbox_frames: &[],
+            prev_boot_id: Some("boot-1"),
+            current_boot_id: "boot-2",
+            boot_changed: true,
+        });
+        assert_eq!(out_clean_p4.verdict.priority, VerdictPriority::P4);
+        assert!(out_clean_p4.verdict.secondary_evidence_ids.is_empty());
+        let clean_stats = out_clean_p4.silent_reset_summary.expect("P4 summary");
+        assert!(clean_stats.precursor_soft_errors_5m.is_empty());
+
+        // 2. P4 silent reset mixing static baselines + real warnings/errors -> ONLY real ones kept!
+        let out_mixed_p4 = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[
+                pcie_static.clone(),
+                block_static.clone(),
+                counter_reset.clone(),
+                pcie_degraded.clone(),
+                pcie_drop.clone(),
+                blk_inc.clone(),
+            ],
+            blackbox_frames: &[],
+            prev_boot_id: Some("boot-1"),
+            current_boot_id: "boot-2",
+            boot_changed: true,
+        });
+        assert_eq!(out_mixed_p4.verdict.priority, VerdictPriority::P4);
+        assert_eq!(
+            out_mixed_p4.verdict.secondary_evidence_ids,
+            vec!["pcie-deg-1", "pcie-drop-1", "blk-inc-1"]
+        );
+        let mixed_stats = out_mixed_p4.silent_reset_summary.expect("P4 summary");
+        assert_eq!(mixed_stats.precursor_soft_errors_5m.len(), 3);
+        assert!(mixed_stats
+            .precursor_soft_errors_5m
+            .iter()
+            .any(|s| s.contains("PCIE_LINK_WIDTH_DEGRADED")));
+        assert!(mixed_stats
+            .precursor_soft_errors_5m
+            .iter()
+            .any(|s| s.contains("PCIE_LINK_WIDTH_RUNTIME_DROP")));
+        assert!(mixed_stats
+            .precursor_soft_errors_5m
+            .iter()
+            .any(|s| s.contains("BLOCK_IOERR_INCREMENT")));
+
+        // 3. P0 winner also excludes informational static baselines from secondary_evidence_ids!
+        let wtmp_ev = FaultEvent::new(
+            "wtmp-1",
+            Subsystem::OsShutdown,
+            Severity::Info,
+            "OS_GRACEFUL_SHUTDOWN",
+            "Graceful shutdown",
+        );
+        let out_p0 = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[
+                wtmp_ev,
+                pcie_static.clone(),
+                block_static.clone(),
+                pcie_degraded.clone(),
+            ],
+            blackbox_frames: &[],
+            prev_boot_id: Some("boot-1"),
+            current_boot_id: "boot-2",
+            boot_changed: true,
+        });
+        assert_eq!(out_p0.verdict.priority, VerdictPriority::P0);
+        assert_eq!(out_p0.verdict.secondary_evidence_ids, vec!["pcie-deg-1"]);
+
+        // 4. RuntimeFault also excludes informational static baselines from secondary_evidence_ids!
+        let out_rt = classify_incident(&ClassificationInput {
+            kind: IncidentKind::RuntimeFault,
+            events: &[blk_inc, pcie_static, block_static, pcie_drop],
+            blackbox_frames: &[],
+            prev_boot_id: None,
+            current_boot_id: "boot-2",
+            boot_changed: false,
+        });
+        assert_eq!(out_rt.verdict.priority, VerdictPriority::P2);
+        assert_eq!(out_rt.verdict.primary_evidence_ids, vec!["blk-inc-1"]);
+        assert_eq!(out_rt.verdict.secondary_evidence_ids, vec!["pcie-drop-1"]);
     }
 }

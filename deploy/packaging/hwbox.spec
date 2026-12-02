@@ -1,5 +1,5 @@
 Name:           hwbox
-Version:        0.1.0
+Version:        0.1.1
 Release:        1%{?dist}
 Summary:        Read-only Linux hardware fault blackbox and reboot root-cause analyzer
 
@@ -72,6 +72,14 @@ fi
 %dir %{_sharedstatedir}/hwbox
 
 %changelog
+* Wed Dec 02 2026 hwbox Maintainers <maintainers@example.invalid> - 0.1.1-1
+- PCIe bridge (0x0604xx) skip, parent max_link_width clamping, static zero-AER
+  Info downgrade vs runtime link-width drop escalation.
+- Removable/virtual/zero-size/optical block device filtering and static vs
+  runtime watch ioerr_cnt split.
+- Added 5 read-only blackbox tail-frame observability fields to hwbox api status.
+- Normalized leading '/' on Linux paths printed by hwbox doctor.
+
 * Wed Dec 02 2026 hwbox Maintainers <maintainers@example.invalid> - 0.1.0-1
 - Initial public v0.1.0 release with 4-crate read-only architecture, 256-byte
   hwbox-ingest-v1 telemetry frame, 5-level telemetry cascade, P0-P4 reboot

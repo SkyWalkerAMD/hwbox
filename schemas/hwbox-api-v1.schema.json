@@ -83,7 +83,107 @@
       }
     }
   ],
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "action": {
+            "const": "status"
+          }
+        },
+        "required": ["ok", "action"]
+      },
+      "then": {
+        "properties": {
+          "data": {
+            "$ref": "#/definitions/ApiStatusData"
+          }
+        }
+      }
+    }
+  ],
   "definitions": {
+    "ApiStatusData": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "state_dir",
+        "incident_count",
+        "latest_incident_id",
+        "ring_exists",
+        "ring_valid_frames",
+        "last_seq",
+        "last_frame_age_s",
+        "active_provider_kind",
+        "provider_state"
+      ],
+      "properties": {
+        "state_dir": {
+          "type": "string",
+          "minLength": 1
+        },
+        "incident_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "latest_incident_id": {
+          "type": ["string", "null"]
+        },
+        "ring_exists": {
+          "type": "boolean"
+        },
+        "ring_valid_frames": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "last_seq": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer",
+              "minimum": 1
+            }
+          ]
+        },
+        "last_frame_age_s": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer",
+              "minimum": 0
+            }
+          ]
+        },
+        "active_provider_kind": {
+          "type": ["string", "null"],
+          "enum": [
+            "ingest",
+            "exec_json",
+            "turbostat",
+            "sensors",
+            "native",
+            "unknown",
+            null
+          ]
+        },
+        "provider_state": {
+          "type": ["string", "null"],
+          "enum": [
+            "ok",
+            "degraded",
+            "fallback",
+            null
+          ]
+        }
+      }
+    },
     "ApiErrorCode": {
       "type": "string",
       "enum": [
