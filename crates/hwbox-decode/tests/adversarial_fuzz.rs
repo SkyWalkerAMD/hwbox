@@ -5,7 +5,7 @@ use std::io::Write;
 
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
-use hwbox_decode::classifier::{classify_incident, ClassificationInput};
+use hwbox_decode::classifier::{classify_incident, slice_tail_window, ClassificationInput};
 use hwbox_decode::cper::{
     cper_block_to_fault_events, format_uefi_guid, parse_bert_table_header, parse_cper_status_block,
     GUID_FIRMWARE_ERROR, GUID_IA32_X64_PROC, GUID_PCIE_ERROR, GUID_PLATFORM_MEMORY,
@@ -1617,5 +1617,146 @@ fn v012_service_stop_superseded_shutdown_and_multi_boot_isolation_fuzz() {
             "expected stale shutdown conflict (iter {iter}): {:?}",
             out.verdict.conflicts
         );
+    }
+}
+
+#[test]
+fn v013_slice_tail_window_and_classifier_extreme_timestamp_fuzz() {
+    let mut rng = XorShift64::new(0x0013_7A11_F002_5EED);
+    let boot_ids = [
+        "b0130000-0000-0000-0000-000000000001",
+        "b0130000-0000-0000-0000-000000000002",
+    ];
+    let base_wall: i64 = 1_700_000_000_000_000_000;
+    let extreme_walls: [i64; 12] = [
+        i64::MIN,
+        i64::MIN + 1,
+        -1_000_000_000,
+        -1,
+        0,
+        1,
+        base_wall - 20_000_000_000,
+        base_wall - 1_500_000_000, // within 2s NTP skew
+        base_wall,
+        base_wall + 1_500_000_000, // 1.5s future NTP skew
+        base_wall + 5_000_000_000, // >2s wild future timestamp
+        i64::MAX,
+    ];
+    let extreme_monos: [u64; 10] = [
+        0,
+        1,
+        500_000_000,
+        1_000_000_000,
+        5_000_000_000,
+        10_000_000_000,
+        6_657_000_000_000,
+        6_660_000_000_000,
+        u64::MAX - 1,
+        u64::MAX,
+    ];
+    let windows: [u64; 6] = [
+        0,
+        1,
+        3_000_000_000,
+        10_000_000_000,
+        300_000_000_000,
+        u64::MAX,
+    ];
+    let marker_pool: [u16; 4] = [
+        MARKER_SERVICE_STOP,
+        MARKER_SHUTDOWN_SIGNAL,
+        MARKER_PREPARE_FOR_SHUTDOWN,
+        MARKER_WATCH_START,
+    ];
+
+    for iter in 0..1000usize {
+        let count = (rng.next_u64() % 25) as usize;
+        let mut frames = Vec::with_capacity(count);
+        for _ in 0..count {
+            let boot = boot_ids[(rng.next_u64() as usize) % boot_ids.len()];
+            let seq = match rng.next_u64() % 6 {
+                0 => 0,
+                1 => u64::MAX,
+                2 => 1,
+                _ => rng.next_u64() % 50_000,
+            };
+            let mono = if rng.next_u64() % 3 != 0 {
+                extreme_monos[(rng.next_u64() as usize) % extreme_monos.len()]
+            } else {
+                rng.next_u64()
+            };
+            let wall = if rng.next_u64() % 3 != 0 {
+                extreme_walls[(rng.next_u64() as usize) % extreme_walls.len()]
+            } else {
+                rng.next_u64() as i64
+            };
+
+            if rng.next_u64() % 3 == 0 {
+                let code = marker_pool[(rng.next_u64() as usize) % marker_pool.len()];
+                frames.push(IngestFrameV1::new_marker(
+                    seq, boot, mono, wall, code, "fuzz",
+                ));
+            } else {
+                let mut f = IngestFrameV1::new_telemetry(seq, boot, mono, wall);
+                if rng.next_u64() % 2 == 0 {
+                    f.set_pkg_power_mw(Some((rng.next_u64() % 500_000) as u32));
+                }
+                if rng.next_u64() % 2 == 0 {
+                    f.set_vcore_mv(Some((rng.next_u64() % 2_000) as u32));
+                }
+                if rng.next_u64() % 2 == 0 {
+                    f.set_cpu_busy_bp(Some((rng.next_u64() % 10_001) as u16));
+                }
+                frames.push(f);
+            }
+        }
+
+        let refs: Vec<&IngestFrameV1> = frames.iter().collect();
+        let expected_anchor_key = refs.iter().map(|f| (f.seq, f.mono_ns)).max();
+
+        for &win in &windows {
+            let sliced = slice_tail_window(&refs, win);
+            assert!(
+                sliced.len() <= refs.len(),
+                "sliced length exceeded input length (iter {iter}, win {win})"
+            );
+            if refs.is_empty() {
+                assert!(sliced.is_empty());
+            } else {
+                assert!(
+                    !sliced.is_empty(),
+                    "non-empty input must yield non-empty tail slice (iter {iter}, win {win})"
+                );
+                let last = sliced.last().expect("non-empty sliced");
+                assert_eq!(
+                    Some((last.seq, last.mono_ns)),
+                    expected_anchor_key,
+                    "tail slice must anchor on max (seq, mono_ns) (iter {iter}, win {win})"
+                );
+                for pair in sliced.windows(2) {
+                    assert!(
+                        (pair[0].seq, pair[0].mono_ns) <= (pair[1].seq, pair[1].mono_ns),
+                        "slice_tail_window output violated ascending (seq, mono_ns) invariant at iter {iter}, win {win}: ({}, {}) > ({}, {})",
+                        pair[0].seq,
+                        pair[0].mono_ns,
+                        pair[1].seq,
+                        pair[1].mono_ns
+                    );
+                }
+            }
+        }
+
+        // Feed the exact same adversarial frames into `classify_incident` (0 panics).
+        for boot_changed in [true, false] {
+            let out = classify_incident(&ClassificationInput {
+                kind: IncidentKind::BootCollect,
+                events: &[],
+                blackbox_frames: &frames,
+                prev_boot_id: Some(boot_ids[0]),
+                current_boot_id: boot_ids[1],
+                boot_changed,
+            });
+            assert!(!out.verdict.summary.is_empty());
+        }
     }
 }

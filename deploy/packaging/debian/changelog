@@ -1,3 +1,15 @@
+hwbox (0.1.3-1) unstable; urgency=medium
+
+  * Release v0.1.3:
+    - Read Linux kernel CLOCK_MONOTONIC in SystemClock so watch service
+      restarts never reset blackbox frame mono_ns to 0.
+    - Order blackbox frames by (seq, mono_ns) and share unified slice_tail_window
+      (wall_ns primary with 2s NTP skew tolerance, mono_ns discontinuity break
+      fallback) across P4 summaries, P1 protection, and P0 shutdown validation.
+    - Add exponential backoff retry to git ls-remote checks in release.ps1.
+
+ -- hwbox Maintainers <maintainers@example.invalid>  Wed, 02 Dec 2026 22:05:00 +0900
+
 hwbox (0.1.2-1) unstable; urgency=medium
 
   * Release v0.1.2:

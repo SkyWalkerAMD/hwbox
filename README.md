@@ -4,7 +4,7 @@
 **只读型 Linux 硬件故障黑匣子与重启根因分析工具**
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Version: 0.1.2](https://img.shields.io/badge/Version-0.1.2-green.svg)](CHANGELOG.md)
+[![Version: 0.1.3](https://img.shields.io/badge/Version-0.1.3-green.svg)](CHANGELOG.md)
 
 ---
 

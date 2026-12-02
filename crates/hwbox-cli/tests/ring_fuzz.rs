@@ -87,15 +87,16 @@ impl Drop for TempWorkspace {
 fn make_benign_frame(
     seq: u64,
     boot_id: &str,
-    mono_s: u64,
+    mono_ms: u64,
     pkg_mw: u32,
     cpu_mc: i32,
 ) -> IngestFrameV1 {
+    let mono_ns = mono_ms * 1_000_000;
     let mut f = IngestFrameV1::new_telemetry(
         seq,
         boot_id,
-        mono_s * 1_000_000_000,
-        1_700_000_000_000_000_000 + (mono_s as i64) * 1_000_000_000,
+        mono_ns,
+        1_700_000_000_000_000_000 + (mono_ns as i64),
     );
     f.provider_kind = PROVIDER_NATIVE;
     f.provider_state = PROVIDER_STATE_OK;
@@ -236,7 +237,7 @@ fn build_adversarial_ring(
     let mut next_seq = 1u64;
 
     for slot in 0..slot_count {
-        let mono_s = 1_000u64 + (slot % 8) as u64; // All within 10s window of latest frame.
+        let mono_ms = 1_000_000u64 + (slot as u64) * 200; // Monotonic 200ms cadence: 32 slots = 6.4s <= 10s window.
         match rng.next_usize(6) {
             // Intact valid benign frame (seq > 0)
             0 | 1 => {
@@ -244,7 +245,7 @@ fn build_adversarial_ring(
                 next_seq += 1;
                 let pkg_mw = 180_000 + (rng.next_usize(120) as u32) * 1_000;
                 let cpu_mc = 55_000 + (rng.next_usize(20) as i32) * 1_000;
-                let frame = make_benign_frame(seq, prev_boot, mono_s, pkg_mw, cpu_mc);
+                let frame = make_benign_frame(seq, prev_boot, mono_ms, pkg_mw, cpu_mc);
                 ring.extend_from_slice(&frame.encode());
                 expected_seqs.push(seq);
                 peak_pkg_mw = Some(peak_pkg_mw.map_or(pkg_mw, |cur| cur.max(pkg_mw)));
@@ -255,8 +256,8 @@ fn build_adversarial_ring(
                 let seq_a = next_seq;
                 let seq_b = next_seq + 1;
                 next_seq += 2;
-                let fa = make_benign_frame(seq_a, prev_boot, mono_s, 200_000, 60_000).encode();
-                let fb = make_poison_frame(seq_b, prev_boot, mono_s + 1, false).encode();
+                let fa = make_benign_frame(seq_a, prev_boot, mono_ms, 200_000, 60_000).encode();
+                let fb = make_poison_frame(seq_b, prev_boot, mono_ms / 1000 + 1, false).encode();
                 let mut torn = [0u8; FRAME_SIZE];
                 torn[..128].copy_from_slice(&fa[..128]);
                 torn[128..].copy_from_slice(&fb[128..]);
@@ -267,7 +268,8 @@ fn build_adversarial_ring(
             3 => {
                 let seq = next_seq;
                 next_seq += 1;
-                let orig = make_poison_frame(seq, prev_boot, mono_s, slot % 2 == 0).encode();
+                let orig =
+                    make_poison_frame(seq, prev_boot, mono_ms / 1000, slot % 2 == 0).encode();
                 let mut mutated = orig;
                 let flips = 1 + rng.next_usize(8);
                 for _ in 0..flips {
@@ -286,7 +288,7 @@ fn build_adversarial_ring(
             }
             // Valid CRC frame with seq == 0 (ring reader must filter out seq == 0)
             _ => {
-                let zero_seq = make_poison_frame(0, prev_boot, mono_s, false);
+                let zero_seq = make_poison_frame(0, prev_boot, mono_ms / 1000, false);
                 ring.extend_from_slice(&zero_seq.encode());
             }
         }

@@ -17,6 +17,7 @@ const WINDOW_10S_NS: u64 = 10 * 1_000_000_000;
 const WINDOW_3S_NS: u64 = 3 * 1_000_000_000;
 const WINDOW_5M_NS: u64 = 300 * 1_000_000_000;
 const SHUTDOWN_SUPERSEDED_TELEMETRY_NS: u64 = 1_000_000_000;
+const WALL_CLOCK_SKEW_TOLERANCE_NS: i64 = 2_000_000_000;
 const TJMAX_MARGIN_MC: i32 = 2_000; // 2.0 C in milli-Celsius
 const STALE_SHUTDOWN_CONFLICT: &str = "stale_shutdown_marker_superseded_by_subsequent_activity";
 
@@ -138,14 +139,15 @@ pub fn classify_incident(input: &ClassificationInput<'_>) -> ClassificationOutpu
     // 2. Evaluate blackbox frames for terminal P0 shutdown markers (rejecting superseded/stale
     //    markers and ignoring MARKER_SERVICE_STOP) and last-10s P1 thermal/power trips.
     let mut stale_shutdown_marker_seen = false;
-    if let Some(last_mono) = selected_frames.last().map(|f| f.mono_ns) {
+    if !selected_frames.is_empty() {
+        let tail_all_10s = slice_tail_window(&selected_frames, WINDOW_10S_NS);
         for (idx, &f) in selected_frames.iter().enumerate() {
             let is_shutdown_marker = f.marker_code == MARKER_SHUTDOWN_SIGNAL
                 || f.marker_code == MARKER_PREPARE_FOR_SHUTDOWN;
             if is_shutdown_marker {
                 if is_shutdown_marker_superseded(&selected_frames, idx, f) {
                     stale_shutdown_marker_seen = true;
-                } else if last_mono.saturating_sub(f.mono_ns) <= WINDOW_10S_NS {
+                } else if tail_all_10s.iter().any(|&tf| std::ptr::eq(tf, f)) {
                     if f.marker_code == MARKER_SHUTDOWN_SIGNAL {
                         p0.push(
                             RebootCategory::GracefulShutdown,
@@ -165,11 +167,12 @@ pub fn classify_incident(input: &ClassificationInput<'_>) -> ClassificationOutpu
             }
         }
 
-        let tail_10s: Vec<&IngestFrameV1> = selected_frames
+        let telemetry_frames: Vec<&IngestFrameV1> = selected_frames
             .iter()
             .copied()
-            .filter(|f| last_mono.saturating_sub(f.mono_ns) <= WINDOW_10S_NS)
+            .filter(|f| f.frame_type == FRAME_TYPE_TELEMETRY)
             .collect();
+        let tail_10s = slice_tail_window(&telemetry_frames, WINDOW_10S_NS);
 
         for f in &tail_10s {
             let tflags = f.throttle_flags_opt().unwrap_or(0);
@@ -609,11 +612,79 @@ fn canonical_event_source(ev: &FaultEvent, upper_code: &str) -> String {
     ev.subsystem.as_str().to_string()
 }
 
+/// Extract the trailing `window_ns` slice anchored at the newest frame ordered by
+/// `(seq, mono_ns)`.
+///
+/// Primary axis (`anchor.wall_ns > 0`): walks backward by `wall_ns` with a 2-second NTP backward
+/// skew tolerance, ignoring `wall_ns <= 0` or wild future timestamps and breaking on the first
+/// frame older than `window_ns`.
+///
+/// Fallback axis (`anchor.wall_ns <= 0`): walks backward by `mono_ns` and breaks immediately on
+/// any `mono_ns` reset discontinuity (`f.mono_ns > prev_mono`) so pre-restart high-`mono_ns`
+/// frames can never bleed into the post-restart tail window.
+pub fn slice_tail_window<'a>(
+    frames: &[&'a IngestFrameV1],
+    window_ns: u64,
+) -> Vec<&'a IngestFrameV1> {
+    if frames.is_empty() {
+        return Vec::new();
+    }
+
+    let mut sorted: Vec<&'a IngestFrameV1> = frames.to_vec();
+    sorted.sort_by_key(|f| (f.seq, f.mono_ns));
+
+    let anchor = *sorted.last().expect("non-empty frames checked above");
+    let mut picked: Vec<&'a IngestFrameV1> = vec![anchor];
+
+    if anchor.wall_ns > 0 {
+        for &f in sorted[..sorted.len() - 1].iter().rev() {
+            if f.wall_ns <= 0 {
+                continue;
+            }
+            if f.wall_ns > anchor.wall_ns {
+                let ahead = f.wall_ns.saturating_sub(anchor.wall_ns);
+                if ahead <= WALL_CLOCK_SKEW_TOLERANCE_NS {
+                    picked.push(f);
+                }
+                continue;
+            }
+            let delta = u64::try_from(anchor.wall_ns.saturating_sub(f.wall_ns)).unwrap_or(u64::MAX);
+            if delta <= window_ns {
+                picked.push(f);
+            } else {
+                break;
+            }
+        }
+    } else {
+        let mut prev_mono = anchor.mono_ns;
+        for &f in sorted[..sorted.len() - 1].iter().rev() {
+            if f.mono_ns > prev_mono {
+                // Crossed a pre-restart mono_ns reset discontinuity: stop immediately.
+                break;
+            }
+            let delta = anchor.mono_ns.saturating_sub(f.mono_ns);
+            if delta <= window_ns {
+                picked.push(f);
+                prev_mono = f.mono_ns;
+            } else {
+                break;
+            }
+        }
+    }
+
+    picked.reverse();
+    picked
+}
+
 fn is_shutdown_marker_superseded(
     selected_frames: &[&IngestFrameV1],
     marker_idx: usize,
     marker: &IngestFrameV1,
 ) -> bool {
+    let mut post_reset_tel_count: usize = 0;
+    let mut post_reset_min_mono: u64 = u64::MAX;
+    let mut post_reset_max_mono: u64 = 0;
+
     for (later_idx, &later) in selected_frames.iter().enumerate() {
         if later_idx == marker_idx || later.boot_id_hash != marker.boot_id_hash {
             continue;
@@ -629,10 +700,31 @@ fn is_shutdown_marker_superseded(
         if later.marker_code == MARKER_WATCH_START {
             return true;
         }
-        if later.frame_type == FRAME_TYPE_TELEMETRY
-            && later.mono_ns.saturating_sub(marker.mono_ns) > SHUTDOWN_SUPERSEDED_TELEMETRY_NS
-        {
-            return true;
+        if later.frame_type == FRAME_TYPE_TELEMETRY {
+            if later.wall_ns > 0
+                && marker.wall_ns > 0
+                && later.wall_ns.saturating_sub(marker.wall_ns)
+                    > SHUTDOWN_SUPERSEDED_TELEMETRY_NS as i64
+            {
+                return true;
+            }
+            if later.mono_ns >= marker.mono_ns
+                && later.mono_ns.saturating_sub(marker.mono_ns) > SHUTDOWN_SUPERSEDED_TELEMETRY_NS
+            {
+                return true;
+            }
+            if later.mono_ns < marker.mono_ns {
+                post_reset_tel_count = post_reset_tel_count.saturating_add(1);
+                post_reset_min_mono = post_reset_min_mono.min(later.mono_ns);
+                post_reset_max_mono = post_reset_max_mono.max(later.mono_ns);
+                if post_reset_tel_count >= 2
+                    || post_reset_max_mono.saturating_sub(post_reset_min_mono)
+                        > SHUTDOWN_SUPERSEDED_TELEMETRY_NS
+                    || later.mono_ns > SHUTDOWN_SUPERSEDED_TELEMETRY_NS
+                {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -692,7 +784,7 @@ fn select_relevant_frames<'a>(input: &ClassificationInput<'a>) -> Vec<&'a Ingest
         input.blackbox_frames.iter().collect()
     };
 
-    chosen.sort_by_key(|f| (f.mono_ns, f.seq));
+    chosen.sort_by_key(|f| (f.seq, f.mono_ns));
     chosen
 }
 
@@ -703,15 +795,14 @@ fn compute_silent_reset_summary(
     let mut summary = SilentResetSummary::default();
     let mut precursor_set: BTreeSet<String> = BTreeSet::new();
 
-    let last_frame = frames.last().copied();
-    if let Some(last) = last_frame {
-        let last_mono = last.mono_ns;
+    let telemetry_frames: Vec<&IngestFrameV1> = frames
+        .iter()
+        .copied()
+        .filter(|f| f.frame_type == FRAME_TYPE_TELEMETRY)
+        .collect();
 
-        let frames_10s: Vec<&IngestFrameV1> = frames
-            .iter()
-            .copied()
-            .filter(|f| last_mono.saturating_sub(f.mono_ns) <= WINDOW_10S_NS)
-            .collect();
+    if !telemetry_frames.is_empty() {
+        let frames_10s = slice_tail_window(&telemetry_frames, WINDOW_10S_NS);
         summary.window_frames_10s = frames_10s.len();
 
         for f in &frames_10s {
@@ -749,12 +840,8 @@ fn compute_silent_reset_summary(
             }
         }
 
-        // Last 3-second window deltas: last - first
-        let frames_3s: Vec<&IngestFrameV1> = frames
-            .iter()
-            .copied()
-            .filter(|f| last_mono.saturating_sub(f.mono_ns) <= WINDOW_3S_NS)
-            .collect();
+        // Last 3-second window deltas: last - first among frames with valid presence bits.
+        let frames_3s = slice_tail_window(&telemetry_frames, WINDOW_3S_NS);
 
         let pkg_samples: Vec<u32> = frames_3s
             .iter()
@@ -779,11 +866,7 @@ fn compute_silent_reset_summary(
         }
 
         // Last 5-minute frame EDAC / PCIe AER counter increments
-        let frames_5m: Vec<&IngestFrameV1> = frames
-            .iter()
-            .copied()
-            .filter(|f| last_mono.saturating_sub(f.mono_ns) <= WINDOW_5M_NS)
-            .collect();
+        let frames_5m = slice_tail_window(&telemetry_frames, WINDOW_5M_NS);
 
         let edac_ce_vals: Vec<u64> = frames_5m
             .iter()
@@ -826,7 +909,11 @@ fn compute_silent_reset_summary(
     }
 
     // Soft/precursor events within 5 minutes of the latest reference timestamp (or untimestamped).
-    let ref_wall_s: Option<i64> = last_frame
+    let last_ref_frame = telemetry_frames
+        .last()
+        .copied()
+        .or_else(|| frames.last().copied());
+    let ref_wall_s: Option<i64> = last_ref_frame
         .and_then(|f| (f.wall_ns > 0).then_some(f.wall_ns / 1_000_000_000))
         .or_else(|| events.iter().filter_map(|e| e.aligned_ts_s).max());
 
@@ -1734,5 +1821,277 @@ mod tests {
                 .window_frames_10s,
             1
         );
+    }
+
+    #[test]
+    fn mixed_historical_ring_after_restart_anchors_on_highest_seq_and_excludes_pre_restart_frames()
+    {
+        let mut frames = Vec::new();
+        // Pre-restart historical frames: high mono_ns (~6657s), older wall_ns, 245W, no vcore
+        for i in 0..=16u64 {
+            let mut f = IngestFrameV1::new_telemetry(
+                6400 + i,
+                "boot-old",
+                (6641 + i) * 1_000_000_000,
+                (1_700_000_000 + i as i64) * 1_000_000_000,
+            );
+            f.set_pkg_power_mw(Some(245_000));
+            f.set_cpu_temp_max_mc(Some(91_000));
+            f.set_cpu_busy_bp(Some(1000));
+            frames.push(f);
+        }
+
+        // Post-restart frames: mono_ns reset to 0..15s, higher seq (12530..12545), newer wall_ns
+        // Last 3s (i=12..=15): pkg ramps 200W -> 230W (+30W), busy ramps 69.0% -> 99.0% (+30.0%)
+        for i in 0..=15u64 {
+            let mut f = IngestFrameV1::new_telemetry(
+                12530 + i,
+                "boot-old",
+                i * 1_000_000_000,
+                (1_700_006_000 + i as i64) * 1_000_000_000,
+            );
+            let pkg_mw = if i >= 12 {
+                200_000 + ((i - 12) as u32) * 10_000
+            } else {
+                190_000
+            };
+            let busy_bp = if i >= 12 {
+                6900 + ((i - 12) as u16) * 1000
+            } else {
+                5000
+            };
+            f.set_pkg_power_mw(Some(pkg_mw));
+            f.set_cpu_temp_max_mc(Some(78_000));
+            f.set_vcore_mv(Some(1270 + (15 - i) as u32));
+            f.set_cpu_busy_bp(Some(busy_bp));
+            frames.push(f);
+        }
+
+        // Deliberately shuffle order (newest first, oldest last) to verify seq-based anchoring
+        frames.reverse();
+
+        let out = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[],
+            blackbox_frames: &frames,
+            prev_boot_id: Some("boot-old"),
+            current_boot_id: "boot-new",
+            boot_changed: true,
+        });
+
+        assert_eq!(out.verdict.priority, VerdictPriority::P4);
+        assert_eq!(out.verdict.category, RebootCategory::SilentHardReset);
+        let stats = out.silent_reset_summary.expect("P4 summary");
+        assert_eq!(stats.window_frames_10s, 11); // i=5..=15 (10s inclusive)
+        assert_eq!(stats.peak_pkg_power_w, Some(230.0)); // NOT 245.0 from pre-restart!
+        assert_eq!(stats.peak_cpu_temp_c, Some(78.0)); // NOT 91.0 from pre-restart!
+        assert_eq!(stats.min_vcore_mv, Some(1270));
+        assert_eq!(stats.delta_pkg_power_w, Some(30.0)); // 230.0 - 200.0
+        assert_eq!(stats.delta_cpu_busy_pct, Some(30.0)); // 99.0 - 69.0
+    }
+
+    #[test]
+    fn slice_tail_window_fallback_breaks_on_mono_ns_discontinuity() {
+        let mut frames = Vec::new();
+        // Pre-restart: seq 10..=15, high mono_ns (~6657s), wall_ns = 0
+        for i in 0..=5u64 {
+            frames.push(IngestFrameV1::new_telemetry(
+                10 + i,
+                "boot-old",
+                (6652 + i) * 1_000_000_000,
+                0,
+            ));
+        }
+        // Post-restart: seq 16..=20, low mono_ns (1s..=5s), wall_ns = 0
+        for i in 0..=4u64 {
+            frames.push(IngestFrameV1::new_telemetry(
+                16 + i,
+                "boot-old",
+                (1 + i) * 1_000_000_000,
+                0,
+            ));
+        }
+
+        let refs: Vec<&IngestFrameV1> = frames.iter().collect();
+        let sliced = slice_tail_window(&refs, WINDOW_10S_NS);
+        let seqs: Vec<u64> = sliced.iter().map(|f| f.seq).collect();
+        assert_eq!(seqs, vec![16, 17, 18, 19, 20]);
+    }
+
+    #[test]
+    fn slice_tail_window_handles_ntp_backward_skew_wild_future_and_nonpositive_wall_ns() {
+        let base_wall_ns: i64 = 1_700_000_100 * 1_000_000_000;
+        let f_old =
+            IngestFrameV1::new_telemetry(1, "b", 1_000_000_000, base_wall_ns - 20_000_000_000);
+        let f_in_window =
+            IngestFrameV1::new_telemetry(2, "b", 2_000_000_000, base_wall_ns - 5_000_000_000);
+        let f_zero_wall = IngestFrameV1::new_telemetry(3, "b", 3_000_000_000, 0);
+        let f_neg_wall = IngestFrameV1::new_telemetry(4, "b", 4_000_000_000, -500);
+        let f_wild_future =
+            IngestFrameV1::new_telemetry(5, "b", 5_000_000_000, base_wall_ns + 60_000_000_000);
+        // NTP stepped clock backward by 1s (within 2s tolerance) -> retained without underflow
+        let f_slight_ahead =
+            IngestFrameV1::new_telemetry(6, "b", 6_000_000_000, base_wall_ns + 1_000_000_000);
+        let f_anchor = IngestFrameV1::new_telemetry(7, "b", 7_000_000_000, base_wall_ns);
+
+        let refs = vec![
+            &f_old,
+            &f_in_window,
+            &f_zero_wall,
+            &f_neg_wall,
+            &f_wild_future,
+            &f_slight_ahead,
+            &f_anchor,
+        ];
+        let sliced = slice_tail_window(&refs, WINDOW_10S_NS);
+        let seqs: Vec<u64> = sliced.iter().map(|f| f.seq).collect();
+        assert_eq!(seqs, vec![2, 6, 7]);
+    }
+
+    #[test]
+    fn three_second_slope_skips_missing_presence_bits_without_fabricating_zero() {
+        let mut f1 = make_frame(1, "boot-old", 10);
+        f1.set_pkg_power_mw(Some(200_000));
+        f1.set_cpu_busy_bp(Some(4000)); // 40.0%
+
+        // Middle frame has missing pkg_power & cpu_busy (presence bits 0)
+        let f2 = make_frame(2, "boot-old", 11);
+
+        let mut f3 = make_frame(3, "boot-old", 12);
+        f3.set_pkg_power_mw(Some(260_000));
+        // cpu_busy missing here too -> only 1 valid busy sample in 3s window -> None!
+
+        // Final frame has neither metric -> must NOT fabricate 0 for either slope!
+        let f4 = make_frame(4, "boot-old", 13);
+
+        let out = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[],
+            blackbox_frames: &[f1, f2, f3, f4],
+            prev_boot_id: Some("boot-old"),
+            current_boot_id: "boot-new",
+            boot_changed: true,
+        });
+        let stats = out.silent_reset_summary.expect("P4 summary");
+        assert_eq!(stats.delta_pkg_power_w, Some(60.0)); // 260.0 - 200.0 (not 0 - 200!)
+        assert_eq!(stats.delta_cpu_busy_pct, None); // only 1 valid busy sample -> None
+    }
+
+    #[test]
+    fn p1_post_restart_prochot_and_p0_post_restart_terminal_shutdown_win_over_old_high_mono() {
+        // Old healthy pre-restart frames with huge mono_ns=6657s, older wall_ns, lower seq
+        let mut old_healthy = IngestFrameV1::new_telemetry(
+            100,
+            "boot-old",
+            6657 * 1_000_000_000,
+            1_700_000_000 * 1_000_000_000,
+        );
+        old_healthy.set_pkg_power_mw(Some(150_000));
+        old_healthy.set_cpu_temp_max_mc(Some(55_000));
+
+        // Post-restart frame with low mono_ns=3s, higher seq=200, newer wall_ns, PROCHOT asserted
+        let mut post_prochot = IngestFrameV1::new_telemetry(
+            200,
+            "boot-old",
+            3 * 1_000_000_000,
+            1_700_006_000 * 1_000_000_000,
+        );
+        post_prochot.set_pkg_power_mw(Some(320_000));
+        post_prochot.set_cpu_temp_max_mc(Some(99_000));
+        post_prochot.set_tjmax_mc(Some(100_000));
+        post_prochot.set_throttle_flags(Some(THROTTLE_PROCHOT));
+
+        let out_p1 = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[],
+            blackbox_frames: &[old_healthy.clone(), post_prochot],
+            prev_boot_id: Some("boot-old"),
+            current_boot_id: "boot-new",
+            boot_changed: true,
+        });
+        assert_eq!(out_p1.verdict.priority, VerdictPriority::P1);
+        assert_eq!(out_p1.verdict.category, RebootCategory::ThermalTrip);
+
+        // Post-restart terminal ShutdownSignal with low mono_ns=4s, higher seq=201 -> P0!
+        let post_shutdown = IngestFrameV1::new_marker(
+            201,
+            "boot-old",
+            4 * 1_000_000_000,
+            1_700_006_004 * 1_000_000_000,
+            MARKER_SHUTDOWN_SIGNAL,
+            "host-shutdown",
+        );
+        let out_p0 = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[],
+            blackbox_frames: &[old_healthy, post_shutdown],
+            prev_boot_id: Some("boot-old"),
+            current_boot_id: "boot-new",
+            boot_changed: true,
+        });
+        assert_eq!(out_p0.verdict.priority, VerdictPriority::P0);
+        assert_eq!(out_p0.verdict.category, RebootCategory::GracefulShutdown);
+        assert!(out_p0.verdict.conflicts.is_empty());
+    }
+
+    #[test]
+    fn shutdown_marker_superseded_detects_mono_ns_reset_with_and_without_wall_ns() {
+        // Case 1: marker at mono_ns=6000s, followed by mono_ns reset telemetry with wall_ns +5s
+        let marker_wall = IngestFrameV1::new_marker(
+            100,
+            "boot-old",
+            6000 * 1_000_000_000,
+            1_700_000_100 * 1_000_000_000,
+            MARKER_SHUTDOWN_SIGNAL,
+            "shutdown_signal",
+        );
+        let tel_after_wall = IngestFrameV1::new_telemetry(
+            101,
+            "boot-old",
+            500_000_000, // 0.5s < 6000s (mono_ns reset!)
+            1_700_000_105 * 1_000_000_000,
+        );
+        let out_wall = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[],
+            blackbox_frames: &[marker_wall, tel_after_wall],
+            prev_boot_id: Some("boot-old"),
+            current_boot_id: "boot-new",
+            boot_changed: true,
+        });
+        assert_eq!(out_wall.verdict.priority, VerdictPriority::P4);
+        assert!(out_wall
+            .verdict
+            .conflicts
+            .iter()
+            .any(|c| c == STALE_SHUTDOWN_CONFLICT));
+
+        // Case 2: wall_ns == 0 on both, marker at mono_ns=6000s, followed by post-reset telemetry
+        // (mono_ns=200ms and 400ms -> count >= 2 even though each < 1s!)
+        let marker_nowall = IngestFrameV1::new_marker(
+            200,
+            "boot-old",
+            6000 * 1_000_000_000,
+            0,
+            MARKER_SHUTDOWN_SIGNAL,
+            "shutdown_signal",
+        );
+        let post_t1 = IngestFrameV1::new_telemetry(201, "boot-old", 200_000_000, 0);
+        let post_t2 = IngestFrameV1::new_telemetry(202, "boot-old", 400_000_000, 0);
+
+        let out_nowall = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[],
+            blackbox_frames: &[marker_nowall, post_t1, post_t2],
+            prev_boot_id: Some("boot-old"),
+            current_boot_id: "boot-new",
+            boot_changed: true,
+        });
+        assert_eq!(out_nowall.verdict.priority, VerdictPriority::P4);
+        assert!(out_nowall
+            .verdict
+            .conflicts
+            .iter()
+            .any(|c| c == STALE_SHUTDOWN_CONFLICT));
     }
 }

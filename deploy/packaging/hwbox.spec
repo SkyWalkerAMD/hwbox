@@ -1,5 +1,5 @@
 Name:           hwbox
-Version:        0.1.2
+Version:        0.1.3
 Release:        1%{?dist}
 Summary:        Read-only Linux hardware fault blackbox and reboot root-cause analyzer
 
@@ -72,6 +72,14 @@ fi
 %dir %{_sharedstatedir}/hwbox
 
 %changelog
+* Wed Dec 02 2026 hwbox Maintainers <maintainers@example.invalid> - 0.1.3-1
+- Switch Linux SystemClock::now_monotonic_ns() to kernel CLOCK_MONOTONIC so
+  service restarts never reset blackbox frame mono_ns back to 0.
+- Unify classifier tail-window slicing on (seq, mono_ns) ordering with wall_ns
+  primary axis (2s NTP skew tolerance) and mono_ns discontinuity break guard
+  across P4 10s/3s/5m summaries, P1 protection, and P0 shutdown validation.
+- Add exponential backoff retry to git ls-remote calls in release.ps1.
+
 * Wed Dec 02 2026 hwbox Maintainers <maintainers@example.invalid> - 0.1.2-1
 - Distinguish host shutdown from routine service restart via MARKER_SERVICE_STOP
   (7), is_host_shutting_down() probe, cross-boot_id isolation, and terminal

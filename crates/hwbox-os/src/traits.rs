@@ -52,14 +52,55 @@ pub trait Clock: Send + Sync {
     }
 }
 
-/// Production wall + monotonic clock backed by the standard library.
+/// Convert a POSIX `timespec` `(tv_sec, tv_nsec)` pair into saturated monotonic nanoseconds.
+/// Negative components are clamped to 0 and arithmetic never overflows.
+pub fn timespec_to_mono_ns(tv_sec: i64, tv_nsec: i64) -> u64 {
+    let sec = if tv_sec <= 0 { 0u64 } else { tv_sec as u64 };
+    let nsec = if tv_nsec <= 0 { 0u64 } else { tv_nsec as u64 };
+    sec.saturating_mul(1_000_000_000).saturating_add(nsec)
+}
+
+/// Read the Linux kernel `CLOCK_MONOTONIC` timestamp in nanoseconds, returning `None` on
+/// non-Linux platforms or if `clock_gettime` fails or reports negative components.
+pub fn kernel_monotonic_ns() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `libc::timespec` is a C POD struct where all-zeros is a valid initial value.
+        let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+        // SAFETY: `&mut ts` is a valid, properly aligned pointer for `clock_gettime`.
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        if rc != 0 || ts.tv_sec < 0 || ts.tv_nsec < 0 {
+            return None;
+        }
+        #[allow(clippy::unnecessary_cast)]
+        Some(timespec_to_mono_ns(ts.tv_sec as i64, ts.tv_nsec as i64))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Production wall + monotonic clock backed by Linux `CLOCK_MONOTONIC` (with `Instant` fallback)
+/// and standard-library wall time.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemClock;
 
 impl SystemClock {
-    fn mono_origin() -> Instant {
+    /// Construct a new [`SystemClock`].
+    pub const fn new() -> Self {
+        Self
+    }
+
+    /// Inherent convenience wrapper around [`Clock::now_monotonic_ns`].
+    pub fn mono_ns(&self) -> u64 {
+        self.now_monotonic_ns()
+    }
+
+    fn fallback_mono_ns() -> u64 {
         static ORIGIN: OnceLock<Instant> = OnceLock::new();
-        *ORIGIN.get_or_init(Instant::now)
+        let elapsed = ORIGIN.get_or_init(Instant::now).elapsed();
+        u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
     }
 }
 
@@ -75,8 +116,14 @@ impl Clock for SystemClock {
     }
 
     fn now_monotonic_ns(&self) -> u64 {
-        let elapsed = Self::mono_origin().elapsed();
-        u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
+        #[cfg(target_os = "linux")]
+        {
+            kernel_monotonic_ns().unwrap_or_else(Self::fallback_mono_ns)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self::fallback_mono_ns()
+        }
     }
 }
 
@@ -186,4 +233,37 @@ pub trait IpmiTransport: Send + Sync {
 pub trait NvmeTransport: Send + Sync {
     fn identify_controller(&self, device: &str) -> Result<Vec<u8>, OsError>;
     fn get_log_page(&self, device: &str, lid: u8, num_bytes: usize) -> Result<Vec<u8>, OsError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timespec_to_mono_ns_handles_normal_negative_and_saturation() {
+        assert_eq!(timespec_to_mono_ns(0, 0), 0);
+        assert_eq!(timespec_to_mono_ns(1, 500), 1_000_000_500);
+        assert_eq!(timespec_to_mono_ns(6657, 123_456_789), 6_657_123_456_789);
+        assert_eq!(timespec_to_mono_ns(-5, 999), 999);
+        assert_eq!(timespec_to_mono_ns(10, -1), 10_000_000_000);
+        assert_eq!(timespec_to_mono_ns(-1, -1), 0);
+        assert_eq!(timespec_to_mono_ns(i64::MAX, i64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn system_clock_is_monotonic_across_instances() {
+        let c1 = SystemClock::new();
+        let t1 = c1.mono_ns();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let c2 = SystemClock::new();
+        let t2 = c2.mono_ns();
+        let t3 = c2.now_monotonic_ns();
+        assert!(t2 >= t1, "expected t2 ({t2}) >= t1 ({t1})");
+        assert!(t3 >= t2, "expected t3 ({t3}) >= t2 ({t2})");
+
+        #[cfg(target_os = "linux")]
+        assert!(kernel_monotonic_ns().is_some());
+        #[cfg(not(target_os = "linux"))]
+        assert!(kernel_monotonic_ns().is_none());
+    }
 }

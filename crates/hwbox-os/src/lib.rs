@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 pub use traits::{
-    Clock, IpmiTransport, MockClock, NvmeTransport, OsError, ReadOnlyIpmiCmd, SysfsAccess,
-    SystemClock,
+    kernel_monotonic_ns, timespec_to_mono_ns, Clock, IpmiTransport, MockClock, NvmeTransport,
+    OsError, ReadOnlyIpmiCmd, SysfsAccess, SystemClock,
 };
 
 /// Process-global async-signal-safe shutdown latch flipped by `SIGINT`/`SIGTERM`.

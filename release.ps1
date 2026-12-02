@@ -58,6 +58,75 @@ function Invoke-GitCapture {
     return $lines
 }
 
+function Invoke-GitLsRemoteWithRetry {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string[]]$Arguments,
+
+        [Parameter(Mandatory = $false)]
+        [string]$Description = "git ls-remote",
+
+        [Parameter(Mandatory = $false)]
+        [int]$MaxAttempts = 4,
+
+        [Parameter(Mandatory = $false)]
+        [int[]]$RetryDelaysSec = @(2, 4, 8)
+    )
+
+    $effectiveDelays = @($RetryDelaysSec)
+    $envOverride = $env:HWBOX_RELEASE_RETRY_DELAYS_SEC
+    if (-not [string]::IsNullOrWhiteSpace($envOverride)) {
+        $parsed = @()
+        foreach ($part in ($envOverride -split ",")) {
+            $trimmed = $part.Trim()
+            if ($trimmed.Length -eq 0) {
+                continue
+            }
+            $val = 0
+            if (-not [int]::TryParse($trimmed, [ref]$val) -or $val -lt 0) {
+                Fail ("Invalid HWBOX_RELEASE_RETRY_DELAYS_SEC entry: " + $trimmed)
+            }
+            $parsed += $val
+        }
+        if ($parsed.Count -gt 0) {
+            $effectiveDelays = @($parsed)
+        }
+    }
+    if ($effectiveDelays.Count -eq 0) {
+        $effectiveDelays = @(0)
+    }
+
+    $lastCode = 1
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $lines = @(& git @Arguments)
+            $code = $LASTEXITCODE
+        }
+        finally {
+            $ErrorActionPreference = $prevEap
+        }
+        $lastCode = $code
+        if ($code -eq 0) {
+            return $lines
+        }
+        if ($attempt -lt $MaxAttempts) {
+            $idx = $attempt - 1
+            if ($idx -ge $effectiveDelays.Count) {
+                $idx = $effectiveDelays.Count - 1
+            }
+            $delaySec = $effectiveDelays[$idx]
+            Write-Host ("[hwbox release] git ls-remote failed (attempt " + $attempt + "/" + $MaxAttempts + ", exit " + $code + "); retrying in " + $delaySec + "s...")
+            if ($delaySec -gt 0) {
+                Start-Sleep -Seconds $delaySec
+            }
+        }
+    }
+
+    Fail ($Description + " failed after " + $MaxAttempts + " attempts (last exit code " + $lastCode + ")")
+}
+
 function Resolve-WorkingPython {
     foreach ($candidate in @("python", "python3")) {
         $cmd = Get-Command $candidate -ErrorAction SilentlyContinue
@@ -224,25 +293,10 @@ try {
     }
 
     if ($HasOrigin) {
-        $prevEapRemote = $ErrorActionPreference
-        $ErrorActionPreference = "Continue"
-        try {
-            $RemoteHeads = @(git ls-remote --heads origin)
-            $headsExit = $LASTEXITCODE
-            $RemoteTags = @(git ls-remote --tags origin ("refs/tags/" + $TagName))
-            $tagsExit = $LASTEXITCODE
-        }
-        finally {
-            $ErrorActionPreference = $prevEapRemote
-        }
-        if ($headsExit -ne 0) {
-            Fail ("git ls-remote --heads origin failed with exit code " + $headsExit)
-        }
+        $RemoteHeads = @(Invoke-GitLsRemoteWithRetry -Arguments @("ls-remote", "--heads", "origin") -Description "git ls-remote --heads origin")
         Write-Host ("[hwbox release] Remote origin reachable (heads=" + $RemoteHeads.Count + ").")
 
-        if ($tagsExit -ne 0) {
-            Fail ("git ls-remote --tags origin failed with exit code " + $tagsExit)
-        }
+        $RemoteTags = @(Invoke-GitLsRemoteWithRetry -Arguments @("ls-remote", "--tags", "origin", ("refs/tags/" + $TagName)) -Description ("git ls-remote --tags origin refs/tags/" + $TagName))
         if ($RemoteTags.Count -gt 0) {
             Fail ("Remote tag already exists on origin: " + $TagName)
         }
@@ -276,18 +330,7 @@ try {
     Invoke-Checked -FilePath "git" -Arguments @("push", "origin", "HEAD")
     Invoke-Checked -FilePath "git" -Arguments @("push", "origin", ("refs/tags/" + $TagName))
 
-    $prevEapVerify = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try {
-        $VerifyRemoteTags = @(git ls-remote --tags origin ("refs/tags/" + $TagName))
-        $verifyExit = $LASTEXITCODE
-    }
-    finally {
-        $ErrorActionPreference = $prevEapVerify
-    }
-    if ($verifyExit -ne 0) {
-        Fail ("Post-push git ls-remote verification failed with exit code " + $verifyExit)
-    }
+    $VerifyRemoteTags = @(Invoke-GitLsRemoteWithRetry -Arguments @("ls-remote", "--tags", "origin", ("refs/tags/" + $TagName)) -Description ("Post-push git ls-remote verification for " + $TagName))
     if ($VerifyRemoteTags.Count -lt 1) {
         Fail ("Post-push verification did not find tag on origin: " + $TagName)
     }

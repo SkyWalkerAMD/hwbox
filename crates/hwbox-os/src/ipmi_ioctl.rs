@@ -393,16 +393,7 @@ mod linux_abi {
     }
 
     fn monotonic_clock_ns() -> u64 {
-        // SAFETY: `libc::timespec` is a C POD struct where all-zeros is a valid initial value.
-        let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
-        // SAFETY: `&mut ts` is a valid, properly aligned pointer for `clock_gettime`.
-        let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-        if rc != 0 || ts.tv_sec < 0 || ts.tv_nsec < 0 {
-            return 0;
-        }
-        (ts.tv_sec as u64)
-            .saturating_mul(1_000_000_000)
-            .saturating_add(ts.tv_nsec as u64)
+        crate::traits::kernel_monotonic_ns().unwrap_or(0)
     }
 
     fn map_open_err(path: &str, err: std::io::Error) -> OsError {

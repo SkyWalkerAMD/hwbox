@@ -3,6 +3,21 @@
 All notable changes to `hwbox` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [0.1.3] - 2026-12-02
+
+Kernel-monotonic blackbox clock stability, restart-resilient tail-window classification, and transient-fault retry hardening for release verification.
+
+### Fixed
+- **Linux Kernel `CLOCK_MONOTONIC` in `SystemClock` (`hwbox-os`)**:
+  - Switched `SystemClock::now_monotonic_ns()` on Linux to read real kernel `CLOCK_MONOTONIC` (`kernel_monotonic_ns()` + saturated cross-platform `timespec_to_mono_ns()`) so `hwbox-watch.service` restarts never reset frame `mono_ns` back to `0`.
+  - Consolidated the `CLOCK_MONOTONIC` call site with `ipmi_ioctl.rs` (keeping `hwbox-os` total `unsafe` count unchanged at 23) with automatic fallback to a process-global `OnceLock<Instant>` on non-Linux hosts or unexpected syscall errors.
+- **Unified `(seq, mono_ns)` Ordering & Restart-Resilient Tail-Window Slicing (`hwbox-decode`)**:
+  - Changed blackbox frame ordering in `classifier.rs` from `(mono_ns, seq)` to `(seq, mono_ns)` so the newest `seq` frame is always the tail anchor even when historical pre-restart frames carry larger `mono_ns` values.
+  - Introduced unified `slice_tail_window(frames, window_ns)` shared across P4 10s/3s/5m summaries, P1 last-10s thermal/power checks, and P0 10s terminal shutdown checks: uses `wall_ns` as primary time axis (with 2s NTP backward-skew tolerance and safe filtering of non-positive or wild future timestamps) and falls back to `mono_ns` with an immediate break guard at any `f.mono_ns > prev_mono` restart discontinuity.
+  - Hardened `is_shutdown_marker_superseded` to detect subsequent telemetry activity across `mono_ns` service-restart resets using `wall_ns` progression (`> 1s`) or post-reset telemetry progression.
+- **Transient Network Retry in `release.ps1`**:
+  - Added `Invoke-GitLsRemoteWithRetry` (up to 4 attempts with `2s / 4s / 8s` backoff, overridable via `HWBOX_RELEASE_RETRY_DELAYS_SEC` for deterministic testing) for both pre-push origin/tag checks and post-push tag readback verification while preserving pure-ASCII PowerShell 5.1 compatibility.
+
 ## [0.1.2] - 2026-12-02
 
 Three-layer `systemctl restart` P0 false-positive defense, wildcard/fallback drop-in provider engine, and `hwbox doctor --test-providers` live debugging release.

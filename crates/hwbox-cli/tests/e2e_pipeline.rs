@@ -3644,3 +3644,231 @@ fn e2e_19_v012_multisocket_dropin_wildcard_fallback_and_doctor_test_providers() 
         assert_eq!(fail_e["metrics_summary"], Value::Null);
     }
 }
+
+#[test]
+fn e2e_20_v013_mixed_historical_ring_anchors_by_seq_and_wall_ns() {
+    let env = TestEnv::new("20-v013-mixed-ring-seq-wall");
+    let prev_boot = "b2000000-0000-0000-0000-000000000001";
+    let curr_boot = "b2000000-0000-0000-0000-000000000002";
+    env.write_base_host(curr_boot, "node-sim-01");
+    fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+        .expect("write last_boot_id");
+
+    // Pre-restart old frames (seq 6400..=6416): high mono_ns (~6657s..6673s), wall_ns 20m earlier,
+    // PROVIDER_TURBOSTAT, higher pkg_power (245W), no vcore, no cpu_busy.
+    let recent_base_s = 1_700_200_000_i64;
+    let old_base_s = recent_base_s - 1_200;
+    let mut frames = Vec::new();
+    for i in 0..=16u64 {
+        let mut f = IngestFrameV1::new_telemetry(
+            6400 + i,
+            prev_boot,
+            (6_657 + i) * 1_000_000_000,
+            (old_base_s + i as i64) * 1_000_000_000,
+        );
+        f.provider_kind = PROVIDER_TURBOSTAT;
+        f.provider_state = PROVIDER_STATE_OK;
+        f.set_pkg_power_mw(Some(245_000));
+        f.set_cpu_temp_max_mc(Some(78_000));
+        f.set_tjmax_mc(Some(100_000));
+        frames.push(f);
+    }
+
+    // Post-restart new frames (seq 12530..=12545): low mono_ns (0s..15s), recent contiguous 1s
+    // wall_ns cadence, PROVIDER_EXEC_JSON, vcore=1270mV, last-3s ramp:
+    //   seq 12542 -> 200W / 50.0% busy
+    //   seq 12543 -> 210W / 67.0% busy
+    //   seq 12544 -> 220W / 83.0% busy
+    //   seq 12545 -> 230W / 99.0% busy
+    for i in 0..=15u64 {
+        let seq = 12_530 + i;
+        let mut f = IngestFrameV1::new_telemetry(
+            seq,
+            prev_boot,
+            i * 1_000_000_000,
+            (recent_base_s + i as i64) * 1_000_000_000,
+        );
+        f.provider_kind = PROVIDER_EXEC_JSON;
+        f.provider_state = PROVIDER_STATE_OK;
+        let (pkg_mw, busy_bp) = match seq {
+            12_543 => (210_000, 6_700),
+            12_544 => (220_000, 8_300),
+            12_545 => (230_000, 9_900),
+            _ => (200_000, 5_000),
+        };
+        f.set_pkg_power_mw(Some(pkg_mw));
+        f.set_cpu_temp_max_mc(Some(74_000));
+        f.set_tjmax_mc(Some(100_000));
+        f.set_vcore_mv(Some(1_270));
+        f.set_cpu_busy_bp(Some(busy_bp));
+        frames.push(f);
+    }
+
+    // 100 slots keeps 6400..=6416 (slots 0..=16) and 12530..=12545 (slots 30..=45) collision-free.
+    env.write_ring(&frames, 100);
+    assert_eq!(
+        read_ring_frames(&env.state_dir.join("blackbox.ring")).len(),
+        frames.len(),
+        "expected zero ring slot collisions in e2e_20"
+    );
+
+    env.run_collect();
+
+    let (_inc_dir, report) = env.load_latest_report();
+    assert_eq!(report["verdict"]["priority"], "P4");
+    assert_eq!(report["verdict"]["category"], "silent_hard_reset");
+
+    let summary = &report["silent_reset_summary"];
+    assert_eq!(
+        summary["window_frames_10s"], 11,
+        "expected 11 inclusive 10s tail frames (12535..=12545): {summary}"
+    );
+    let peak_w = summary["peak_pkg_power_w"]
+        .as_f64()
+        .expect("peak_pkg_power_w");
+    assert!(
+        (peak_w - 230.0).abs() < 1e-3,
+        "expected peak_pkg_power_w == 230.0 (not 245.0 from old frames), got {peak_w}"
+    );
+    assert_eq!(summary["min_vcore_mv"], 1270);
+
+    let delta_pkg_w = summary["delta_pkg_power_w"]
+        .as_f64()
+        .expect("delta_pkg_power_w");
+    assert!(
+        (delta_pkg_w - 30.0).abs() < 1e-3,
+        "expected post-restart 3s delta_pkg_power_w == 30.0, got {delta_pkg_w}"
+    );
+    let delta_busy = summary["delta_cpu_busy_pct"]
+        .as_f64()
+        .expect("delta_cpu_busy_pct");
+    assert!(
+        (delta_busy - 49.0).abs() < 1e-3,
+        "expected post-restart 3s delta_cpu_busy_pct == 49.0, got {delta_busy}"
+    );
+}
+
+#[test]
+fn e2e_21_v013_wall_ns_zero_mono_discontinuity_truncation() {
+    let env = TestEnv::new("21-v013-wall-zero-mono-discontinuity");
+    let prev_boot = "b2100000-0000-0000-0000-000000000001";
+    let curr_boot = "b2100000-0000-0000-0000-000000000002";
+    env.write_base_host(curr_boot, "node-sim-01");
+    fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+        .expect("write last_boot_id");
+
+    // All frames have wall_ns == 0: fallback axis must anchor at seq=20 and break immediately on
+    // the mono_ns reset discontinuity between seq=16 (1s) and seq=15 (6662s).
+    let mut frames = Vec::new();
+    for i in 0..=5u64 {
+        let mut f = IngestFrameV1::new_telemetry(10 + i, prev_boot, (6_657 + i) * 1_000_000_000, 0);
+        f.set_pkg_power_mw(Some(280_000));
+        f.set_cpu_temp_max_mc(Some(81_000));
+        f.set_tjmax_mc(Some(100_000));
+        frames.push(f);
+    }
+    for i in 0..=4u64 {
+        let mut f = IngestFrameV1::new_telemetry(16 + i, prev_boot, (1 + i) * 1_000_000_000, 0);
+        f.set_pkg_power_mw(Some(210_000));
+        f.set_cpu_temp_max_mc(Some(70_000));
+        f.set_tjmax_mc(Some(100_000));
+        f.set_vcore_mv(Some(1_190));
+        frames.push(f);
+    }
+
+    env.write_ring(&frames, 64);
+    assert_eq!(
+        read_ring_frames(&env.state_dir.join("blackbox.ring")).len(),
+        frames.len(),
+        "expected zero ring slot collisions in e2e_21"
+    );
+
+    env.run_collect();
+
+    let (_inc_dir, report) = env.load_latest_report();
+    assert_eq!(report["verdict"]["priority"], "P4");
+    assert_eq!(report["verdict"]["category"], "silent_hard_reset");
+
+    let summary = &report["silent_reset_summary"];
+    assert_eq!(
+        summary["window_frames_10s"], 5,
+        "expected only 5 post-restart frames (seq 16..=20): {summary}"
+    );
+    let peak_w = summary["peak_pkg_power_w"]
+        .as_f64()
+        .expect("peak_pkg_power_w");
+    assert!(
+        (peak_w - 210.0).abs() < 1e-3,
+        "expected peak_pkg_power_w == 210.0 (no 280.0 leakage from pre-restart mono_ns), got {peak_w}"
+    );
+    assert_eq!(summary["min_vcore_mv"], 1190);
+}
+
+#[test]
+fn e2e_22_v013_post_restart_prochot_tail_triggers_p1() {
+    let env = TestEnv::new("22-v013-post-restart-prochot-p1");
+    let prev_boot = "b2200000-0000-0000-0000-000000000001";
+    let curr_boot = "b2200000-0000-0000-0000-000000000002";
+    env.write_base_host(curr_boot, "node-sim-01");
+    fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+        .expect("write last_boot_id");
+
+    let recent_base_s = 1_700_220_000_i64;
+    let old_base_s = recent_base_s - 1_200;
+    let mut frames = Vec::new();
+    // Old pre-restart healthy frames with high mono_ns (~6657s) and throttle_flags == 0.
+    for i in 0..=5u64 {
+        let mut f = IngestFrameV1::new_telemetry(
+            100 + i,
+            prev_boot,
+            (6_657 + i) * 1_000_000_000,
+            (old_base_s + i as i64) * 1_000_000_000,
+        );
+        f.set_pkg_power_mw(Some(240_000));
+        f.set_cpu_temp_max_mc(Some(65_000));
+        f.set_tjmax_mc(Some(100_000));
+        f.set_throttle_flags(Some(0));
+        frames.push(f);
+    }
+    // Post-restart low-mono_ns (1s..5s) frames where final seq=204 asserts THROTTLE_PROCHOT.
+    for i in 0..=4u64 {
+        let seq = 200 + i;
+        let mut f = IngestFrameV1::new_telemetry(
+            seq,
+            prev_boot,
+            (1 + i) * 1_000_000_000,
+            (recent_base_s + i as i64) * 1_000_000_000,
+        );
+        f.set_pkg_power_mw(Some(260_000));
+        f.set_cpu_temp_max_mc(Some(88_000));
+        f.set_tjmax_mc(Some(100_000));
+        f.set_throttle_flags(Some(if seq == 204 { THROTTLE_PROCHOT } else { 0 }));
+        frames.push(f);
+    }
+
+    // 64 slots keeps 100..=105 (slots 36..=41) and 200..=204 (slots 8..=12) collision-free.
+    env.write_ring(&frames, 64);
+    assert_eq!(
+        read_ring_frames(&env.state_dir.join("blackbox.ring")).len(),
+        frames.len(),
+        "expected zero ring slot collisions in e2e_22"
+    );
+
+    env.run_collect();
+
+    let (_inc_dir, report) = env.load_latest_report();
+    assert_eq!(report["verdict"]["priority"], "P1");
+    assert_eq!(report["verdict"]["category"], "thermal_trip");
+
+    let primary_ids: Vec<&str> = report["verdict"]["primary_evidence_ids"]
+        .as_array()
+        .expect("primary_evidence_ids array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        primary_ids.contains(&"blackbox:throttle_prochot"),
+        "expected blackbox:throttle_prochot in P1 primary evidence: {primary_ids:?}"
+    );
+    assert_eq!(report["silent_reset_summary"]["window_frames_10s"], 5);
+}
