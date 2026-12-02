@@ -1,0 +1,1280 @@
+//! P0-P4 reboot root-cause classifier, confidence/conflict analysis, and P4 silent-reset
+//! blackbox telemetry window statistics.
+
+use std::collections::BTreeSet;
+
+use hwbox_proto::fault::{FaultEvent, Severity, Subsystem};
+use hwbox_proto::hash::boot_id_hash;
+use hwbox_proto::ingest::{
+    IngestFrameV1, MARKER_PREPARE_FOR_SHUTDOWN, MARKER_SHUTDOWN_SIGNAL, THROTTLE_PROCHOT,
+    THROTTLE_PSU_REDUNDANCY_LOST, THROTTLE_VRM_ALERT,
+};
+use hwbox_proto::report::{
+    Confidence, IncidentKind, RebootCategory, SilentResetSummary, Verdict, VerdictPriority,
+};
+
+const WINDOW_10S_NS: u64 = 10 * 1_000_000_000;
+const WINDOW_3S_NS: u64 = 3 * 1_000_000_000;
+const WINDOW_5M_NS: u64 = 300 * 1_000_000_000;
+const TJMAX_MARGIN_MC: i32 = 2_000; // 2.0 C in milli-Celsius
+
+/// Inputs required for deterministic incident classification.
+#[derive(Debug, Clone)]
+pub struct ClassificationInput<'a> {
+    pub kind: IncidentKind,
+    pub events: &'a [FaultEvent],
+    pub blackbox_frames: &'a [IngestFrameV1],
+    pub prev_boot_id: Option<&'a str>,
+    pub current_boot_id: &'a str,
+    pub boot_changed: bool,
+}
+
+/// Output verdict plus optional blackbox telemetry summary for P1/P4 diagnostics.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClassificationOutput {
+    pub verdict: Verdict,
+    pub silent_reset_summary: Option<SilentResetSummary>,
+}
+
+#[derive(Debug, Default)]
+struct TierEvidence {
+    categories: Vec<RebootCategory>,
+    event_ids: Vec<String>,
+    sources: BTreeSet<String>,
+    reasons: Vec<String>,
+}
+
+impl TierEvidence {
+    fn is_empty(&self) -> bool {
+        self.event_ids.is_empty()
+    }
+
+    fn push(&mut self, category: RebootCategory, event_id: String, source: String, reason: String) {
+        if !self.categories.contains(&category) {
+            self.categories.push(category);
+        }
+        if !self.event_ids.contains(&event_id) {
+            self.event_ids.push(event_id);
+        }
+        self.sources.insert(source);
+        self.reasons.push(reason);
+    }
+}
+
+/// Classify a `BootCollect` or `RuntimeFault` incident strictly following the P0 -> P4 hierarchy.
+pub fn classify_incident(input: &ClassificationInput<'_>) -> ClassificationOutput {
+    let selected_frames = select_relevant_frames(input);
+
+    if input.kind == IncidentKind::RuntimeFault {
+        return classify_runtime_fault(input, &selected_frames);
+    }
+
+    let mut p0 = TierEvidence::default();
+    let mut p1 = TierEvidence::default();
+    let mut p2 = TierEvidence::default();
+    let mut p3 = TierEvidence::default();
+
+    // 1. Evaluate all events across tiers independently so cross-tier conflicts are preserved.
+    for ev in input.events {
+        let upper_code = ev.code.to_ascii_uppercase();
+        let source = canonical_event_source(ev, &upper_code);
+
+        // Skip deasserted IPMI SEL records so historical deassertions do not trigger fault tiers.
+        if ev
+            .details
+            .get("is_deassert")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+
+        // --- P0: GracefulShutdown / RemoteBmcReset ---
+        if upper_code == "OS_GRACEFUL_SHUTDOWN"
+            || upper_code == "OS_JOURNAL_SHUTDOWN"
+            || ev.subsystem == Subsystem::OsShutdown
+        {
+            p0.push(
+                RebootCategory::GracefulShutdown,
+                ev.event_id.clone(),
+                source.clone(),
+                ev.summary.clone(),
+            );
+            continue;
+        }
+        if upper_code == "IPMI_RESTART_CHASSIS_CONTROL"
+            || upper_code == "IPMI_RESTART_PEF_RESET"
+            || upper_code == "IPMI_RESTART_PEF_POWER_CYCLE"
+        {
+            p0.push(
+                RebootCategory::RemoteBmcReset,
+                ev.event_id.clone(),
+                source.clone(),
+                ev.summary.clone(),
+            );
+            continue;
+        }
+
+        // --- P1: PowerLoss / PsuFailure / ThermalTrip / VrmProtection ---
+        if let Some(cat) = match_p1_event(ev, &upper_code) {
+            p1.push(cat, ev.event_id.clone(), source.clone(), ev.summary.clone());
+            continue;
+        }
+
+        // --- P2: HwMceFatal / MemoryEccUe / PcieFatal / SyncFlood ---
+        if let Some(cat) = match_p2_event(ev, &upper_code) {
+            p2.push(cat, ev.event_id.clone(), source.clone(), ev.summary.clone());
+            continue;
+        }
+
+        // --- P3: KernelPanic / WatchdogTimeout ---
+        if let Some(cat) = match_p3_event(ev, &upper_code) {
+            p3.push(cat, ev.event_id.clone(), source, ev.summary.clone());
+        }
+    }
+
+    // 2. Evaluate blackbox tail frames for P0 shutdown markers and P1 thermal/power trips.
+    if let Some(last_mono) = selected_frames.last().map(|f| f.mono_ns) {
+        let tail_10s: Vec<&IngestFrameV1> = selected_frames
+            .iter()
+            .copied()
+            .filter(|f| last_mono.saturating_sub(f.mono_ns) <= WINDOW_10S_NS)
+            .collect();
+
+        for f in &tail_10s {
+            if f.marker_code == MARKER_SHUTDOWN_SIGNAL {
+                p0.push(
+                    RebootCategory::GracefulShutdown,
+                    "blackbox:marker_shutdown_signal".to_string(),
+                    "blackbox_marker".to_string(),
+                    "Blackbox ring recorded SHUTDOWN_SIGNAL marker".to_string(),
+                );
+            } else if f.marker_code == MARKER_PREPARE_FOR_SHUTDOWN {
+                p0.push(
+                    RebootCategory::GracefulShutdown,
+                    "blackbox:marker_prepare_for_shutdown".to_string(),
+                    "blackbox_marker".to_string(),
+                    "Blackbox ring recorded PREPARE_FOR_SHUTDOWN marker".to_string(),
+                );
+            }
+
+            let tflags = f.throttle_flags_opt().unwrap_or(0);
+            if (tflags & THROTTLE_PROCHOT) != 0 {
+                p1.push(
+                    RebootCategory::ThermalTrip,
+                    "blackbox:throttle_prochot".to_string(),
+                    "blackbox_telemetry".to_string(),
+                    "Blackbox last-10s telemetry asserted THROTTLE_PROCHOT".to_string(),
+                );
+            }
+            if (tflags & THROTTLE_VRM_ALERT) != 0 {
+                p1.push(
+                    RebootCategory::VrmProtection,
+                    "blackbox:throttle_vrm_alert".to_string(),
+                    "blackbox_telemetry".to_string(),
+                    "Blackbox last-10s telemetry asserted THROTTLE_VRM_ALERT".to_string(),
+                );
+            }
+            if (tflags & THROTTLE_PSU_REDUNDANCY_LOST) != 0 {
+                p1.push(
+                    RebootCategory::PsuFailure,
+                    "blackbox:throttle_psu_redundancy_lost".to_string(),
+                    "blackbox_telemetry".to_string(),
+                    "Blackbox last-10s telemetry asserted THROTTLE_PSU_REDUNDANCY_LOST".to_string(),
+                );
+            }
+            if let (Some(cpu_mc), Some(tjmax_mc)) = (f.cpu_temp_max_mc_opt(), f.tjmax_mc_opt()) {
+                if tjmax_mc > 0 && cpu_mc >= tjmax_mc.saturating_sub(TJMAX_MARGIN_MC) {
+                    p1.push(
+                        RebootCategory::ThermalTrip,
+                        "blackbox:cpu_temp_near_tjmax".to_string(),
+                        "blackbox_telemetry".to_string(),
+                        format!(
+                            "Blackbox last-10s CPU temperature {:.1}C reached within 2C of TjMax {:.1}C",
+                            f64::from(cpu_mc) / 1000.0,
+                            f64::from(tjmax_mc) / 1000.0
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. Pick winning tier in strict P0 -> P1 -> P2 -> P3 -> P4 priority order.
+    let tiers: [(VerdictPriority, &TierEvidence); 4] = [
+        (VerdictPriority::P0, &p0),
+        (VerdictPriority::P1, &p1),
+        (VerdictPriority::P2, &p2),
+        (VerdictPriority::P3, &p3),
+    ];
+
+    let winner = tiers.iter().find(|(_, ev)| !ev.is_empty()).copied();
+
+    if let Some((win_priority, win_ev)) = winner {
+        let win_category = pick_category_for_tier(win_priority, &win_ev.categories);
+        let confidence = if win_ev.sources.len() >= 2 {
+            Confidence::High
+        } else {
+            Confidence::Medium
+        };
+
+        let primary_evidence_ids = win_ev.event_ids.clone();
+        let mut secondary_evidence_ids: Vec<String> = Vec::new();
+        let mut conflicts: Vec<String> = Vec::new();
+
+        for &(tier_prio, tier_ev) in &tiers {
+            if tier_prio == win_priority || tier_ev.is_empty() {
+                continue;
+            }
+            let other_cat = pick_category_for_tier(tier_prio, &tier_ev.categories);
+            conflicts.push(format!(
+                "{} ({}) evidence also present alongside {} ({}): {}",
+                tier_prio.as_str(),
+                other_cat.as_str(),
+                win_priority.as_str(),
+                win_category.as_str(),
+                tier_ev.event_ids.join(", ")
+            ));
+            for id in &tier_ev.event_ids {
+                if !primary_evidence_ids.contains(id) && !secondary_evidence_ids.contains(id) {
+                    secondary_evidence_ids.push(id.clone());
+                }
+            }
+        }
+
+        // Attach remaining non-primary events as secondary evidence.
+        for ev in input.events {
+            if !primary_evidence_ids.contains(&ev.event_id)
+                && !secondary_evidence_ids.contains(&ev.event_id)
+            {
+                secondary_evidence_ids.push(ev.event_id.clone());
+            }
+        }
+
+        let summary = format!(
+            "{} {}: {}",
+            win_priority.as_str(),
+            win_category.as_str(),
+            win_ev
+                .reasons
+                .first()
+                .map(String::as_str)
+                .unwrap_or("hardware/OS evidence detected")
+        );
+
+        let silent_reset_summary =
+            if win_priority == VerdictPriority::P1 && !selected_frames.is_empty() {
+                Some(compute_silent_reset_summary(input.events, &selected_frames))
+            } else {
+                None
+            };
+
+        return ClassificationOutput {
+            verdict: Verdict {
+                priority: win_priority,
+                category: win_category,
+                confidence,
+                summary,
+                primary_evidence_ids,
+                secondary_evidence_ids,
+                conflicts,
+            },
+            silent_reset_summary,
+        };
+    }
+
+    // 4. P4 fallback: SilentHardReset (boot changed or blackbox frames ceased without shutdown
+    //    marker) vs Unknown.
+    let is_silent_reset = input.boot_changed || !selected_frames.is_empty();
+    let category = if is_silent_reset {
+        RebootCategory::SilentHardReset
+    } else {
+        RebootCategory::Unknown
+    };
+
+    let summary_stats = compute_silent_reset_summary(input.events, &selected_frames);
+    let secondary_evidence_ids: Vec<String> =
+        input.events.iter().map(|e| e.event_id.clone()).collect();
+
+    let summary = if is_silent_reset {
+        format!(
+            "P4 silent_hard_reset: no P0-P3 fault signature found ({} blackbox frames in last 10s, {} precursor soft errors)",
+            summary_stats.window_frames_10s,
+            summary_stats.precursor_soft_errors_5m.len()
+        )
+    } else {
+        "P4 unknown: no boot transition, blackbox telemetry, or fault events recorded".to_string()
+    };
+
+    let silent_reset_summary = if is_silent_reset || !selected_frames.is_empty() {
+        Some(summary_stats)
+    } else {
+        None
+    };
+
+    ClassificationOutput {
+        verdict: Verdict {
+            priority: VerdictPriority::P4,
+            category,
+            confidence: Confidence::Low,
+            summary,
+            primary_evidence_ids: Vec::new(),
+            secondary_evidence_ids,
+            conflicts: Vec::new(),
+        },
+        silent_reset_summary,
+    }
+}
+
+fn classify_runtime_fault(
+    input: &ClassificationInput<'_>,
+    selected_frames: &[&IngestFrameV1],
+) -> ClassificationOutput {
+    let mut is_thermal_power = false;
+    let mut primary_ids = Vec::new();
+    let mut secondary_ids = Vec::new();
+    let mut primary_sources: BTreeSet<String> = BTreeSet::new();
+    let mut primary_reasons = Vec::new();
+
+    for ev in input.events {
+        let upper_code = ev.code.to_ascii_uppercase();
+        if ev.subsystem == Subsystem::ThermalPower || match_p1_event(ev, &upper_code).is_some() {
+            is_thermal_power = true;
+        }
+        if ev.severity >= Severity::Error {
+            primary_ids.push(ev.event_id.clone());
+            primary_sources.insert(canonical_event_source(ev, &upper_code));
+            primary_reasons.push(ev.summary.clone());
+        }
+    }
+
+    // If no Error/Fatal events, promote Warning fault events (e.g. EDAC_CE_STORM, PCIE_AER_COR_BURST).
+    if primary_ids.is_empty() {
+        for ev in input.events {
+            let upper_code = ev.code.to_ascii_uppercase();
+            if ev.severity >= Severity::Warning {
+                primary_ids.push(ev.event_id.clone());
+                primary_sources.insert(canonical_event_source(ev, &upper_code));
+                primary_reasons.push(ev.summary.clone());
+            }
+        }
+    }
+
+    for ev in input.events {
+        if !primary_ids.contains(&ev.event_id) {
+            secondary_ids.push(ev.event_id.clone());
+        }
+    }
+
+    let priority = if is_thermal_power {
+        VerdictPriority::P1
+    } else {
+        VerdictPriority::P2
+    };
+    let confidence = if primary_sources.len() >= 2 {
+        Confidence::High
+    } else if !primary_ids.is_empty() {
+        Confidence::Medium
+    } else {
+        Confidence::Low
+    };
+    let summary = if let Some(first) = primary_reasons.first() {
+        format!("{} runtime_hardware_fault: {first}", priority.as_str())
+    } else {
+        format!(
+            "{} runtime_hardware_fault: runtime fault incident recorded",
+            priority.as_str()
+        )
+    };
+
+    let silent_reset_summary = if priority == VerdictPriority::P1 && !selected_frames.is_empty() {
+        Some(compute_silent_reset_summary(input.events, selected_frames))
+    } else {
+        None
+    };
+
+    ClassificationOutput {
+        verdict: Verdict {
+            priority,
+            category: RebootCategory::RuntimeHardwareFault,
+            confidence,
+            summary,
+            primary_evidence_ids: primary_ids,
+            secondary_evidence_ids: secondary_ids,
+            conflicts: Vec::new(),
+        },
+        silent_reset_summary,
+    }
+}
+
+fn match_p1_event(ev: &FaultEvent, upper_code: &str) -> Option<RebootCategory> {
+    if upper_code == "WATCHDOG_OVERHEAT"
+        || upper_code.contains("THERMTRIP")
+        || upper_code.contains("THERMAL_TRIP")
+        || upper_code == "IPMI_SEL_TEMP_UNR"
+        || upper_code == "IPMI_SEL_MEM_OVERTEMP"
+        || (ev.subsystem == Subsystem::ThermalPower && ev.severity == Severity::Fatal)
+    {
+        return Some(RebootCategory::ThermalTrip);
+    }
+
+    if upper_code.contains("VRM_FAULT")
+        || upper_code.contains("VRM_ALERT")
+        || upper_code.contains("VRM_PROTECTION")
+        || upper_code.contains("VRM_OCP")
+        || upper_code.contains("VRM_OVERTEMP")
+        || upper_code.contains("VR_FAULT")
+        || (ev.severity == Severity::Fatal
+            && matches!(
+                upper_code,
+                "IPMI_SEL_VOLT_LNR" | "IPMI_SEL_VOLT_UNR" | "IPMI_SEL_CURR_UNR"
+            ))
+    {
+        return Some(RebootCategory::VrmProtection);
+    }
+
+    if upper_code.contains("POWER_OVERLOAD")
+        || upper_code.contains("POWER_FAULT")
+        || upper_code.contains("PSU_FAILURE")
+        || upper_code.contains("PSU_FAULT")
+        || upper_code.contains("PSU_REDUNDANCY_LOST")
+        || upper_code.contains("POWER_SUPPLY_FAIL")
+    {
+        return Some(RebootCategory::PsuFailure);
+    }
+
+    if upper_code == "WATCHDOG_POWERUNDER"
+        || upper_code == "WATCHDOG_POWEROVER"
+        || upper_code == "IPMI_SEL_PSU_INPUT_OUT_OF_RANGE"
+        || upper_code == "IPMI_RESTART_AUTO_ALWAYS_RESTORE"
+        || upper_code == "IPMI_RESTART_AUTO_RESTORE_PREVIOUS"
+        || upper_code.contains("AC_FAILED")
+        || upper_code.contains("AC_LOST")
+        || upper_code.contains("POWER_LOSS")
+        || upper_code.contains("PWR_FLR")
+    {
+        return Some(RebootCategory::PowerLoss);
+    }
+
+    None
+}
+
+fn match_p2_event(ev: &FaultEvent, upper_code: &str) -> Option<RebootCategory> {
+    if upper_code.contains("SYNC_FLOOD") || upper_code.contains("SYNCFLOOD") {
+        return Some(RebootCategory::SyncFlood);
+    }
+
+    if upper_code == "EDAC_MEM_UE"
+        || upper_code == "EDAC_UE_EXISTING"
+        || upper_code == "CPER_MEM_UE"
+        || upper_code == "KMSG_EDAC_UE"
+        || upper_code == "KMSG_HWPOISON"
+        || upper_code == "IPMI_SEL_MEM_PARITY"
+        || upper_code.contains("MEM_UE")
+        || upper_code.contains("MEMORY_UE")
+        || upper_code.contains("ECC_UE")
+    {
+        return Some(RebootCategory::MemoryEccUe);
+    }
+
+    if upper_code == "PCIE_AER_FATAL"
+        || upper_code == "CPER_PCIE_FATAL"
+        || upper_code == "KMSG_PCIE_AER_FATAL"
+        || upper_code == "KMSG_PCIE_DPC"
+        || upper_code == "IPMI_SEL_PCI_SERR"
+        || (ev.subsystem == Subsystem::PcieAer && ev.severity == Severity::Fatal)
+    {
+        return Some(RebootCategory::PcieFatal);
+    }
+
+    if upper_code == "CPER_IA32_MCA_FATAL"
+        || upper_code == "KMSG_MCE_FATAL"
+        || upper_code == "IPMI_SEL_PROC_MCE"
+        || upper_code == "IPMI_SEL_BUS_FATAL_ERR"
+        || upper_code == "IPMI_SEL_BUS_UNCORR_ERR"
+        || upper_code == "IPMI_SEL_BUS_TIMEOUT"
+        || upper_code.contains("CATERR")
+        || upper_code.contains("IERR")
+        || upper_code.contains("MCERR")
+        || (ev.subsystem == Subsystem::AcpiCper && ev.severity == Severity::Fatal)
+        || (ev.subsystem == Subsystem::CpuMca && ev.severity == Severity::Fatal)
+    {
+        return Some(RebootCategory::HwMceFatal);
+    }
+
+    None
+}
+
+fn match_p3_event(ev: &FaultEvent, upper_code: &str) -> Option<RebootCategory> {
+    if upper_code == "KERNEL_PANIC"
+        || upper_code == "KERNEL_OOPS"
+        || upper_code == "KMSG_HARD_LOCKUP"
+        || upper_code == "KMSG_NMI"
+        || (ev.subsystem == Subsystem::KernelCrash && ev.severity == Severity::Fatal)
+    {
+        return Some(RebootCategory::KernelPanic);
+    }
+
+    if upper_code == "WATCHDOG_CARDRESET"
+        || upper_code == "IPMI_RESTART_WATCHDOG"
+        || upper_code.starts_with("IPMI_SEL_WATCHDOG")
+        || (ev.subsystem == Subsystem::BmcIpmi && upper_code.contains("WATCHDOG"))
+    {
+        return Some(RebootCategory::WatchdogTimeout);
+    }
+
+    None
+}
+
+fn pick_category_for_tier(
+    priority: VerdictPriority,
+    categories: &[RebootCategory],
+) -> RebootCategory {
+    let order: &[RebootCategory] = match priority {
+        VerdictPriority::P0 => &[
+            RebootCategory::GracefulShutdown,
+            RebootCategory::RemoteBmcReset,
+        ],
+        VerdictPriority::P1 => &[
+            RebootCategory::ThermalTrip,
+            RebootCategory::VrmProtection,
+            RebootCategory::PsuFailure,
+            RebootCategory::PowerLoss,
+        ],
+        VerdictPriority::P2 => &[
+            RebootCategory::MemoryEccUe,
+            RebootCategory::PcieFatal,
+            RebootCategory::SyncFlood,
+            RebootCategory::HwMceFatal,
+        ],
+        VerdictPriority::P3 => &[RebootCategory::KernelPanic, RebootCategory::WatchdogTimeout],
+        VerdictPriority::P4 => &[RebootCategory::SilentHardReset, RebootCategory::Unknown],
+    };
+
+    for &candidate in order {
+        if categories.contains(&candidate) {
+            return candidate;
+        }
+    }
+    categories
+        .first()
+        .copied()
+        .unwrap_or(RebootCategory::Unknown)
+}
+
+fn canonical_event_source(ev: &FaultEvent, upper_code: &str) -> String {
+    if let Some(src) = ev.details.get("source").and_then(|v| v.as_str()) {
+        let trimmed = src.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_ascii_lowercase();
+        }
+    }
+    if upper_code == "OS_GRACEFUL_SHUTDOWN" {
+        return "wtmp".to_string();
+    }
+    if upper_code == "OS_JOURNAL_SHUTDOWN" {
+        return "journald".to_string();
+    }
+    if ev.event_id.starts_with("pstore-") {
+        return "pstore".to_string();
+    }
+    ev.subsystem.as_str().to_string()
+}
+
+fn select_relevant_frames<'a>(input: &ClassificationInput<'a>) -> Vec<&'a IngestFrameV1> {
+    if input.blackbox_frames.is_empty() {
+        return Vec::new();
+    }
+
+    let mut chosen: Vec<&'a IngestFrameV1> = Vec::new();
+
+    if input.boot_changed {
+        if let Some(prev) = input.prev_boot_id.filter(|s| !s.trim().is_empty()) {
+            let prev_hash = boot_id_hash(prev);
+            chosen = input
+                .blackbox_frames
+                .iter()
+                .filter(|f| f.boot_id_hash == prev_hash)
+                .collect();
+        } else if !input.current_boot_id.trim().is_empty() {
+            let cur_hash = boot_id_hash(input.current_boot_id);
+            let non_current: Vec<&'a IngestFrameV1> = input
+                .blackbox_frames
+                .iter()
+                .filter(|f| f.boot_id_hash != cur_hash)
+                .collect();
+            if let Some(target_hash) = non_current
+                .iter()
+                .max_by_key(|f| (f.seq, f.mono_ns))
+                .map(|f| f.boot_id_hash)
+            {
+                chosen = non_current
+                    .into_iter()
+                    .filter(|f| f.boot_id_hash == target_hash)
+                    .collect();
+            }
+        }
+    }
+
+    if chosen.is_empty() {
+        chosen = input.blackbox_frames.iter().collect();
+    }
+
+    chosen.sort_by_key(|f| (f.mono_ns, f.seq));
+    chosen
+}
+
+fn compute_silent_reset_summary(
+    events: &[FaultEvent],
+    frames: &[&IngestFrameV1],
+) -> SilentResetSummary {
+    let mut summary = SilentResetSummary::default();
+    let mut precursor_set: BTreeSet<String> = BTreeSet::new();
+
+    let last_frame = frames.last().copied();
+    if let Some(last) = last_frame {
+        let last_mono = last.mono_ns;
+
+        let frames_10s: Vec<&IngestFrameV1> = frames
+            .iter()
+            .copied()
+            .filter(|f| last_mono.saturating_sub(f.mono_ns) <= WINDOW_10S_NS)
+            .collect();
+        summary.window_frames_10s = frames_10s.len();
+
+        for f in &frames_10s {
+            if let Some(mw) = f.pkg_power_mw_opt() {
+                let w = f64::from(mw) / 1000.0;
+                summary.peak_pkg_power_w =
+                    Some(summary.peak_pkg_power_w.map_or(w, |cur| cur.max(w)));
+            }
+            if let Some(mw) = f.psu_input_mw_opt() {
+                let w = f64::from(mw) / 1000.0;
+                summary.peak_psu_input_w =
+                    Some(summary.peak_psu_input_w.map_or(w, |cur| cur.max(w)));
+            }
+            if let Some(mc) = f.cpu_temp_max_mc_opt() {
+                let c = f64::from(mc) / 1000.0;
+                summary.peak_cpu_temp_c = Some(summary.peak_cpu_temp_c.map_or(c, |cur| cur.max(c)));
+            }
+            if let Some(mc) = f.dimm_temp_max_mc_opt() {
+                let c = f64::from(mc) / 1000.0;
+                summary.peak_dimm_temp_c =
+                    Some(summary.peak_dimm_temp_c.map_or(c, |cur| cur.max(c)));
+            }
+            if let Some(mc) = f.vrm_temp_max_mc_opt() {
+                let c = f64::from(mc) / 1000.0;
+                summary.peak_vrm_temp_c = Some(summary.peak_vrm_temp_c.map_or(c, |cur| cur.max(c)));
+            }
+            if let Some(mhz) = f.core_mhz_max_opt().or_else(|| f.core_mhz_avg_opt()) {
+                summary.peak_core_mhz = Some(summary.peak_core_mhz.map_or(mhz, |cur| cur.max(mhz)));
+            }
+            if let Some(mv) = f.vcore_mv_opt() {
+                summary.min_vcore_mv = Some(summary.min_vcore_mv.map_or(mv, |cur| cur.min(mv)));
+            }
+            if let Some(tf) = f.throttle_flags_opt() {
+                summary.throttle_flags_seen |= tf;
+            }
+        }
+
+        // Last 3-second window deltas: last - first
+        let frames_3s: Vec<&IngestFrameV1> = frames
+            .iter()
+            .copied()
+            .filter(|f| last_mono.saturating_sub(f.mono_ns) <= WINDOW_3S_NS)
+            .collect();
+
+        let pkg_samples: Vec<u32> = frames_3s
+            .iter()
+            .filter_map(|f| f.pkg_power_mw_opt())
+            .collect();
+        if let (Some(&first_mw), Some(&last_mw)) = (pkg_samples.first(), pkg_samples.last()) {
+            if pkg_samples.len() >= 2 {
+                summary.delta_pkg_power_w =
+                    Some((f64::from(last_mw) - f64::from(first_mw)) / 1000.0);
+            }
+        }
+
+        let busy_samples: Vec<u16> = frames_3s
+            .iter()
+            .filter_map(|f| f.cpu_busy_bp_opt())
+            .collect();
+        if let (Some(&first_bp), Some(&last_bp)) = (busy_samples.first(), busy_samples.last()) {
+            if busy_samples.len() >= 2 {
+                summary.delta_cpu_busy_pct =
+                    Some((f64::from(last_bp) - f64::from(first_bp)) / 100.0);
+            }
+        }
+
+        // Last 5-minute frame EDAC / PCIe AER counter increments
+        let frames_5m: Vec<&IngestFrameV1> = frames
+            .iter()
+            .copied()
+            .filter(|f| last_mono.saturating_sub(f.mono_ns) <= WINDOW_5M_NS)
+            .collect();
+
+        let edac_ce_vals: Vec<u64> = frames_5m
+            .iter()
+            .filter_map(|f| f.edac_ce_total_opt())
+            .collect();
+        if let (Some(&first), Some(&last_v)) = (edac_ce_vals.first(), edac_ce_vals.last()) {
+            if last_v > first {
+                precursor_set.insert(format!(
+                    "blackbox_edac_ce_delta: +{} in last 5m",
+                    last_v - first
+                ));
+            }
+        }
+
+        let edac_ue_vals: Vec<u64> = frames_5m
+            .iter()
+            .filter_map(|f| f.edac_ue_total_opt())
+            .collect();
+        if let (Some(&first), Some(&last_v)) = (edac_ue_vals.first(), edac_ue_vals.last()) {
+            if last_v > first {
+                precursor_set.insert(format!(
+                    "blackbox_edac_ue_delta: +{} in last 5m",
+                    last_v - first
+                ));
+            }
+        }
+
+        let pcie_aer_vals: Vec<u64> = frames_5m
+            .iter()
+            .filter_map(|f| f.pcie_aer_total_opt())
+            .collect();
+        if let (Some(&first), Some(&last_v)) = (pcie_aer_vals.first(), pcie_aer_vals.last()) {
+            if last_v > first {
+                precursor_set.insert(format!(
+                    "blackbox_pcie_aer_delta: +{} in last 5m",
+                    last_v - first
+                ));
+            }
+        }
+    }
+
+    // Soft/precursor events within 5 minutes of the latest reference timestamp (or untimestamped).
+    let ref_wall_s: Option<i64> = last_frame
+        .and_then(|f| (f.wall_ns > 0).then_some(f.wall_ns / 1_000_000_000))
+        .or_else(|| events.iter().filter_map(|e| e.aligned_ts_s).max());
+
+    for ev in events {
+        if !is_precursor_soft_error(ev) {
+            continue;
+        }
+        let within_5m = match (ref_wall_s, ev.aligned_ts_s) {
+            (Some(ref_s), Some(ev_s)) => {
+                ref_s.saturating_sub(ev_s) <= 300 && ev_s <= ref_s.saturating_add(30)
+            }
+            _ => true,
+        };
+        if within_5m {
+            precursor_set.insert(format!("{}: {}", ev.code, ev.summary));
+        }
+    }
+
+    summary.precursor_soft_errors_5m = precursor_set.into_iter().collect();
+    summary
+}
+
+fn is_precursor_soft_error(ev: &FaultEvent) -> bool {
+    let upper = ev.code.to_ascii_uppercase();
+    matches!(
+        ev.subsystem,
+        Subsystem::MemoryEdac
+            | Subsystem::PcieAer
+            | Subsystem::StorageNvme
+            | Subsystem::StorageBlock
+            | Subsystem::ThermalPower
+    ) || upper.contains("_CE")
+        || upper.contains("CORRECTED")
+        || upper.contains("AER")
+        || upper.contains("NVME")
+        || upper == "WATCHDOG_FANFAULT"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn make_frame(seq: u64, boot_id: &str, mono_s: u64) -> IngestFrameV1 {
+        IngestFrameV1::new_telemetry(
+            seq,
+            boot_id,
+            mono_s * 1_000_000_000,
+            (1_700_000_000 + mono_s as i64) * 1_000_000_000,
+        )
+    }
+
+    #[test]
+    fn p0_graceful_shutdown_high_confidence_with_two_sources() {
+        let mut wtmp_ev = FaultEvent::new(
+            "wtmp-1",
+            Subsystem::OsShutdown,
+            Severity::Info,
+            "OS_GRACEFUL_SHUTDOWN",
+            "Graceful shutdown recorded in wtmp",
+        );
+        wtmp_ev.details = json!({"source": "wtmp"});
+
+        let marker = IngestFrameV1::new_marker(
+            10,
+            "boot-prev",
+            50 * 1_000_000_000,
+            1_700_000_050_000_000_000,
+            MARKER_SHUTDOWN_SIGNAL,
+            "SIGTERM",
+        );
+
+        let out = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[wtmp_ev],
+            blackbox_frames: &[marker],
+            prev_boot_id: Some("boot-prev"),
+            current_boot_id: "boot-curr",
+            boot_changed: true,
+        });
+
+        assert_eq!(out.verdict.priority, VerdictPriority::P0);
+        assert_eq!(out.verdict.category, RebootCategory::GracefulShutdown);
+        assert_eq!(out.verdict.confidence, Confidence::High);
+        assert!(out.verdict.conflicts.is_empty());
+        assert_eq!(out.verdict.primary_evidence_ids.len(), 2);
+    }
+
+    #[test]
+    fn p0_remote_bmc_reset() {
+        let bmc = FaultEvent::new(
+            "ipmi-restart",
+            Subsystem::BmcIpmi,
+            Severity::Info,
+            "IPMI_RESTART_CHASSIS_CONTROL",
+            "Restart cause: ChassisControl",
+        );
+        let out = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[bmc],
+            blackbox_frames: &[],
+            prev_boot_id: Some("boot-1"),
+            current_boot_id: "boot-2",
+            boot_changed: true,
+        });
+        assert_eq!(out.verdict.priority, VerdictPriority::P0);
+        assert_eq!(out.verdict.category, RebootCategory::RemoteBmcReset);
+        assert_eq!(out.verdict.confidence, Confidence::Medium);
+    }
+
+    #[test]
+    fn p0_vs_p2_conflict_is_explicitly_recorded() {
+        let wtmp_ev = FaultEvent::new(
+            "wtmp-1",
+            Subsystem::OsShutdown,
+            Severity::Info,
+            "OS_GRACEFUL_SHUTDOWN",
+            "Graceful shutdown",
+        );
+        let cper_ev = FaultEvent::new(
+            "cper-1",
+            Subsystem::AcpiCper,
+            Severity::Fatal,
+            "CPER_MEM_UE",
+            "Fatal memory UE in BERT",
+        );
+        let out = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[wtmp_ev, cper_ev],
+            blackbox_frames: &[],
+            prev_boot_id: Some("boot-1"),
+            current_boot_id: "boot-2",
+            boot_changed: true,
+        });
+
+        assert_eq!(out.verdict.priority, VerdictPriority::P0);
+        assert_eq!(out.verdict.category, RebootCategory::GracefulShutdown);
+        assert_eq!(out.verdict.conflicts.len(), 1);
+        assert!(out.verdict.conflicts[0].contains("P2"));
+        assert!(out.verdict.conflicts[0].contains("cper-1"));
+        assert!(out
+            .verdict
+            .secondary_evidence_ids
+            .contains(&"cper-1".to_string()));
+    }
+
+    #[test]
+    fn p1_thermal_trip_from_blackbox_near_tjmax_includes_summary() {
+        let mut f1 = make_frame(1, "boot-old", 98);
+        f1.set_pkg_power_mw(Some(250_000));
+        f1.set_cpu_temp_max_mc(Some(94_000));
+        f1.set_tjmax_mc(Some(100_000));
+
+        let mut f2 = make_frame(2, "boot-old", 100);
+        f2.set_pkg_power_mw(Some(320_000));
+        f2.set_cpu_temp_max_mc(Some(98_500)); // within 2C of 100C TjMax!
+        f2.set_tjmax_mc(Some(100_000));
+        f2.set_throttle_flags(Some(THROTTLE_PROCHOT));
+
+        let out = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[],
+            blackbox_frames: &[f1, f2],
+            prev_boot_id: Some("boot-old"),
+            current_boot_id: "boot-new",
+            boot_changed: true,
+        });
+
+        assert_eq!(out.verdict.priority, VerdictPriority::P1);
+        assert_eq!(out.verdict.category, RebootCategory::ThermalTrip);
+        let stats = out.silent_reset_summary.expect("P1 diagnostic summary");
+        assert_eq!(stats.window_frames_10s, 2);
+        assert_eq!(stats.peak_cpu_temp_c, Some(98.5));
+        assert_eq!(stats.throttle_flags_seen, THROTTLE_PROCHOT);
+    }
+
+    #[test]
+    fn p2_memory_ecc_ue_corroborated_by_cper_and_ipmi_caterr() {
+        let mut cper = FaultEvent::new(
+            "cper-ue",
+            Subsystem::AcpiCper,
+            Severity::Fatal,
+            "CPER_MEM_UE",
+            "CPER uncorrectable memory error",
+        );
+        cper.details = json!({"source": "acpi_bert"});
+
+        let mut ipmi = FaultEvent::new(
+            "ipmi-caterr",
+            Subsystem::BmcIpmi,
+            Severity::Fatal,
+            "IPMI_SEL_CATERR",
+            "Processor IERR/CATERR asserted",
+        );
+        ipmi.details = json!({"source": "ipmi_sel"});
+
+        let out = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[cper, ipmi],
+            blackbox_frames: &[],
+            prev_boot_id: Some("boot-1"),
+            current_boot_id: "boot-2",
+            boot_changed: true,
+        });
+
+        assert_eq!(out.verdict.priority, VerdictPriority::P2);
+        assert_eq!(out.verdict.category, RebootCategory::MemoryEccUe);
+        assert_eq!(out.verdict.confidence, Confidence::High);
+        assert_eq!(out.verdict.primary_evidence_ids.len(), 2);
+    }
+
+    #[test]
+    fn p3_kernel_panic_and_watchdog_timeout() {
+        let mut panic_ev = FaultEvent::new(
+            "pstore-1",
+            Subsystem::KernelCrash,
+            Severity::Fatal,
+            "KERNEL_PANIC",
+            "Kernel panic - not syncing",
+        );
+        panic_ev.details = json!({"source": "pstore"});
+
+        let mut wdt_ev = FaultEvent::new(
+            "wdt-1",
+            Subsystem::Watchdog,
+            Severity::Error,
+            "WATCHDOG_CARDRESET",
+            "WDIOF_CARDRESET",
+        );
+        wdt_ev.details = json!({"source": "watchdog"});
+
+        let out = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[panic_ev, wdt_ev],
+            blackbox_frames: &[],
+            prev_boot_id: Some("boot-1"),
+            current_boot_id: "boot-2",
+            boot_changed: true,
+        });
+
+        assert_eq!(out.verdict.priority, VerdictPriority::P3);
+        assert_eq!(out.verdict.category, RebootCategory::KernelPanic);
+        assert_eq!(out.verdict.confidence, Confidence::High);
+    }
+
+    #[test]
+    fn p4_silent_hard_reset_computes_10s_3s_and_5m_stats() {
+        // 3 frames from previous boot + 1 frame from current boot (must be ignored!)
+        let mut f_old_5m = make_frame(1, "boot-old", 10);
+        f_old_5m.set_edac_ce_total(Some(2));
+        f_old_5m.set_pcie_aer_total(Some(1));
+
+        let mut f_10s = make_frame(2, "boot-old", 95);
+        f_10s.set_pkg_power_mw(Some(150_000));
+        f_10s.set_psu_input_mw(Some(420_000));
+        f_10s.set_cpu_temp_max_mc(Some(72_000));
+        f_10s.set_dimm_temp_max_mc(Some(48_500));
+        f_10s.set_vrm_temp_max_mc(Some(66_000));
+        f_10s.set_core_mhz_max(Some(4600));
+        f_10s.set_vcore_mv(Some(1180));
+        f_10s.set_cpu_busy_bp(Some(2000)); // 20.0%
+
+        let mut f_3s_a = make_frame(3, "boot-old", 98);
+        f_3s_a.set_pkg_power_mw(Some(180_000));
+        f_3s_a.set_cpu_busy_bp(Some(3500)); // 35.0%
+        f_3s_a.set_vcore_mv(Some(1120));
+
+        let mut f_3s_b = make_frame(4, "boot-old", 100);
+        f_3s_b.set_pkg_power_mw(Some(330_000));
+        f_3s_b.set_psu_input_mw(Some(680_000));
+        f_3s_b.set_cpu_temp_max_mc(Some(81_250));
+        f_3s_b.set_core_mhz_max(Some(5100));
+        f_3s_b.set_vcore_mv(Some(1090));
+        f_3s_b.set_cpu_busy_bp(Some(9250)); // 92.5%
+        f_3s_b.set_edac_ce_total(Some(7));
+        f_3s_b.set_pcie_aer_total(Some(4));
+
+        // Frame from new boot should NOT pollute old boot stats
+        let mut f_curr = make_frame(5, "boot-new", 5);
+        f_curr.set_pkg_power_mw(Some(999_000));
+
+        let soft_ev = FaultEvent::new(
+            "edac-ce-1",
+            Subsystem::MemoryEdac,
+            Severity::Warning,
+            "EDAC_CE_STORM",
+            "EDAC CE storm on DIMM_A1",
+        );
+
+        let out = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[soft_ev],
+            blackbox_frames: &[f_old_5m, f_10s, f_3s_a, f_3s_b, f_curr],
+            prev_boot_id: Some("boot-old"),
+            current_boot_id: "boot-new",
+            boot_changed: true,
+        });
+
+        assert_eq!(out.verdict.priority, VerdictPriority::P4);
+        assert_eq!(out.verdict.category, RebootCategory::SilentHardReset);
+        assert_eq!(out.verdict.confidence, Confidence::Low);
+
+        let stats = out.silent_reset_summary.expect("P4 summary required");
+        assert_eq!(stats.window_frames_10s, 3);
+        assert_eq!(stats.peak_pkg_power_w, Some(330.0));
+        assert_eq!(stats.peak_psu_input_w, Some(680.0));
+        assert_eq!(stats.peak_cpu_temp_c, Some(81.25));
+        assert_eq!(stats.peak_dimm_temp_c, Some(48.5));
+        assert_eq!(stats.peak_vrm_temp_c, Some(66.0));
+        assert_eq!(stats.peak_core_mhz, Some(5100));
+        assert_eq!(stats.min_vcore_mv, Some(1090));
+        assert_eq!(stats.delta_pkg_power_w, Some(150.0)); // 330 - 180
+        assert_eq!(stats.delta_cpu_busy_pct, Some(57.5)); // 92.5 - 35.0
+        assert!(stats
+            .precursor_soft_errors_5m
+            .iter()
+            .any(|s| s.contains("blackbox_edac_ce_delta: +5")));
+        assert!(stats
+            .precursor_soft_errors_5m
+            .iter()
+            .any(|s| s.contains("blackbox_pcie_aer_delta: +3")));
+        assert!(stats
+            .precursor_soft_errors_5m
+            .iter()
+            .any(|s| s.contains("EDAC_CE_STORM")));
+    }
+
+    #[test]
+    fn runtime_fault_assigns_p2_or_p1_for_thermal() {
+        let pcie_ev = FaultEvent::new(
+            "pcie-fatal-1",
+            Subsystem::PcieAer,
+            Severity::Fatal,
+            "PCIE_AER_FATAL",
+            "Fatal AER",
+        );
+        let out_hw = classify_incident(&ClassificationInput {
+            kind: IncidentKind::RuntimeFault,
+            events: &[pcie_ev],
+            blackbox_frames: &[],
+            prev_boot_id: None,
+            current_boot_id: "boot-1",
+            boot_changed: false,
+        });
+        assert_eq!(out_hw.verdict.priority, VerdictPriority::P2);
+        assert_eq!(
+            out_hw.verdict.category,
+            RebootCategory::RuntimeHardwareFault
+        );
+        assert_eq!(out_hw.verdict.primary_evidence_ids, vec!["pcie-fatal-1"]);
+
+        let therm_ev = FaultEvent::new(
+            "therm-1",
+            Subsystem::ThermalPower,
+            Severity::Warning,
+            "KMSG_THERMAL_THROTTLE",
+            "Thermal throttle active",
+        );
+        let out_th = classify_incident(&ClassificationInput {
+            kind: IncidentKind::RuntimeFault,
+            events: &[therm_ev],
+            blackbox_frames: &[],
+            prev_boot_id: None,
+            current_boot_id: "boot-1",
+            boot_changed: false,
+        });
+        assert_eq!(out_th.verdict.priority, VerdictPriority::P1);
+        assert_eq!(
+            out_th.verdict.category,
+            RebootCategory::RuntimeHardwareFault
+        );
+        assert_eq!(out_th.verdict.primary_evidence_ids, vec!["therm-1"]);
+    }
+
+    #[test]
+    fn deasserted_ipmi_sel_is_ignored_and_power_on_via_ipmi_does_not_mask_p1() {
+        let mut deasserted_thermtrip = FaultEvent::new(
+            "ipmi-sel-0001",
+            Subsystem::BmcIpmi,
+            Severity::Info,
+            "IPMI_SEL_THERMTRIP",
+            "Processor Thermal Trip (deasserted)",
+        );
+        deasserted_thermtrip.details = json!({"is_deassert": true});
+
+        let power_on = FaultEvent::new(
+            "ipmi-chassis-power-on",
+            Subsystem::BmcIpmi,
+            Severity::Info,
+            "IPMI_CHASSIS_POWER_ON_VIA_IPMI",
+            "Chassis powered on via IPMI command",
+        );
+
+        let ac_fail = FaultEvent::new(
+            "ipmi-chassis-ac",
+            Subsystem::BmcIpmi,
+            Severity::Fatal,
+            "IPMI_CHASSIS_AC_FAILED",
+            "AC power failed",
+        );
+
+        let out = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[deasserted_thermtrip, power_on, ac_fail],
+            blackbox_frames: &[],
+            prev_boot_id: Some("boot-1"),
+            current_boot_id: "boot-2",
+            boot_changed: true,
+        });
+
+        assert_eq!(out.verdict.priority, VerdictPriority::P1);
+        assert_eq!(out.verdict.category, RebootCategory::PowerLoss);
+        assert!(out.verdict.conflicts.is_empty());
+        assert_eq!(out.verdict.primary_evidence_ids, vec!["ipmi-chassis-ac"]);
+    }
+
+    #[test]
+    fn p2_sync_flood_and_p4_unknown_when_no_boot_change_or_frames() {
+        let sync_flood = FaultEvent::new(
+            "chipset-1",
+            Subsystem::ChipsetReset,
+            Severity::Fatal,
+            "CHIPSET_SYNC_FLOOD",
+            "Chipset sync flood status asserted",
+        );
+        let out_sf = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[sync_flood],
+            blackbox_frames: &[],
+            prev_boot_id: Some("boot-1"),
+            current_boot_id: "boot-2",
+            boot_changed: true,
+        });
+        assert_eq!(out_sf.verdict.priority, VerdictPriority::P2);
+        assert_eq!(out_sf.verdict.category, RebootCategory::SyncFlood);
+
+        let out_unk = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[],
+            blackbox_frames: &[],
+            prev_boot_id: None,
+            current_boot_id: "boot-1",
+            boot_changed: false,
+        });
+        assert_eq!(out_unk.verdict.priority, VerdictPriority::P4);
+        assert_eq!(out_unk.verdict.category, RebootCategory::Unknown);
+        assert_eq!(out_unk.verdict.confidence, Confidence::Low);
+        assert!(out_unk.silent_reset_summary.is_none());
+    }
+
+    #[test]
+    fn extreme_i64_and_u64_timestamps_never_overflow() {
+        let mut ev_max = FaultEvent::new(
+            "edac-max",
+            Subsystem::MemoryEdac,
+            Severity::Warning,
+            "EDAC_MEM_CE",
+            "CE at i64::MAX",
+        );
+        ev_max.aligned_ts_s = Some(i64::MAX);
+
+        let mut ev_min = FaultEvent::new(
+            "edac-min",
+            Subsystem::MemoryEdac,
+            Severity::Warning,
+            "EDAC_MEM_CE",
+            "CE at i64::MIN",
+        );
+        ev_min.aligned_ts_s = Some(i64::MIN);
+
+        // No frames: ref_wall_s falls back to Some(i64::MAX). Must not overflow ref_s + 30.
+        let out_max = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[ev_max, ev_min.clone()],
+            blackbox_frames: &[],
+            prev_boot_id: Some("boot-1"),
+            current_boot_id: "boot-2",
+            boot_changed: true,
+        });
+        assert_eq!(out_max.verdict.priority, VerdictPriority::P4);
+        let summary_max = out_max.silent_reset_summary.expect("P4 summary");
+        assert!(summary_max
+            .precursor_soft_errors_5m
+            .iter()
+            .any(|s| s.contains("CE at i64::MAX")));
+        assert!(!summary_max
+            .precursor_soft_errors_5m
+            .iter()
+            .any(|s| s.contains("CE at i64::MIN")));
+
+        // Single event at i64::MIN: ref_wall_s == Some(i64::MIN).
+        let out_min = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[ev_min],
+            blackbox_frames: &[],
+            prev_boot_id: Some("boot-1"),
+            current_boot_id: "boot-2",
+            boot_changed: true,
+        });
+        assert_eq!(out_min.verdict.priority, VerdictPriority::P4);
+        let summary_min = out_min.silent_reset_summary.expect("P4 summary");
+        assert_eq!(summary_min.precursor_soft_errors_5m.len(), 1);
+
+        // Extreme frame wall_ns / mono_ns values.
+        let frame_extreme = IngestFrameV1::new_telemetry(1, "boot-1", u64::MAX, i64::MAX);
+        let out_frame = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[],
+            blackbox_frames: &[frame_extreme],
+            prev_boot_id: Some("boot-1"),
+            current_boot_id: "boot-2",
+            boot_changed: true,
+        });
+        assert_eq!(out_frame.verdict.priority, VerdictPriority::P4);
+        assert_eq!(
+            out_frame
+                .silent_reset_summary
+                .expect("P4 summary")
+                .window_frames_10s,
+            1
+        );
+    }
+}

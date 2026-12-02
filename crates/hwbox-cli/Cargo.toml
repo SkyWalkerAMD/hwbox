@@ -1,0 +1,23 @@
+[package]
+name = "hwbox-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "CLI, blackbox recorder, telemetry providers, and incident store for hwbox"
+
+[[bin]]
+name = "hwbox"
+path = "src/main.rs"
+
+[dependencies]
+hwbox-proto.workspace = true
+hwbox-decode.workspace = true
+hwbox-os.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+crc32fast.workspace = true
+flate2.workspace = true
+tar.workspace = true

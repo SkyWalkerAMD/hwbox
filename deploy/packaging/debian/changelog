@@ -1,0 +1,10 @@
+hwbox (0.1.0-1) unstable; urgency=medium
+
+  * Initial public release (v0.1.0):
+    - 4-crate read-only Rust workspace (hwbox-proto, hwbox-decode, hwbox-os, hwbox-cli).
+    - Canonical 256-byte hwbox-ingest-v1 binary telemetry frame and fixed-size ring buffer.
+    - 5-level telemetry cascade and drop-in exec-json provider support.
+    - P0-P4 reboot root-cause classifier, cross-subsystem correlation, and hwbox-api-v1.
+    - Hardened systemd unit files and Draft-07 JSON Schemas.
+
+ -- hwbox Maintainers <maintainers@example.invalid>  Wed, 02 Dec 2026 16:00:00 +0900

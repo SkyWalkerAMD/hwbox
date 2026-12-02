@@ -1,0 +1,39 @@
+# Example drop-in exec-json telemetry provider for hwbox.
+# Copy to /etc/hwbox/providers.d/90-custom-json.toml and set enabled = true.
+#
+# Security requirement: when require_root_owned = true (the default), hwbox
+# verifies before exec that command[0] (and baseline_command[0], if configured)
+# is an absolute path, is NOT a symlink, is a regular file owned by uid 0, and
+# is neither group- nor world-writable ((mode & 0o022) == 0).
+
+name = "custom-json-monitor"
+priority = 10
+enabled = false
+command = ["/usr/local/bin/example-monitor", "--json"]
+baseline_command = ["/usr/local/bin/example-monitor", "--info-json"]
+timeout_ms = 1500
+require_root_owned = true
+ok_pointer = "/ok"
+
+# RFC 6901 JSON Pointer mapping from provider stdout JSON to hwbox-ingest-v1 metrics.
+# Missing paths or JSON null values keep their presence_mask bit cleared (0);
+# hwbox never fabricates a zero reading for absent sensors.
+[map]
+pkg_power_w = "/metrics/cpu/package_power_w"
+dram_power_w = "/metrics/memory/dram_power_w"
+psu_input_w = "/metrics/psu/input_power_w"
+cpu_temp_max_c = "/metrics/cpu/max_temp_c"
+tjmax_c = "/metrics/cpu/tjmax_c"
+dimm_temp_max_c = "/metrics/memory/max_temp_c"
+vrm_temp_max_c = "/metrics/vrm/max_temp_c"
+core_mhz_avg = "/metrics/cpu/core_mhz_avg"
+core_mhz_max = "/metrics/cpu/core_mhz_max"
+vcore_v = "/metrics/cpu/vcore_v"
+uncore_mhz = "/metrics/cpu/uncore_mhz"
+mem_mts = "/metrics/memory/speed_mts"
+cpu_busy_pct = "/metrics/cpu/busy_pct"
+mem_used_pct = "/metrics/memory/used_pct"
+throttle_text = "/metrics/cpu/throttle_status"
+prochot_bool = "/metrics/cpu/prochot_active"
+psu_arrangement_kind = "/metrics/psu/redundancy_state"
+ppt_limit_w = "/metrics/cpu/ppt_limit_w"

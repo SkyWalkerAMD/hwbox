@@ -1,0 +1,586 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/SkyWalkerAMD/hwbox/schemas/report-v1.schema.json",
+  "title": "hwbox IncidentReport v1",
+  "description": "Self-contained Draft-07 JSON Schema for hwbox incident and reboot root-cause reports (report-v1).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "incident_id",
+    "kind",
+    "created_at_s",
+    "boot_id",
+    "prev_boot_id",
+    "host",
+    "verdict",
+    "bmc_clock",
+    "silent_reset_summary",
+    "baseline_snapshot",
+    "correlations",
+    "timeline",
+    "events",
+    "collectors_status"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "incident_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "kind": {
+      "$ref": "#/definitions/IncidentKind"
+    },
+    "created_at_s": {
+      "type": "integer"
+    },
+    "boot_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "prev_boot_id": {
+      "type": ["string", "null"]
+    },
+    "host": {
+      "$ref": "#/definitions/HostSummary"
+    },
+    "verdict": {
+      "$ref": "#/definitions/Verdict"
+    },
+    "bmc_clock": {
+      "$ref": "#/definitions/BmcClockInfo"
+    },
+    "silent_reset_summary": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/definitions/SilentResetSummary"
+        }
+      ]
+    },
+    "baseline_snapshot": {
+      "description": "Optional baseline telemetry snapshot captured from a drop-in provider baseline_command, or null."
+    },
+    "correlations": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/CorrelationGroup"
+      }
+    },
+    "timeline": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/TimelineEntry"
+      }
+    },
+    "events": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/FaultEvent"
+      }
+    },
+    "collectors_status": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/CollectorStatus"
+      }
+    }
+  },
+  "definitions": {
+    "IncidentKind": {
+      "type": "string",
+      "enum": [
+        "boot_collect",
+        "runtime_fault"
+      ]
+    },
+    "HostSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "hostname",
+        "kernel",
+        "arch",
+        "lockdown",
+        "secure_boot"
+      ],
+      "properties": {
+        "hostname": {
+          "type": "string"
+        },
+        "kernel": {
+          "type": "string"
+        },
+        "arch": {
+          "type": "string"
+        },
+        "lockdown": {
+          "type": "string"
+        },
+        "secure_boot": {
+          "type": ["boolean", "null"]
+        }
+      }
+    },
+    "VerdictPriority": {
+      "type": "string",
+      "enum": [
+        "P0",
+        "P1",
+        "P2",
+        "P3",
+        "P4"
+      ]
+    },
+    "RebootCategory": {
+      "type": "string",
+      "enum": [
+        "graceful_shutdown",
+        "remote_bmc_reset",
+        "power_loss",
+        "psu_failure",
+        "thermal_trip",
+        "vrm_protection",
+        "hw_mce_fatal",
+        "memory_ecc_ue",
+        "pcie_fatal",
+        "sync_flood",
+        "kernel_panic",
+        "watchdog_timeout",
+        "silent_hard_reset",
+        "runtime_hardware_fault",
+        "unknown"
+      ]
+    },
+    "Confidence": {
+      "type": "string",
+      "enum": [
+        "high",
+        "medium",
+        "low"
+      ]
+    },
+    "Verdict": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "priority",
+        "category",
+        "confidence",
+        "summary",
+        "primary_evidence_ids",
+        "secondary_evidence_ids",
+        "conflicts"
+      ],
+      "properties": {
+        "priority": {
+          "$ref": "#/definitions/VerdictPriority"
+        },
+        "category": {
+          "$ref": "#/definitions/RebootCategory"
+        },
+        "confidence": {
+          "$ref": "#/definitions/Confidence"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "primary_evidence_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "secondary_evidence_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "conflicts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "BmcClockInfo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "bmc_present",
+        "bmc_clock_valid",
+        "delta_s",
+        "host_sample_s",
+        "bmc_sample_s"
+      ],
+      "properties": {
+        "bmc_present": {
+          "type": "boolean"
+        },
+        "bmc_clock_valid": {
+          "type": "boolean"
+        },
+        "delta_s": {
+          "type": ["integer", "null"]
+        },
+        "host_sample_s": {
+          "type": ["integer", "null"]
+        },
+        "bmc_sample_s": {
+          "type": ["integer", "null"]
+        }
+      }
+    },
+    "SilentResetSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "window_frames_10s",
+        "peak_pkg_power_w",
+        "peak_psu_input_w",
+        "peak_cpu_temp_c",
+        "peak_dimm_temp_c",
+        "peak_vrm_temp_c",
+        "peak_core_mhz",
+        "min_vcore_mv",
+        "throttle_flags_seen",
+        "delta_pkg_power_w",
+        "delta_cpu_busy_pct",
+        "precursor_soft_errors_5m"
+      ],
+      "properties": {
+        "window_frames_10s": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "peak_pkg_power_w": {
+          "type": ["number", "null"]
+        },
+        "peak_psu_input_w": {
+          "type": ["number", "null"]
+        },
+        "peak_cpu_temp_c": {
+          "type": ["number", "null"]
+        },
+        "peak_dimm_temp_c": {
+          "type": ["number", "null"]
+        },
+        "peak_vrm_temp_c": {
+          "type": ["number", "null"]
+        },
+        "peak_core_mhz": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295
+            }
+          ]
+        },
+        "min_vcore_mv": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295
+            }
+          ]
+        },
+        "throttle_flags_seen": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "delta_pkg_power_w": {
+          "type": ["number", "null"]
+        },
+        "delta_cpu_busy_pct": {
+          "type": ["number", "null"]
+        },
+        "precursor_soft_errors_5m": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "Subsystem": {
+      "type": "string",
+      "enum": [
+        "cpu_mca",
+        "memory_edac",
+        "pcie_aer",
+        "storage_nvme",
+        "storage_block",
+        "bmc_ipmi",
+        "acpi_cper",
+        "kernel_crash",
+        "watchdog",
+        "chipset_reset",
+        "thermal_power",
+        "os_shutdown"
+      ]
+    },
+    "Severity": {
+      "type": "string",
+      "enum": [
+        "info",
+        "warning",
+        "error",
+        "fatal"
+      ]
+    },
+    "CorrelationKey": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "value"],
+          "properties": {
+            "kind": {
+              "const": "pcie_bdf"
+            },
+            "value": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "value"],
+          "properties": {
+            "kind": {
+              "const": "smbios_handle"
+            },
+            "value": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 65535
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "value"],
+          "properties": {
+            "kind": {
+              "const": "dimm_locator"
+            },
+            "value": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "value"],
+          "properties": {
+            "kind": {
+              "const": "cpu_socket"
+            },
+            "value": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "value"],
+          "properties": {
+            "kind": {
+              "const": "boot_id"
+            },
+            "value": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      ]
+    },
+    "CorrelationGroup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "key",
+        "subsystems",
+        "event_ids",
+        "summary"
+      ],
+      "properties": {
+        "key": {
+          "$ref": "#/definitions/CorrelationKey"
+        },
+        "subsystems": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Subsystem"
+          }
+        },
+        "event_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "summary": {
+          "type": "string"
+        }
+      }
+    },
+    "TimelineEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "aligned_ts_s",
+        "source",
+        "subsystem",
+        "severity",
+        "event_id",
+        "summary"
+      ],
+      "properties": {
+        "aligned_ts_s": {
+          "type": ["integer", "null"]
+        },
+        "source": {
+          "type": "string"
+        },
+        "subsystem": {
+          "$ref": "#/definitions/Subsystem"
+        },
+        "severity": {
+          "$ref": "#/definitions/Severity"
+        },
+        "event_id": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        }
+      }
+    },
+    "FaultEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "event_id",
+        "timestamp_ns",
+        "aligned_ts_s",
+        "clock_delta_s",
+        "subsystem",
+        "severity",
+        "code",
+        "summary",
+        "correlation_keys",
+        "details",
+        "raw_hex"
+      ],
+      "properties": {
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        },
+        "event_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "timestamp_ns": {
+          "type": ["integer", "null"]
+        },
+        "aligned_ts_s": {
+          "type": ["integer", "null"]
+        },
+        "clock_delta_s": {
+          "type": ["integer", "null"]
+        },
+        "subsystem": {
+          "$ref": "#/definitions/Subsystem"
+        },
+        "severity": {
+          "$ref": "#/definitions/Severity"
+        },
+        "code": {
+          "type": "string",
+          "minLength": 1
+        },
+        "summary": {
+          "type": "string"
+        },
+        "correlation_keys": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/CorrelationKey"
+          }
+        },
+        "details": {
+          "description": "Structured subsystem-specific forensic payload."
+        },
+        "raw_hex": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^[0-9a-fA-F]*$"
+            }
+          ]
+        }
+      }
+    },
+    "CollectorState": {
+      "type": "string",
+      "enum": [
+        "ok",
+        "skipped",
+        "degraded",
+        "unavailable"
+      ]
+    },
+    "CollectorStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "status",
+        "detail"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "$ref": "#/definitions/CollectorState"
+        },
+        "detail": {
+          "type": ["string", "null"]
+        }
+      }
+    }
+  }
+}

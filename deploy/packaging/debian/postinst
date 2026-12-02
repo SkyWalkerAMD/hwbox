@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+
+case "${1:-}" in
+    configure)
+        install -d -m 0755 /var/lib/hwbox
+        install -d -m 0755 /run/hwbox
+        install -d -m 0755 /etc/hwbox/providers.d
+        if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+        fi
+        ;;
+    abort-upgrade|abort-remove|abort-deconfigure)
+        ;;
+    *)
+        echo "postinst called with unknown argument '${1:-}'" >&2
+        exit 1
+        ;;
+esac
+
+exit 0

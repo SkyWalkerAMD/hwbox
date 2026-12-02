@@ -1,0 +1,132 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/SkyWalkerAMD/hwbox/schemas/hwbox-api-v1.schema.json",
+  "title": "hwbox API Envelope v1",
+  "description": "Strict Draft-07 JSON Schema for the single-line hwbox-api-v1 machine-readable response envelope.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "api",
+    "action",
+    "ok",
+    "product",
+    "product_version",
+    "request_id",
+    "mode"
+  ],
+  "properties": {
+    "api": {
+      "type": "integer",
+      "const": 1
+    },
+    "action": {
+      "type": "string",
+      "minLength": 1
+    },
+    "ok": {
+      "type": "boolean"
+    },
+    "product": {
+      "type": "string",
+      "const": "hwbox"
+    },
+    "product_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "request_id": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,64}$"
+        }
+      ]
+    },
+    "mode": {
+      "type": "string",
+      "enum": [
+        "ro",
+        "rw"
+      ]
+    },
+    "data": {
+      "description": "Action-specific response payload; required when ok is true and forbidden when ok is false."
+    },
+    "error": {
+      "$ref": "#/definitions/ApiError"
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "ok": {
+          "const": true
+        }
+      },
+      "required": ["data"],
+      "not": {
+        "required": ["error"]
+      }
+    },
+    {
+      "properties": {
+        "ok": {
+          "const": false
+        }
+      },
+      "required": ["error"],
+      "not": {
+        "required": ["data"]
+      }
+    }
+  ],
+  "definitions": {
+    "ApiErrorCode": {
+      "type": "string",
+      "enum": [
+        "usage",
+        "unsupported_api_version",
+        "not_found",
+        "not_ready",
+        "permission_denied",
+        "internal"
+      ]
+    },
+    "ApiError": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "reason",
+        "changed",
+        "product_exit",
+        "message",
+        "details"
+      ],
+      "properties": {
+        "code": {
+          "$ref": "#/definitions/ApiErrorCode"
+        },
+        "reason": {
+          "type": ["string", "null"]
+        },
+        "changed": {
+          "type": "string",
+          "const": "no"
+        },
+        "product_exit": {
+          "type": "null"
+        },
+        "message": {
+          "type": "string"
+        },
+        "details": {
+          "type": "object"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,45 @@
+# Changelog
+
+All notable changes to `hwbox` are documented in this file.
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
+
+## [0.1.0] - 2026-12-02
+
+Initial public release of `hwbox`, a read-only Linux hardware fault blackbox and reboot root-cause analyzer.
+
+### Architecture & Workspace
+- Established a 4-crate synchronous Rust workspace (`hwbox-proto`, `hwbox-decode`, `hwbox-os`, `hwbox-cli`) targeting Rust 1.82+ with `x86_64-unknown-linux-musl` static release builds (`lto = "fat"`, `codegen-units = 1`, `strip = true`, `panic = "abort"`).
+- Enforced `#![forbid(unsafe_code)]` at the crate root of `hwbox-proto`, `hwbox-decode`, and `hwbox-cli`; isolated all Linux `ioctl` and signal-handling FFI inside `hwbox-os` with mandatory `// SAFETY:` proofs and zero `std::mem::transmute`.
+- Kept zero async runtime (`tokio`/`async-std`) and zero SQLite/C-library dependencies.
+
+### Wire Protocol & Schemas (`hwbox-proto`, `schemas/`)
+- Defined the canonical 256-byte little-endian `hwbox-ingest-v1` telemetry, marker, and fault-pulse frame (`IngestFrameV1` and C11 header `schemas/ingest-v1.h`) with zero implicit padding, 20-bit `presence_mask` non-fabrication semantics, 64-bit FNV-1a `boot_id_hash`, and IEEE CRC32 integrity verification.
+- Defined unified `FaultEvent` (`event-v1`), `IncidentReport` (`report-v1`), and `ApiEnvelope` (`hwbox-api-v1`) schemas with pure-Rust FIPS 180-4 SHA-256 and ASCII control-character sanitization (`0x00..=0x1F`, `0x7F` -> `\u{FFFD}`).
+- Published self-contained Draft-07 JSON Schemas (`schemas/event-v1.schema.json`, `schemas/report-v1.schema.json`, `schemas/hwbox-api-v1.schema.json`) and cross-language verification tests (`tests/c_layout_check.c`, `tests/validate_schemas.py`).
+
+### Safe Hardware Decoders (`hwbox-decode`)
+- Implemented bounds-checked, panic-free binary and log decoders:
+  - **SMBIOS DMI** (Type 17 memory devices & Type 38 IPMI device info) with strict cursor advancement and 4096-structure loop protection.
+  - **IPMI** responses (`GetDeviceId`, `GetChassisStatus`, `GetSystemRestartCause`, `GetSelInfo`, `GetSelTime`, `GetSelEntry`) with Host-BMC clock validity threshold (`0x2000_0000`) and offset alignment.
+  - **ACPI BERT & CPER** status blocks strictly aligned with UEFI 2.10 / Linux `include/linux/cper.h` packed layouts (IA32/X64 Processor, Platform Memory `A5BC1114` `card_handle@76..78` & `module_handle@78..80`, Platform Memory 2 `61EC04FC` `card_handle@88..92` & `module_handle@92..96` `u32` bit 19, PCIe `D995E954` packed `seg@33..35`, `bus@35`, `aer_uncor_status@116..120`, `aer_cor_status@128..132`, Processor Generic, Firmware Error) with graceful degradation when `data/BERT` is unavailable.
+  - **pstore** (`erst-*`, `dmesg-*`, `console-*`, including zlib-compressed `*.enc.z`) and **`wtmp`** binary shutdown/reboot records.
+  - **EDAC** DIMM/csrow monitors with 5-minute monotonic CE storm detection and SMBIOS handle/locator cross-mapping.
+  - **PCIe AER** monitors with 60-second correctable burst windows, link width degradation detection, and ASPM idle speed-downshift filtering.
+  - **NVMe** Identify ELPE, SMART/Health log, 64-byte Error Log entries, and block `ioerr_cnt`.
+  - **Watchdog** `bootstatus` bitmask decoding, **`/dev/kmsg` / `journald`** fault & shutdown pattern parsing, and **`turbostat`** dynamic header parsing.
+- Implemented cross-subsystem correlation (`timeline.rs`) merging PCIe BDF, SMBIOS Handle, and DIMM Locator keys, plus the deterministic **P0–P4** root-cause classifier (`classifier.rs`) with conflict reporting and `SilentResetSummary` generation.
+
+### Isolated OS & Read-Only Safety Layer (`hwbox-os`)
+- Implemented `RealSysfs` with `HWBOX_SYSFS_ROOT` hermetic override, `..` traversal rejection, `O_CLOEXEC | O_NOFOLLOW` reads, and a strict 4 MiB per-file read cap.
+- Implemented atomic file persistence (`write_file_atomic`) and strict drop-in executable verification (`verify_trusted_executable`: absolute path, non-symlink, regular file, root UID 0, non-group/world-writable `0o022`).
+- Implemented read-only Linux `ipmi_ioctl` (mandatory `IPMICTL_SET_GETS_EVENTS_CMD(0)`, 6-command NetFn/Cmd whitelist, 2s per-command / 15s session deadline) and `nvme_ioctl` (`O_RDONLY | O_CLOEXEC`, mandatory `RAE=1` on `Get Log Page`, 72-byte `NvmeAdminCmd` ABI check).
+- Implemented non-blocking `/dev/kmsg` reading with `EPIPE` overrun recovery, SHA-256 deduplicated `pstore` salvage, and Kernel Lockdown-aware (`[integrity]` / `[confidentiality]`) chipset reset probing with zero `/dev/mem` or `/dev/port` access.
+
+### Blackbox Ring, Telemetry Cascade & CLI (`hwbox-cli`)
+- Implemented fixed-size pre-allocated `blackbox.ring` (8 MiB default, torn-slot tolerant via CRC32, monotonic `seq` recovery) and non-blocking UDP mirror + multi-host `hwbox receiver`.
+- Implemented the 5-level telemetry cascade (`ingest.sock` -> drop-in `exec-json` -> `turbostat` -> `sensors -j` supplement -> native Linux sysfs/RAPL/hwmon/procfs) with `baseline_command` snapshots and `ok_pointer` degraded fallback.
+- Implemented all 8 CLI subcommands (`doctor`, `collect`, `watch`, `analyze`, `events`, `bundle` with `--redact`, `receiver`, `api`), FIFO incident retention quota (default 50), and strict 0-stderr single-line `hwbox-api-v1` routing.
+
+### Deployment, Packaging & CI
+- Added hardened systemd units (`deploy/hwbox-collect.service`, `deploy/hwbox-watch.service`), commented example configs (`deploy/hwbox.toml.example`, `deploy/providers.d.example/90-custom-json.toml.example`), RPM spec, Debian packaging, POSIX/bash install & uninstall scripts.
+- Added pure-ASCII PowerShell 5.1/7 compatible `release.ps1`, clean-room/safety gate `tests/audit_cleanroom.py`, and GitHub Actions CI/Release workflow (`.github/workflows/ci.yml`) including CentOS 7.9 static musl smoke tests.

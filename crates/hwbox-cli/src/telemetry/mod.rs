@@ -1,0 +1,724 @@
+//! 5-level telemetry auto-discovery and graceful fallback state machine.
+
+pub mod dropin_exec;
+pub mod ingest;
+pub mod native_linux;
+pub mod sensors_proc;
+pub mod turbostat_proc;
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use hwbox_os::fs_atomic::verify_trusted_executable;
+use hwbox_os::{Clock, SysfsAccess};
+use hwbox_proto::ingest::{
+    IngestFrameV1, PRESENCE_CPU_TEMP, PRESENCE_DIMM_TEMP, PRESENCE_VRM_TEMP, PROVIDER_EXEC_JSON,
+    PROVIDER_INGEST, PROVIDER_NATIVE, PROVIDER_SENSORS, PROVIDER_STATE_FALLBACK, PROVIDER_STATE_OK,
+    PROVIDER_TURBOSTAT, PROVIDER_UNKNOWN,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::config::{load_dropin_providers, DropinProviderConfig, HwboxConfig};
+use crate::telemetry::dropin_exec::{
+    apply_json_map_to_frame, execute_dropin, run_baseline_command,
+};
+use crate::telemetry::ingest::{apply_ingest_metrics, IngestPollResult, IngestReceiver};
+use crate::telemetry::native_linux::NativeLinuxProvider;
+use crate::telemetry::sensors_proc::{apply_sensors_overlay_to_frame, SensorsProvider};
+use crate::telemetry::turbostat_proc::{apply_turbostat_sample_to_frame, TurbostatProvider};
+
+/// Human- and machine-readable provider discovery status for `hwbox doctor`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderStatusInfo {
+    pub name: String,
+    pub kind: u8,
+    pub available: bool,
+    pub active: bool,
+    pub detail: String,
+}
+
+/// 5-level priority cascade telemetry orchestrator:
+/// 1. `PROVIDER_INGEST` (`ingest.sock` Unix Datagram with `stale_timeout_ms`)
+/// 2. `PROVIDER_EXEC_JSON` (trusted `providers.d/*.toml` drop-ins)
+/// 3. `PROVIDER_TURBOSTAT` (resident `turbostat --Summary --quiet`)
+/// 4. `PROVIDER_SENSORS` (`sensors -j` non-overwriting supplement)
+/// 5. `PROVIDER_NATIVE` (pure-Rust sysfs hwmon/powercap/cpufreq/procfs)
+pub struct TelemetryManager {
+    clock: Arc<dyn Clock>,
+    ingest: IngestReceiver,
+    dropins: Vec<DropinProviderConfig>,
+    dropin_last_detail: BTreeMap<String, String>,
+    turbostat: TurbostatProvider,
+    sensors: SensorsProvider,
+    native: NativeLinuxProvider,
+    last_active_kind: u8,
+    last_active_dropin: Option<String>,
+    sensors_supplemented_last: bool,
+}
+
+impl TelemetryManager {
+    /// Construct a `TelemetryManager` that binds `<run_dir>/ingest.sock` (for `hwbox watch`),
+    /// discovering enabled drop-ins from `cfg.providers_dirs`.
+    pub fn new(cfg: &HwboxConfig, clock: Arc<dyn Clock>) -> Self {
+        let dropins = load_dropin_providers(&cfg.providers_dirs);
+        Self::with_dropins(cfg, dropins, clock)
+    }
+
+    /// Construct a non-binding read-only `TelemetryManager` (for `hwbox doctor` and
+    /// `hwbox collect`) that NEVER unlinks, binds, or deletes `<run_dir>/ingest.sock`.
+    #[allow(dead_code)]
+    pub fn new_readonly(cfg: &HwboxConfig, clock: Arc<dyn Clock>) -> Self {
+        let dropins = load_dropin_providers(&cfg.providers_dirs);
+        Self::with_dropins_readonly(cfg, dropins, clock)
+    }
+
+    /// Construct a `TelemetryManager` with an explicit list of drop-in provider configs
+    /// (binding `<run_dir>/ingest.sock` on Unix).
+    pub fn with_dropins(
+        cfg: &HwboxConfig,
+        dropins: Vec<DropinProviderConfig>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self::build(
+            cfg,
+            dropins,
+            clock,
+            IngestReceiver::new(&cfg.run_dir, cfg.ingest_stale_timeout_ms),
+        )
+    }
+
+    /// Construct a non-binding read-only `TelemetryManager` with an explicit list of
+    /// drop-in provider configs.
+    #[allow(dead_code)]
+    pub fn with_dropins_readonly(
+        cfg: &HwboxConfig,
+        dropins: Vec<DropinProviderConfig>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self::build(
+            cfg,
+            dropins,
+            clock,
+            IngestReceiver::new_readonly(&cfg.run_dir, cfg.ingest_stale_timeout_ms),
+        )
+    }
+
+    fn build(
+        cfg: &HwboxConfig,
+        dropins: Vec<DropinProviderConfig>,
+        clock: Arc<dyn Clock>,
+        ingest: IngestReceiver,
+    ) -> Self {
+        let mut enabled_dropins: Vec<DropinProviderConfig> =
+            dropins.into_iter().filter(|d| d.enabled).collect();
+        enabled_dropins.sort_by_key(|d| d.priority);
+
+        Self {
+            clock,
+            ingest,
+            dropins: enabled_dropins,
+            dropin_last_detail: BTreeMap::new(),
+            turbostat: TurbostatProvider::new(cfg.enable_turbostat, cfg.watch_interval_ms),
+            sensors: SensorsProvider::new(cfg.enable_sensors),
+            native: NativeLinuxProvider::new(),
+            last_active_kind: PROVIDER_UNKNOWN,
+            last_active_dropin: None,
+            sensors_supplemented_last: false,
+        }
+    }
+
+    /// Deterministically inject a Level 1 ingest frame stamped with `clock.now_monotonic_ms()`.
+    #[allow(dead_code)]
+    pub fn inject_ingest_frame(&mut self, frame: IngestFrameV1) {
+        let now_ms = self.clock.now_monotonic_ms();
+        self.ingest.inject_frame_for_test(frame, now_ms);
+    }
+
+    /// Report availability, active state, and diagnostic detail for all 5 provider levels.
+    pub fn discover_status(&self) -> Vec<ProviderStatusInfo> {
+        let mut out = Vec::new();
+
+        // Level 1: Ingest
+        let ingest_detail = if self.ingest.is_fresh(self.clock.as_ref()) {
+            format!(
+                "fresh frame cached ({})",
+                self.ingest.socket_path().display()
+            )
+        } else if self.ingest.is_stale(self.clock.as_ref()) {
+            format!(
+                "stale (no frame within timeout; {})",
+                self.ingest.socket_path().display()
+            )
+        } else {
+            self.ingest.bind_detail()
+        };
+        out.push(ProviderStatusInfo {
+            name: "ingest".to_string(),
+            kind: PROVIDER_INGEST,
+            available: self.ingest.is_socket_available() || self.ingest.ever_received(),
+            active: self.last_active_kind == PROVIDER_INGEST,
+            detail: ingest_detail,
+        });
+
+        // Level 2: Exec-JSON drop-ins
+        if self.dropins.is_empty() {
+            out.push(ProviderStatusInfo {
+                name: "exec-json".to_string(),
+                kind: PROVIDER_EXEC_JSON,
+                available: false,
+                active: false,
+                detail: "no enabled drop-in providers configured".to_string(),
+            });
+        } else {
+            for cfg in &self.dropins {
+                let (trusted, trust_detail) = if cfg.command.is_empty() {
+                    (false, "empty command".to_string())
+                } else {
+                    match verify_trusted_executable(
+                        Path::new(&cfg.command[0]),
+                        cfg.require_root_owned,
+                    ) {
+                        Ok(()) => (true, format!("trusted executable {}", cfg.command[0])),
+                        Err(e) => (false, format!("security check failed: {e}")),
+                    }
+                };
+                let detail = self
+                    .dropin_last_detail
+                    .get(&cfg.name)
+                    .cloned()
+                    .unwrap_or(trust_detail);
+                out.push(ProviderStatusInfo {
+                    name: format!("exec-json:{}", cfg.name),
+                    kind: PROVIDER_EXEC_JSON,
+                    available: trusted,
+                    active: self.last_active_kind == PROVIDER_EXEC_JSON
+                        && self.last_active_dropin.as_deref() == Some(cfg.name.as_str()),
+                    detail,
+                });
+            }
+        }
+
+        // Level 3: Turbostat
+        out.push(ProviderStatusInfo {
+            name: "turbostat".to_string(),
+            kind: PROVIDER_TURBOSTAT,
+            available: self.turbostat.is_available(),
+            active: self.last_active_kind == PROVIDER_TURBOSTAT,
+            detail: self.turbostat.detail().to_string(),
+        });
+
+        // Level 4: Sensors supplement
+        out.push(ProviderStatusInfo {
+            name: "sensors".to_string(),
+            kind: PROVIDER_SENSORS,
+            available: self.sensors.is_available(),
+            active: self.last_active_kind == PROVIDER_SENSORS || self.sensors_supplemented_last,
+            detail: self.sensors.detail().to_string(),
+        });
+
+        // Level 5: Native Linux sysfs
+        out.push(ProviderStatusInfo {
+            name: "native-linux".to_string(),
+            kind: PROVIDER_NATIVE,
+            available: true,
+            active: self.last_active_kind == PROVIDER_NATIVE,
+            detail: "pure-rust sysfs hwmon/powercap/cpufreq/procfs".to_string(),
+        });
+
+        out
+    }
+
+    /// Execute the 5-level priority cascade to populate `frame`, setting `provider_kind`
+    /// and `provider_state` accurately (marking `PROVIDER_STATE_FALLBACK` whenever any
+    /// higher-priority active/configured provider failed, degraded, or went stale).
+    /// Returns the winning `provider_kind`.
+    pub fn sample_into_frame(&mut self, frame: &mut IngestFrameV1, sysfs: &dyn SysfsAccess) -> u8 {
+        self.sensors_supplemented_last = false;
+        let mut higher_failed_or_stale = false;
+
+        // Level 1: Unix Datagram Ingest
+        match self.ingest.poll(self.clock.as_ref()) {
+            IngestPollResult::Fresh(src) => {
+                apply_ingest_metrics(&src, frame);
+                frame.provider_kind = PROVIDER_INGEST;
+                frame.provider_state = PROVIDER_STATE_OK;
+                self.last_active_kind = PROVIDER_INGEST;
+                self.last_active_dropin = None;
+                return PROVIDER_INGEST;
+            }
+            IngestPollResult::Stale => {
+                higher_failed_or_stale = true;
+            }
+            IngestPollResult::Inactive => {}
+        }
+
+        // Level 2: Drop-in `exec-json` providers in priority order
+        for idx in 0..self.dropins.len() {
+            let cfg = self.dropins[idx].clone();
+            match execute_dropin(&cfg, self.clock.as_ref()) {
+                Ok(val) => {
+                    let populated = apply_json_map_to_frame(&val, &cfg.map, frame);
+                    if populated > 0 {
+                        self.dropin_last_detail
+                            .insert(cfg.name.clone(), format!("ok ({populated} fields)"));
+
+                        // Supplement missing thermal fields via sensors if available & needed,
+                        // and missing sysfs metrics via pure-Rust native reader (never overwriting).
+                        let missing_thermal = !frame.has_presence(PRESENCE_VRM_TEMP)
+                            || !frame.has_presence(PRESENCE_DIMM_TEMP)
+                            || !frame.has_presence(PRESENCE_CPU_TEMP);
+                        if missing_thermal && self.sensors.is_available() {
+                            if let Some(overlay) = self.sensors.sample(self.clock.as_ref()) {
+                                if apply_sensors_overlay_to_frame(&overlay, frame) > 0 {
+                                    self.sensors_supplemented_last = true;
+                                }
+                            }
+                        }
+                        let _ = self
+                            .native
+                            .sample_into_frame(frame, sysfs, self.clock.as_ref());
+
+                        frame.provider_kind = PROVIDER_EXEC_JSON;
+                        frame.provider_state = if higher_failed_or_stale {
+                            PROVIDER_STATE_FALLBACK
+                        } else {
+                            PROVIDER_STATE_OK
+                        };
+                        self.last_active_kind = PROVIDER_EXEC_JSON;
+                        self.last_active_dropin = Some(cfg.name);
+                        return PROVIDER_EXEC_JSON;
+                    } else {
+                        self.dropin_last_detail.insert(
+                            cfg.name,
+                            "degraded: JSON payload populated 0 mapped fields".to_string(),
+                        );
+                        higher_failed_or_stale = true;
+                    }
+                }
+                Err(err) => {
+                    self.dropin_last_detail
+                        .insert(cfg.name, format!("degraded: {err}"));
+                    higher_failed_or_stale = true;
+                }
+            }
+        }
+
+        // Level 3: Resident `turbostat` subprocess
+        if let Some(sample) = self.turbostat.poll(self.clock.as_ref()) {
+            let populated = apply_turbostat_sample_to_frame(&sample, frame);
+            if populated > 0 {
+                if self.sensors.is_available() {
+                    if let Some(overlay) = self.sensors.sample(self.clock.as_ref()) {
+                        if apply_sensors_overlay_to_frame(&overlay, frame) > 0 {
+                            self.sensors_supplemented_last = true;
+                        }
+                    }
+                }
+                let _ = self
+                    .native
+                    .sample_into_frame(frame, sysfs, self.clock.as_ref());
+
+                frame.provider_kind = PROVIDER_TURBOSTAT;
+                frame.provider_state = if higher_failed_or_stale {
+                    PROVIDER_STATE_FALLBACK
+                } else {
+                    PROVIDER_STATE_OK
+                };
+                self.last_active_kind = PROVIDER_TURBOSTAT;
+                self.last_active_dropin = None;
+                return PROVIDER_TURBOSTAT;
+            }
+        } else if self.turbostat.had_runtime_failure() {
+            higher_failed_or_stale = true;
+        }
+
+        // Level 4 (Sensors supplement) + Level 5 (Native Linux sysfs)
+        let sensors_count = if self.sensors.is_available() {
+            if let Some(overlay) = self.sensors.sample(self.clock.as_ref()) {
+                let n = apply_sensors_overlay_to_frame(&overlay, frame);
+                if n > 0 {
+                    self.sensors_supplemented_last = true;
+                }
+                n
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+
+        let native_count = self
+            .native
+            .sample_into_frame(frame, sysfs, self.clock.as_ref());
+
+        let winner = if native_count == 0 && sensors_count > 0 {
+            PROVIDER_SENSORS
+        } else {
+            PROVIDER_NATIVE
+        };
+
+        frame.provider_kind = winner;
+        frame.provider_state = if higher_failed_or_stale {
+            PROVIDER_STATE_FALLBACK
+        } else {
+            PROVIDER_STATE_OK
+        };
+        self.last_active_kind = winner;
+        self.last_active_dropin = None;
+        winner
+    }
+
+    /// Run the first enabled drop-in provider's `baseline_command` (if configured and trusted).
+    pub fn collect_baseline_snapshot(&self) -> Option<Value> {
+        for cfg in &self.dropins {
+            if cfg.baseline_command.is_some() {
+                if let Some(val) = run_baseline_command(cfg, self.clock.as_ref()) {
+                    return Some(val);
+                }
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DropinFieldMap;
+    use hwbox_os::{MockClock, OsError};
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    #[derive(Default)]
+    struct TestSysfs {
+        files: BTreeMap<String, String>,
+    }
+
+    impl TestSysfs {
+        fn set(&mut self, path: &str, content: impl Into<String>) {
+            self.files
+                .insert(path.trim_start_matches('/').to_string(), content.into());
+        }
+    }
+
+    impl SysfsAccess for TestSysfs {
+        fn read_to_string(&self, rel_path: &str) -> Result<String, OsError> {
+            let key = rel_path.trim_start_matches('/');
+            self.files
+                .get(key)
+                .cloned()
+                .ok_or_else(|| OsError::NotFound(key.to_string()))
+        }
+
+        fn read_bytes(&self, rel_path: &str) -> Result<Vec<u8>, OsError> {
+            self.read_to_string(rel_path).map(|s| s.into_bytes())
+        }
+
+        fn list_dir(&self, rel_path: &str) -> Result<Vec<String>, OsError> {
+            let prefix = rel_path.trim_matches('/');
+            let prefix_slash = if prefix.is_empty() {
+                String::new()
+            } else {
+                format!("{prefix}/")
+            };
+            let mut entries = BTreeSet::new();
+            for k in self.files.keys() {
+                if let Some(rest) = k.strip_prefix(&prefix_slash) {
+                    if let Some((first, _)) = rest.split_once('/') {
+                        entries.insert(first.to_string());
+                    } else if !rest.is_empty() {
+                        entries.insert(rest.to_string());
+                    }
+                }
+            }
+            if entries.is_empty() {
+                Err(OsError::NotFound(prefix.to_string()))
+            } else {
+                Ok(entries.into_iter().collect())
+            }
+        }
+
+        fn exists(&self, rel_path: &str) -> bool {
+            let key = rel_path.trim_start_matches('/');
+            self.files.contains_key(key)
+                || self.files.keys().any(|k| k.starts_with(&format!("{key}/")))
+        }
+
+        fn read_link(&self, rel_path: &str) -> Result<String, OsError> {
+            Err(OsError::NotFound(rel_path.to_string()))
+        }
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "hwbox-tm-test-{}-{}-{}",
+            std::process::id(),
+            tag,
+            id
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn print_file_cmd(file: &Path) -> Vec<String> {
+        #[cfg(windows)]
+        {
+            let sys_root =
+                std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+            let cmd = PathBuf::from(sys_root).join("System32").join("cmd.exe");
+            vec![
+                cmd.to_string_lossy().into_owned(),
+                "/C".to_string(),
+                "type".to_string(),
+                file.to_string_lossy().into_owned(),
+            ]
+        }
+        #[cfg(not(windows))]
+        {
+            let cat = fs::canonicalize("/bin/cat")
+                .or_else(|_| fs::canonicalize("/usr/bin/cat"))
+                .expect("locate cat");
+            vec![
+                cat.to_string_lossy().into_owned(),
+                file.to_string_lossy().into_owned(),
+            ]
+        }
+    }
+
+    fn test_cfg(run_dir: PathBuf) -> HwboxConfig {
+        HwboxConfig {
+            run_dir,
+            enable_turbostat: false,
+            enable_sensors: false,
+            ingest_stale_timeout_ms: 3000,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn ingest_stale_timeout_triggers_fallback_to_native_linux() {
+        let dir = temp_dir("ingest-fallback");
+        let clock = Arc::new(MockClock::from_secs(1_700_000_000, 10));
+        let cfg = test_cfg(dir.join("run"));
+        let mut tm = TelemetryManager::with_dropins(&cfg, Vec::new(), clock.clone());
+
+        let mut sysfs = TestSysfs::default();
+        sysfs.set("sys/class/hwmon/hwmon0/name", "coretemp\n");
+        sysfs.set("sys/class/hwmon/hwmon0/temp1_input", "72000\n");
+        sysfs.set(
+            "proc/meminfo",
+            "MemTotal: 100000 kB\nMemAvailable: 50000 kB\n",
+        );
+
+        // Inject fresh ingest frame
+        let mut injected = IngestFrameV1::new_telemetry(1, "boot-1", 10, 20);
+        injected.set_pkg_power_mw(Some(310_000));
+        injected.set_cpu_temp_max_mc(Some(88_000));
+        tm.inject_ingest_frame(injected);
+
+        let mut f1 = IngestFrameV1::new_telemetry(1, "boot-1", clock.now_monotonic_ns(), 0);
+        let kind1 = tm.sample_into_frame(&mut f1, &sysfs);
+        assert_eq!(kind1, PROVIDER_INGEST);
+        assert_eq!(f1.provider_kind, PROVIDER_INGEST);
+        assert_eq!(f1.provider_state, PROVIDER_STATE_OK);
+        assert_eq!(f1.pkg_power_mw_opt(), Some(310_000));
+        assert_eq!(f1.cpu_temp_max_mc_opt(), Some(88_000));
+
+        // Advance past stale_timeout_ms (3000ms) -> cascades to NativeLinux with FALLBACK state!
+        clock.advance_ms(3001);
+        let mut f2 = IngestFrameV1::new_telemetry(2, "boot-1", clock.now_monotonic_ns(), 0);
+        let kind2 = tm.sample_into_frame(&mut f2, &sysfs);
+        assert_eq!(kind2, PROVIDER_NATIVE);
+        assert_eq!(f2.provider_kind, PROVIDER_NATIVE);
+        assert_eq!(f2.provider_state, PROVIDER_STATE_FALLBACK);
+        assert_eq!(f2.cpu_temp_max_mc_opt(), Some(72_000));
+        assert_eq!(f2.mem_used_bp_opt(), Some(5000));
+        assert_eq!(f2.pkg_power_mw_opt(), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exec_json_security_reject_not_ok_partial_and_baseline_chain() {
+        let dir = temp_dir("exec-chain");
+        let clock = Arc::new(MockClock::from_secs(1_700_000_000, 50));
+        let cfg = test_cfg(dir.join("run"));
+
+        let not_ok_file = dir.join("not_ok.json");
+        fs::write(&not_ok_file, r#"{"ok":false,"pkg_w":999.0}"#).unwrap();
+
+        let partial_file = dir.join("partial.json");
+        fs::write(
+            &partial_file,
+            r#"{"ok":true,"pkg_w":275.5,"cpu_c":81.0,"dram_w":null}"#,
+        )
+        .unwrap();
+
+        let baseline_file = dir.join("baseline.json");
+        fs::write(
+            &baseline_file,
+            r#"{"bios_profile":"high-perf","node":"node-sim-01"}"#,
+        )
+        .unwrap();
+
+        // Priority 10: security-rejected relative path
+        let p_sec = DropinProviderConfig {
+            name: "bad-rel".into(),
+            priority: 10,
+            enabled: true,
+            command: vec!["relative/probe".into()],
+            require_root_owned: false,
+            ..Default::default()
+        };
+        // Priority 20: ok_pointer == false (degraded)
+        let p_not_ok = DropinProviderConfig {
+            name: "degraded-probe".into(),
+            priority: 20,
+            enabled: true,
+            command: print_file_cmd(&not_ok_file),
+            require_root_owned: false,
+            ok_pointer: Some("/ok".into()),
+            map: DropinFieldMap {
+                pkg_power_w: Some("/pkg_w".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // Priority 30: valid partial JSON + baseline command
+        let p_partial = DropinProviderConfig {
+            name: "good-partial".into(),
+            priority: 30,
+            enabled: true,
+            command: print_file_cmd(&partial_file),
+            baseline_command: Some(print_file_cmd(&baseline_file)),
+            require_root_owned: false,
+            ok_pointer: Some("/ok".into()),
+            map: DropinFieldMap {
+                pkg_power_w: Some("/pkg_w".into()),
+                cpu_temp_max_c: Some("/cpu_c".into()),
+                dram_power_w: Some("/dram_w".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut tm = TelemetryManager::with_dropins(
+            &cfg,
+            vec![p_partial.clone(), p_sec, p_not_ok],
+            clock.clone(),
+        );
+
+        let mut sysfs = TestSysfs::default();
+        sysfs.set(
+            "proc/meminfo",
+            "MemTotal: 100000 kB\nMemAvailable: 60000 kB\n",
+        );
+
+        let mut frame = IngestFrameV1::new_telemetry(1, "boot-exec", clock.now_monotonic_ns(), 0);
+        let kind = tm.sample_into_frame(&mut frame, &sysfs);
+        assert_eq!(kind, PROVIDER_EXEC_JSON);
+        // Earlier drop-ins failed -> PROVIDER_STATE_FALLBACK!
+        assert_eq!(frame.provider_state, PROVIDER_STATE_FALLBACK);
+        assert_eq!(frame.pkg_power_mw_opt(), Some(275_500));
+        assert_eq!(frame.cpu_temp_max_mc_opt(), Some(81_000));
+        assert_eq!(frame.dram_power_mw_opt(), None); // null stays absent!
+        assert_eq!(frame.mem_used_bp_opt(), Some(4000)); // supplemented from sysfs
+
+        // Baseline snapshot comes from trusted drop-in
+        let baseline = tm.collect_baseline_snapshot().expect("baseline snapshot");
+        assert_eq!(baseline["node"], "node-sim-01");
+
+        // Status discovery lists all providers cleanly
+        let statuses = tm.discover_status();
+        assert!(statuses.iter().any(|s| s.name == "ingest"));
+        assert!(statuses
+            .iter()
+            .any(|s| s.name == "exec-json:good-partial" && s.active && s.available));
+        assert!(statuses
+            .iter()
+            .any(|s| s.name == "exec-json:bad-rel" && !s.available));
+        assert!(statuses.iter().any(|s| s.name == "native-linux"));
+
+        // When ONLY the valid drop-in is configured, state is PROVIDER_STATE_OK (no fallback)
+        let mut tm_ok = TelemetryManager::with_dropins(&cfg, vec![p_partial], clock.clone());
+        let mut frame_ok = IngestFrameV1::new_telemetry(2, "boot-ok", clock.now_monotonic_ns(), 0);
+        let kind_ok = tm_ok.sample_into_frame(&mut frame_ok, &TestSysfs::default());
+        assert_eq!(kind_ok, PROVIDER_EXEC_JSON);
+        assert_eq!(frame_ok.provider_state, PROVIDER_STATE_OK);
+        assert_eq!(frame_ok.dram_power_mw_opt(), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exec_json_all_null_falls_back_to_native() {
+        let dir = temp_dir("exec-all-null");
+        let clock = Arc::new(MockClock::from_secs(1_700_000_000, 10));
+        let cfg = test_cfg(dir.join("run"));
+
+        let null_file = dir.join("null.json");
+        fs::write(&null_file, r#"{"ok":true,"pkg_w":null,"cpu_c":null}"#).unwrap();
+
+        let p_null = DropinProviderConfig {
+            name: "all-null".into(),
+            priority: 10,
+            enabled: true,
+            command: print_file_cmd(&null_file),
+            require_root_owned: false,
+            ok_pointer: Some("/ok".into()),
+            map: DropinFieldMap {
+                pkg_power_w: Some("/pkg_w".into()),
+                cpu_temp_max_c: Some("/cpu_c".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut tm = TelemetryManager::with_dropins(&cfg, vec![p_null], clock.clone());
+        let mut sysfs = TestSysfs::default();
+        sysfs.set("sys/class/hwmon/hwmon0/temp1_input", "64000\n");
+
+        let mut frame = IngestFrameV1::new_telemetry(1, "boot-null", clock.now_monotonic_ns(), 0);
+        let kind = tm.sample_into_frame(&mut frame, &sysfs);
+        assert_eq!(kind, PROVIDER_NATIVE);
+        assert_eq!(frame.provider_state, PROVIDER_STATE_FALLBACK);
+        assert_eq!(frame.cpu_temp_max_mc_opt(), Some(64_000));
+        assert_eq!(frame.pkg_power_mw_opt(), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn telemetry_manager_new_readonly_preserves_existing_socket_file_on_drop() {
+        let dir = temp_dir("tm-readonly");
+        let run_dir = dir.join("run");
+        fs::create_dir_all(&run_dir).unwrap();
+        let sock_file = run_dir.join("ingest.sock");
+        fs::write(&sock_file, b"sentinel").unwrap();
+
+        let clock = Arc::new(MockClock::from_secs(1_700_000_000, 10));
+        let mut cfg = test_cfg(run_dir);
+        cfg.providers_dirs = Vec::new();
+        {
+            let tm = TelemetryManager::new_readonly(&cfg, clock);
+            let statuses = tm.discover_status();
+            assert!(statuses.iter().any(|s| s.name == "ingest"));
+        }
+
+        assert!(
+            sock_file.exists(),
+            "TelemetryManager::new_readonly must never delete ingest.sock on drop"
+        );
+        assert_eq!(fs::read(&sock_file).unwrap(), b"sentinel");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

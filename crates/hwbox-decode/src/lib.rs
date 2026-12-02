@@ -1,0 +1,16 @@
+#![forbid(unsafe_code)]
+
+pub mod classifier;
+pub mod cper;
+pub mod cursor;
+pub mod edac;
+pub mod ipmi;
+pub mod kmsg;
+pub mod nvme;
+pub mod pcie_aer;
+pub mod pstore;
+pub mod smbios;
+pub mod timeline;
+pub mod turbostat;
+pub mod watchdog;
+pub mod wtmp;

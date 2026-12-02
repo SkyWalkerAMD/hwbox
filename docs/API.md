@@ -1,0 +1,158 @@
+# Machine-Readable API Specification (`hwbox-api-v1`)
+
+`hwbox api` provides a deterministic, automation-safe JSON interface over stdout for orchestration tools, monitoring agents, and fleet collectors.
+
+The authoritative Draft-07 JSON Schema is [`schemas/hwbox-api-v1.schema.json`](../schemas/hwbox-api-v1.schema.json).
+
+---
+
+## 1. Invocation Syntax
+
+```text
+hwbox api <action> --api <V> [--request-id <ID>] [--incident <ID>] [--limit <N>] [--state-dir <DIR>]
+```
+
+Supported actions:
+- `version`
+- `status`
+- `latest`
+- `list`
+- `report`
+
+---
+
+## 2. Hard Transport & Framing Invariants
+
+1. **Zero stderr on EVERY code path**: Whether an invocation succeeds, receives unknown flags, passes a malformed `--api` or `--request-id`, specifies bogus flags before `api` (e.g. `hwbox --bogus api status --api 1`), queries a missing incident, or encounters an internal error, `hwbox api` writes **0 bytes to stderr**.
+2. **Single-line JSON on stdout**: Every response is emitted as a single compact JSON object terminated by one `\n`, with zero embedded raw newline bytes.
+3. **Control-character sanitization**: Every ASCII C0 control character (`0x00..=0x1F`) and DEL (`0x7F`) inside any response string value or object key is replaced with Unicode Replacement Character `U+FFFD` (`\u{FFFD}`) before serialization.
+4. **Exit codes**:
+   - `0` when `ok` is `true`.
+   - `1` when `ok` is `false`.
+5. **Pre-routing rule for `api`**: If any CLI argument in `argv[1..]` equals `"api"`, `hwbox` routes directly into the `api` handler so even malformed leading options produce a schema-valid `usage` JSON envelope with 0 stderr instead of human-readable CLI help text.
+
+---
+
+## 3. Parameter Validation Rules
+
+### `--api <V>`
+- Required on all `hwbox api` invocations.
+- Must be a positive base-10 integer with **no leading zeros** (`1`, `2`, `10` are syntactically valid; `0`, `01`, `-1`, `""`, `1a` fail with `error.code = "usage"`).
+- **`version` action**: Accepts any syntactically valid positive integer `V` and always returns `ok: true` with `data: {"api_versions": [1]}` so callers can negotiate versions without failing.
+- **All other actions (`status`, `latest`, `list`, `report`)**: Require `V == 1`; any other valid positive integer returns `ok: false` with `error.code = "unsupported_api_version"`.
+
+### `--request-id <ID>`
+- Optional caller-supplied correlation token.
+- Must match `^[A-Za-z0-9._-]{1,64}$`.
+- When valid, `request_id` is echoed verbatim in the envelope (including on error responses such as `usage` or `not_found`).
+- When invalid (empty, contains whitespace/symbols, or exceeds 64 characters), the call fails with `error.code = "usage"` and sets `"request_id": null` in the response envelope.
+
+---
+
+## 4. Envelope Structure
+
+Every response is a JSON object with the following fields:
+
+| Field | Type | Constraints |
+| --- | --- | --- |
+| `api` | integer | Always `1` |
+| `action` | string | Requested action (or `"usage"` / `"internal"` if unresolved) |
+| `ok` | boolean | `true` on success, `false` on error |
+| `product` | string | Always `"hwbox"` |
+| `product_version` | string | Package SemVer string (e.g. `"0.1.0"`) |
+| `request_id` | string \| null | Validated `--request-id` or `null` |
+| `mode` | string | `"ro"` (schema also reserves `"rw"` for future mutating endpoints) |
+| `data` | any JSON value | **Required** when `ok == true`; **omitted (forbidden)** when `ok == false` |
+| `error` | `ApiError` object | **Required** when `ok == false`; **omitted (forbidden)** when `ok == true` |
+
+### `ApiError` Object
+
+| Field | Type | Constraints |
+| --- | --- | --- |
+| `code` | string | One of: `usage`, `unsupported_api_version`, `not_found`, `not_ready`, `permission_denied`, `internal` |
+| `reason` | string \| null | Stable machine-readable sub-reason (e.g. `"incident_not_found"`) |
+| `changed` | string | Always `"no"` for read-only error responses |
+| `product_exit` | null | Always `null` |
+| `message` | string | Sanitized human-readable explanation |
+| `details` | object | Structured JSON object (`{}` if no extra fields) |
+
+---
+
+## 5. Actions & Examples
+
+### `version`
+
+```bash
+hwbox api version --api 1 --request-id probe-01
+```
+
+```json
+{"api":1,"action":"version","ok":true,"product":"hwbox","product_version":"0.1.0","request_id":"probe-01","mode":"ro","data":{"api_versions":[1]}}
+```
+
+### `status`
+
+Returns state directory metadata, stored incident count, latest incident ID (if any), and blackbox ring presence.
+
+```bash
+hwbox api status --api 1 --state-dir /var/lib/hwbox
+```
+
+```json
+{"api":1,"action":"status","ok":true,"product":"hwbox","product_version":"0.1.0","request_id":null,"mode":"ro","data":{"state_dir":"/var/lib/hwbox","incident_count":3,"latest_incident_id":"20261202T073000Z-11111111","ring_exists":true}}
+```
+
+### `latest`
+
+Returns the most recent `IncidentReport` (`report-v1`) in `data`, or `not_found` if no incidents have been stored yet.
+
+```bash
+hwbox api latest --api 1 --request-id fetch-latest
+```
+
+### `list`
+
+Lists stored incident IDs newest-first, optionally capped by `--limit N`.
+
+```bash
+hwbox api list --api 1 --limit 10
+```
+
+```json
+{"api":1,"action":"list","ok":true,"product":"hwbox","product_version":"0.1.0","request_id":null,"mode":"ro","data":{"incidents":["20261202T073000Z-11111111","20261201T211500Z-aaaaaaaa"]}}
+```
+
+### `report`
+
+Returns the full `IncidentReport` (`report-v1`) for the specified `--incident <ID>`.
+
+```bash
+hwbox api report --api 1 --incident 20261202T073000Z-11111111
+```
+
+Missing `--incident` returns `usage`; an unknown ID returns `not_found`:
+
+```json
+{"api":1,"action":"report","ok":false,"product":"hwbox","product_version":"0.1.0","request_id":null,"mode":"ro","error":{"code":"not_found","reason":"incident_not_found","changed":"no","product_exit":null,"message":"incident not found: missing-id","details":{"incident_id":"missing-id"}}}
+```
+
+---
+
+## 6. Error Code Reference
+
+| `error.code` | Typical Cause |
+| --- | --- |
+| `usage` | Missing/invalid `--api`, invalid `--request-id`, unknown action, missing `--incident`, invalid `--limit`, or bogus leading flags before `api`. |
+| `unsupported_api_version` | Valid positive `--api <V>` with `V != 1` on any action other than `version`. |
+| `not_found` | `latest` invoked with empty incident store, or `report --incident <ID>` not found. |
+| `not_ready` | Required state directory or runtime resource not initialized. |
+| `permission_denied` | Insufficient filesystem permissions reading state directory or report file. |
+| `internal` | Unexpected I/O, corrupt JSON on disk, or serialization error. |
+
+---
+
+## 7. Validating Responses Against the Draft-07 Schema
+
+```bash
+hwbox api status --api 1 | python3 tests/validate_schemas.py --schema schemas/hwbox-api-v1.schema.json -
+```

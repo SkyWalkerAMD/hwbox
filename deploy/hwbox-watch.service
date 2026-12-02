@@ -1,0 +1,28 @@
+[Unit]
+Description=hwbox Continuous Hardware Telemetry and Blackbox Watcher
+Documentation=https://github.com/SkyWalkerAMD/hwbox
+After=hwbox-collect.service
+Wants=hwbox-collect.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/hwbox watch
+Restart=on-failure
+RestartSec=5s
+MemoryMax=64M
+CPUQuota=5%
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+StateDirectory=hwbox
+RuntimeDirectory=hwbox
+RuntimeDirectoryPreserve=yes
+ReadWritePaths=/var/lib/hwbox /run/hwbox
+KillSignal=SIGTERM
+TimeoutStopSec=10s
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

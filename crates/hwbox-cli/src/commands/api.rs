@@ -1,0 +1,901 @@
+//! `hwbox api` 0-stderr machine interface subcommand (`hwbox-api-v1`).
+//!
+//! Strict contract:
+//! - ZERO stderr output on every code path (success, usage error, unsupported version,
+//!   not found, internal error).
+//! - Single-line JSON envelope on stdout via `ApiEnvelope::to_single_line_json()`.
+//! - Control characters (`0x00..=0x1F`, `0x7F`) are sanitized to U+FFFD.
+
+use std::io::{self, ErrorKind, Write};
+use std::path::PathBuf;
+
+use hwbox_proto::api::{
+    is_valid_request_id, parse_api_version, ApiEnvelope, ApiErrorCode, ApiMode,
+    SUPPORTED_API_VERSION,
+};
+use serde_json::json;
+
+use crate::config::HwboxConfig;
+use crate::store::{validate_incident_id, IncidentStore};
+
+/// Run `hwbox api ...` writing ONLY a single-line JSON envelope to stdout (0 stderr).
+///
+/// Ignores `ErrorKind::BrokenPipe` (`EPIPE`) so piped consumers closing early never
+/// trigger a Rust panic on stderr.
+pub fn run_api(args: &[String]) -> i32 {
+    let (envelope, code) = execute_api(args);
+    let line = envelope.to_single_line_json();
+    let mut stdout = io::stdout().lock();
+    if let Err(e) = writeln!(stdout, "{line}") {
+        if e.kind() != ErrorKind::BrokenPipe {
+            return 1;
+        }
+    }
+    code
+}
+
+fn non_empty_action(action: &str) -> &str {
+    if action.is_empty() {
+        "unknown"
+    } else {
+        action
+    }
+}
+
+fn map_store_error_code(err: &str, default_reason: &'static str) -> (ApiErrorCode, &'static str) {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("permission denied") || lower.contains("access is denied") {
+        (ApiErrorCode::PermissionDenied, "permission_denied")
+    } else {
+        (ApiErrorCode::Internal, default_reason)
+    }
+}
+
+/// Pure testable dispatcher returning `(ApiEnvelope, exit_code)` with zero I/O side effects on stderr.
+pub fn execute_api(args: &[String]) -> (ApiEnvelope, i32) {
+    let api_pos = args.iter().skip(1).position(|a| a == "api").map(|p| p + 1);
+    let Some(api_idx) = api_pos else {
+        return (
+            ApiEnvelope::err(
+                "api",
+                None,
+                ApiMode::Ro,
+                ApiErrorCode::Usage,
+                Some("missing_api_subcommand".to_string()),
+                "missing 'api' subcommand",
+                json!({}),
+            ),
+            1,
+        );
+    };
+
+    // Pre-scan all args after argv[0] for `--request-id` so valid request IDs are
+    // preserved even on leading bogus flags or early usage errors.
+    let (valid_request_id, request_id_invalid) = prescan_request_id(&args[1..]);
+
+    let tail = &args[api_idx + 1..];
+    let candidate_action = detect_candidate_action(tail).unwrap_or_else(|| "api".to_string());
+
+    // Reject any unexpected leading arguments before `api` (e.g. `hwbox --bogus api status --api 1`).
+    if api_idx > 1 {
+        let leading: Vec<String> = args[1..api_idx].to_vec();
+        let req_id = if request_id_invalid {
+            None
+        } else {
+            valid_request_id
+        };
+        return (
+            ApiEnvelope::err(
+                candidate_action,
+                req_id,
+                ApiMode::Ro,
+                ApiErrorCode::Usage,
+                Some("unexpected_leading_args".to_string()),
+                "unexpected arguments before 'api' subcommand",
+                json!({ "leading_args": leading }),
+            ),
+            1,
+        );
+    }
+
+    if request_id_invalid {
+        return (
+            ApiEnvelope::err(
+                candidate_action,
+                None,
+                ApiMode::Ro,
+                ApiErrorCode::Usage,
+                Some("invalid_request_id".to_string()),
+                "invalid --request-id (must match ^[A-Za-z0-9._-]{1,64}$)",
+                json!({}),
+            ),
+            1,
+        );
+    }
+
+    let parsed = match parse_api_tail(tail) {
+        Ok(p) => p,
+        Err((reason, msg, details)) => {
+            return (
+                ApiEnvelope::err(
+                    candidate_action,
+                    valid_request_id,
+                    ApiMode::Ro,
+                    ApiErrorCode::Usage,
+                    Some(reason.to_string()),
+                    msg,
+                    details,
+                ),
+                1,
+            );
+        }
+    };
+
+    let Some(action) = parsed.action else {
+        return (
+            ApiEnvelope::err(
+                "api",
+                valid_request_id,
+                ApiMode::Ro,
+                ApiErrorCode::Usage,
+                Some("missing_action".to_string()),
+                "missing api action (expected: version, status, latest, list, report)",
+                json!({ "actions": ["version", "status", "latest", "list", "report"] }),
+            ),
+            1,
+        );
+    };
+
+    if !matches!(
+        action.as_str(),
+        "version" | "status" | "latest" | "list" | "report"
+    ) {
+        let reported_action = non_empty_action(&action);
+        return (
+            ApiEnvelope::err(
+                reported_action,
+                valid_request_id,
+                ApiMode::Ro,
+                ApiErrorCode::Usage,
+                Some("unknown_action".to_string()),
+                format!("unknown api action '{action}'"),
+                json!({ "actions": ["version", "status", "latest", "list", "report"] }),
+            ),
+            1,
+        );
+    }
+
+    let Some(api_raw) = parsed.api_version else {
+        return (
+            ApiEnvelope::err(
+                &action,
+                valid_request_id,
+                ApiMode::Ro,
+                ApiErrorCode::Usage,
+                Some("missing_api_version".to_string()),
+                "missing required --api <version> option",
+                json!({}),
+            ),
+            1,
+        );
+    };
+
+    let api_ver = match parse_api_version(&api_raw) {
+        Ok(v) => v,
+        Err(msg) => {
+            return (
+                ApiEnvelope::err(
+                    &action,
+                    valid_request_id,
+                    ApiMode::Ro,
+                    ApiErrorCode::Usage,
+                    Some("invalid_api_version".to_string()),
+                    msg,
+                    json!({ "api": api_raw }),
+                ),
+                1,
+            );
+        }
+    };
+
+    // `version` action accepts ANY valid positive integer API version and advertises supported versions.
+    if action == "version" {
+        return (
+            ApiEnvelope::ok(
+                "version",
+                valid_request_id,
+                ApiMode::Ro,
+                json!({ "api_versions": [SUPPORTED_API_VERSION] }),
+            ),
+            0,
+        );
+    }
+
+    if api_ver != SUPPORTED_API_VERSION {
+        return (
+            ApiEnvelope::err(
+                &action,
+                valid_request_id,
+                ApiMode::Ro,
+                ApiErrorCode::UnsupportedApiVersion,
+                Some("unsupported_api_version".to_string()),
+                format!("unsupported api version {api_ver}; supported: [{SUPPORTED_API_VERSION}]"),
+                json!({
+                    "requested": api_ver,
+                    "supported": [SUPPORTED_API_VERSION],
+                }),
+            ),
+            1,
+        );
+    }
+
+    let cfg = match parsed.config_path {
+        Some(ref path) => match HwboxConfig::load(Some(path.as_path())) {
+            Ok(c) => c,
+            Err(e) => {
+                let (code, reason) = map_store_error_code(&e, "config_load_failed");
+                return (
+                    ApiEnvelope::err(
+                        &action,
+                        valid_request_id,
+                        ApiMode::Ro,
+                        code,
+                        Some(reason.to_string()),
+                        format!("failed to load config: {e}"),
+                        json!({}),
+                    ),
+                    1,
+                );
+            }
+        },
+        None => HwboxConfig::load(None).unwrap_or_default(),
+    };
+
+    let state_dir = parsed.state_dir.unwrap_or(cfg.state_dir);
+    let store = IncidentStore::new(state_dir, cfg.retention_max_incidents);
+
+    match action.as_str() {
+        "status" => handle_status(&store, valid_request_id),
+        "latest" => handle_latest(&store, valid_request_id),
+        "list" => handle_list(&store, parsed.limit, valid_request_id),
+        "report" => handle_report(&store, parsed.incident_id, valid_request_id),
+        _ => unreachable!(),
+    }
+}
+
+fn handle_status(store: &IncidentStore, request_id: Option<String>) -> (ApiEnvelope, i32) {
+    let incidents = match store.list_incidents() {
+        Ok(list) => list,
+        Err(e) => {
+            let (code, reason) = map_store_error_code(&e, "store_list_failed");
+            return (
+                ApiEnvelope::err(
+                    "status",
+                    request_id,
+                    ApiMode::Ro,
+                    code,
+                    Some(reason.to_string()),
+                    e,
+                    json!({}),
+                ),
+                1,
+            );
+        }
+    };
+    let latest_incident_id = incidents.first().cloned();
+    let ring_exists = store.state_dir().join("blackbox.ring").is_file();
+
+    (
+        ApiEnvelope::ok(
+            "status",
+            request_id,
+            ApiMode::Ro,
+            json!({
+                "state_dir": store.state_dir().to_string_lossy().to_string(),
+                "incident_count": incidents.len(),
+                "latest_incident_id": latest_incident_id,
+                "ring_exists": ring_exists,
+            }),
+        ),
+        0,
+    )
+}
+
+fn handle_latest(store: &IncidentStore, request_id: Option<String>) -> (ApiEnvelope, i32) {
+    match store.try_load_incident("latest") {
+        Ok(Some(report)) => match serde_json::to_value(&report) {
+            Ok(val) => (ApiEnvelope::ok("latest", request_id, ApiMode::Ro, val), 0),
+            Err(e) => (
+                ApiEnvelope::err(
+                    "latest",
+                    request_id,
+                    ApiMode::Ro,
+                    ApiErrorCode::Internal,
+                    Some("serialize_failed".to_string()),
+                    format!("failed to serialize incident report: {e}"),
+                    json!({}),
+                ),
+                1,
+            ),
+        },
+        Ok(None) => (
+            ApiEnvelope::err(
+                "latest",
+                request_id,
+                ApiMode::Ro,
+                ApiErrorCode::NotFound,
+                Some("no_incidents".to_string()),
+                "no incidents found in state directory",
+                json!({}),
+            ),
+            1,
+        ),
+        Err(e) => {
+            let (code, reason) = map_store_error_code(&e, "load_failed");
+            (
+                ApiEnvelope::err(
+                    "latest",
+                    request_id,
+                    ApiMode::Ro,
+                    code,
+                    Some(reason.to_string()),
+                    e,
+                    json!({}),
+                ),
+                1,
+            )
+        }
+    }
+}
+
+fn handle_list(
+    store: &IncidentStore,
+    limit: Option<usize>,
+    request_id: Option<String>,
+) -> (ApiEnvelope, i32) {
+    let mut incidents = match store.list_incidents() {
+        Ok(list) => list,
+        Err(e) => {
+            let (code, reason) = map_store_error_code(&e, "store_list_failed");
+            return (
+                ApiEnvelope::err(
+                    "list",
+                    request_id,
+                    ApiMode::Ro,
+                    code,
+                    Some(reason.to_string()),
+                    e,
+                    json!({}),
+                ),
+                1,
+            );
+        }
+    };
+    if let Some(n) = limit {
+        incidents.truncate(n);
+    }
+    (
+        ApiEnvelope::ok(
+            "list",
+            request_id,
+            ApiMode::Ro,
+            json!({ "incidents": incidents }),
+        ),
+        0,
+    )
+}
+
+fn handle_report(
+    store: &IncidentStore,
+    incident_id: Option<String>,
+    request_id: Option<String>,
+) -> (ApiEnvelope, i32) {
+    let Some(id) = incident_id else {
+        return (
+            ApiEnvelope::err(
+                "report",
+                request_id,
+                ApiMode::Ro,
+                ApiErrorCode::Usage,
+                Some("missing_incident_id".to_string()),
+                "report action requires --incident <ID>",
+                json!({}),
+            ),
+            1,
+        );
+    };
+
+    if id != "latest" {
+        if let Err(msg) = validate_incident_id(&id) {
+            return (
+                ApiEnvelope::err(
+                    "report",
+                    request_id,
+                    ApiMode::Ro,
+                    ApiErrorCode::Usage,
+                    Some("invalid_incident_id".to_string()),
+                    msg,
+                    json!({ "incident": id }),
+                ),
+                1,
+            );
+        }
+    }
+
+    match store.try_load_incident(&id) {
+        Ok(Some(report)) => match serde_json::to_value(&report) {
+            Ok(val) => (ApiEnvelope::ok("report", request_id, ApiMode::Ro, val), 0),
+            Err(e) => (
+                ApiEnvelope::err(
+                    "report",
+                    request_id,
+                    ApiMode::Ro,
+                    ApiErrorCode::Internal,
+                    Some("serialize_failed".to_string()),
+                    format!("failed to serialize incident report: {e}"),
+                    json!({}),
+                ),
+                1,
+            ),
+        },
+        Ok(None) => (
+            ApiEnvelope::err(
+                "report",
+                request_id,
+                ApiMode::Ro,
+                ApiErrorCode::NotFound,
+                Some("incident_not_found".to_string()),
+                format!("incident not found: {id}"),
+                json!({ "incident": id }),
+            ),
+            1,
+        ),
+        Err(e) => {
+            let (code, reason) = map_store_error_code(&e, "load_failed");
+            (
+                ApiEnvelope::err(
+                    "report",
+                    request_id,
+                    ApiMode::Ro,
+                    code,
+                    Some(reason.to_string()),
+                    e,
+                    json!({ "incident": id }),
+                ),
+                1,
+            )
+        }
+    }
+}
+
+struct ParsedApiArgs {
+    action: Option<String>,
+    api_version: Option<String>,
+    incident_id: Option<String>,
+    limit: Option<usize>,
+    state_dir: Option<PathBuf>,
+    config_path: Option<PathBuf>,
+}
+
+fn prescan_request_id(args: &[String]) -> (Option<String>, bool) {
+    let mut found: Option<String> = None;
+    let mut invalid = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if let Some(val) = a.strip_prefix("--request-id=") {
+            if is_valid_request_id(val) {
+                found = Some(val.to_string());
+            } else {
+                invalid = true;
+                found = None;
+            }
+        } else if a == "--request-id" {
+            i += 1;
+            match args.get(i) {
+                Some(val) if is_valid_request_id(val) => {
+                    found = Some(val.clone());
+                }
+                _ => {
+                    invalid = true;
+                    found = None;
+                }
+            }
+        }
+        i += 1;
+    }
+    if invalid {
+        (None, true)
+    } else {
+        (found, false)
+    }
+}
+
+fn detect_candidate_action(tail: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < tail.len() {
+        let a = tail[i].as_str();
+        if matches!(
+            a,
+            "--api" | "--request-id" | "--incident" | "--limit" | "--state-dir" | "--config"
+        ) {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some(non_empty_action(a).to_string());
+    }
+    None
+}
+
+fn parse_api_tail(
+    tail: &[String],
+) -> Result<ParsedApiArgs, (&'static str, String, serde_json::Value)> {
+    let mut out = ParsedApiArgs {
+        action: None,
+        api_version: None,
+        incident_id: None,
+        limit: None,
+        state_dir: None,
+        config_path: None,
+    };
+
+    let mut i = 0;
+    while i < tail.len() {
+        let arg = tail[i].as_str();
+        if let Some(val) = arg.strip_prefix("--api=") {
+            out.api_version = Some(val.to_string());
+        } else if arg == "--api" {
+            i += 1;
+            let val = tail.get(i).ok_or_else(|| {
+                (
+                    "missing_flag_value",
+                    "--api requires a version value".to_string(),
+                    json!({ "flag": "--api" }),
+                )
+            })?;
+            out.api_version = Some(val.clone());
+        } else if let Some(_val) = arg.strip_prefix("--request-id=") {
+            // Already validated by prescan_request_id
+        } else if arg == "--request-id" {
+            i += 1;
+            if tail.get(i).is_none() {
+                return Err((
+                    "missing_flag_value",
+                    "--request-id requires a value".to_string(),
+                    json!({ "flag": "--request-id" }),
+                ));
+            }
+        } else if let Some(val) = arg.strip_prefix("--incident=") {
+            out.incident_id = Some(val.to_string());
+        } else if arg == "--incident" {
+            i += 1;
+            let val = tail.get(i).ok_or_else(|| {
+                (
+                    "missing_flag_value",
+                    "--incident requires an incident ID".to_string(),
+                    json!({ "flag": "--incident" }),
+                )
+            })?;
+            out.incident_id = Some(val.clone());
+        } else if let Some(val) = arg.strip_prefix("--limit=") {
+            let n = val.parse::<usize>().map_err(|_| {
+                (
+                    "invalid_limit",
+                    format!("invalid --limit value '{val}'"),
+                    json!({ "limit": val }),
+                )
+            })?;
+            out.limit = Some(n);
+        } else if arg == "--limit" {
+            i += 1;
+            let val = tail.get(i).ok_or_else(|| {
+                (
+                    "missing_flag_value",
+                    "--limit requires an integer".to_string(),
+                    json!({ "flag": "--limit" }),
+                )
+            })?;
+            let n = val.parse::<usize>().map_err(|_| {
+                (
+                    "invalid_limit",
+                    format!("invalid --limit value '{val}'"),
+                    json!({ "limit": val }),
+                )
+            })?;
+            out.limit = Some(n);
+        } else if let Some(val) = arg.strip_prefix("--state-dir=") {
+            out.state_dir = Some(PathBuf::from(val));
+        } else if arg == "--state-dir" {
+            i += 1;
+            let val = tail.get(i).ok_or_else(|| {
+                (
+                    "missing_flag_value",
+                    "--state-dir requires a directory path".to_string(),
+                    json!({ "flag": "--state-dir" }),
+                )
+            })?;
+            out.state_dir = Some(PathBuf::from(val));
+        } else if let Some(val) = arg.strip_prefix("--config=") {
+            out.config_path = Some(PathBuf::from(val));
+        } else if arg == "--config" {
+            i += 1;
+            let val = tail.get(i).ok_or_else(|| {
+                (
+                    "missing_flag_value",
+                    "--config requires a file path".to_string(),
+                    json!({ "flag": "--config" }),
+                )
+            })?;
+            out.config_path = Some(PathBuf::from(val));
+        } else if arg.starts_with('-') {
+            return Err((
+                "unknown_option",
+                format!("unknown option '{arg}'"),
+                json!({ "option": arg }),
+            ));
+        } else if out.action.is_none() {
+            out.action = Some(arg.to_string());
+        } else {
+            return Err((
+                "unexpected_argument",
+                format!("unexpected positional argument '{arg}'"),
+                json!({ "argument": arg }),
+            ));
+        }
+        i += 1;
+    }
+
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hwbox_proto::report::{
+        BmcClockInfo, Confidence, HostSummary, IncidentKind, IncidentReport, RebootCategory,
+        Verdict, VerdictPriority, REPORT_SCHEMA_VERSION,
+    };
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static API_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let n = API_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("hwbox-api-test-{}-{}-{n}", std::process::id(), tag));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp api dir");
+        dir
+    }
+
+    fn argv(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn api_version_accepts_any_positive_integer() {
+        let (env, code) = execute_api(&argv(&[
+            "hwbox",
+            "api",
+            "version",
+            "--api",
+            "99",
+            "--request-id",
+            "req-01",
+        ]));
+        assert_eq!(code, 0);
+        assert!(env.ok);
+        assert_eq!(env.action, "version");
+        assert_eq!(env.request_id.as_deref(), Some("req-01"));
+        assert_eq!(env.data, Some(json!({ "api_versions": [1] })));
+        assert!(!env.to_single_line_json().contains('\n'));
+    }
+
+    #[test]
+    fn bogus_leading_option_before_api_returns_usage_and_preserves_request_id() {
+        let (env, code) = execute_api(&argv(&[
+            "hwbox",
+            "--bogus",
+            "api",
+            "status",
+            "--api",
+            "1",
+            "--request-id",
+            "req_keep.1",
+        ]));
+        assert_eq!(code, 1);
+        assert!(!env.ok);
+        assert_eq!(env.request_id.as_deref(), Some("req_keep.1"));
+        let err = env.error.as_ref().expect("error object");
+        assert_eq!(err.code, ApiErrorCode::Usage);
+        assert_eq!(err.reason.as_deref(), Some("unexpected_leading_args"));
+        assert!(!env.to_single_line_json().contains('\n'));
+    }
+
+    #[test]
+    fn invalid_request_id_yields_null_request_id_and_usage_error() {
+        let (env, code) = execute_api(&argv(&[
+            "hwbox",
+            "api",
+            "status",
+            "--api",
+            "1",
+            "--request-id",
+            "bad\nid with space",
+        ]));
+        assert_eq!(code, 1);
+        assert!(!env.ok);
+        assert_eq!(env.request_id, None);
+        assert_eq!(env.error.as_ref().unwrap().code, ApiErrorCode::Usage);
+        assert!(!env.to_single_line_json().contains('\n'));
+    }
+
+    #[test]
+    fn unsupported_api_version_rejected_for_non_version_actions() {
+        let (env, code) = execute_api(&argv(&["hwbox", "api", "status", "--api", "2"]));
+        assert_eq!(code, 1);
+        assert!(!env.ok);
+        assert_eq!(
+            env.error.as_ref().unwrap().code,
+            ApiErrorCode::UnsupportedApiVersion
+        );
+
+        let (env0, code0) = execute_api(&argv(&["hwbox", "api", "status", "--api", "01"]));
+        assert_eq!(code0, 1);
+        assert_eq!(env0.error.as_ref().unwrap().code, ApiErrorCode::Usage);
+    }
+
+    #[test]
+    fn status_list_latest_report_and_control_char_sanitization() {
+        let dir = temp_dir("crud");
+        let dir_s = dir.to_string_lossy().to_string();
+
+        // Empty store: status ok, latest -> not_found
+        let (st, st_code) = execute_api(&argv(&[
+            "hwbox",
+            "api",
+            "status",
+            "--api",
+            "1",
+            "--state-dir",
+            &dir_s,
+        ]));
+        assert_eq!(st_code, 0);
+        assert!(st.ok);
+        assert_eq!(st.data.as_ref().unwrap()["incident_count"], 0);
+        assert_eq!(st.data.as_ref().unwrap()["latest_incident_id"], json!(null));
+
+        let (lt, lt_code) = execute_api(&argv(&[
+            "hwbox",
+            "api",
+            "latest",
+            "--api",
+            "1",
+            "--state-dir",
+            &dir_s,
+        ]));
+        assert_eq!(lt_code, 1);
+        assert_eq!(lt.error.as_ref().unwrap().code, ApiErrorCode::NotFound);
+
+        // Save an incident containing control characters to verify envelope sanitization
+        let store = IncidentStore::new(dir.clone(), 50);
+        let inc_id = store.allocate_incident_id(1_700_000_000, "abcd1234");
+        let report = IncidentReport {
+            schema_version: REPORT_SCHEMA_VERSION,
+            incident_id: inc_id.clone(),
+            kind: IncidentKind::BootCollect,
+            created_at_s: 1_700_000_000,
+            boot_id: "abcd1234".to_string(),
+            prev_boot_id: None,
+            host: HostSummary {
+                hostname: "node-sim-01\x07\n".to_string(),
+                kernel: "6.6.0".to_string(),
+                arch: "x86_64".to_string(),
+                lockdown: "none".to_string(),
+                secure_boot: None,
+            },
+            verdict: Verdict {
+                priority: VerdictPriority::P4,
+                category: RebootCategory::SilentHardReset,
+                confidence: Confidence::Low,
+                summary: "test\x00summary".to_string(),
+                primary_evidence_ids: Vec::new(),
+                secondary_evidence_ids: Vec::new(),
+                conflicts: Vec::new(),
+            },
+            bmc_clock: BmcClockInfo::default(),
+            silent_reset_summary: None,
+            baseline_snapshot: None,
+            correlations: Vec::new(),
+            timeline: Vec::new(),
+            events: Vec::new(),
+            collectors_status: Vec::new(),
+        };
+        store.save_incident(&report, &[]).expect("save report");
+
+        let (rep_env, rep_code) = execute_api(&argv(&[
+            "hwbox",
+            "api",
+            "report",
+            "--api",
+            "1",
+            "--incident",
+            &inc_id,
+            "--state-dir",
+            &dir_s,
+        ]));
+        assert_eq!(rep_code, 0);
+        assert!(rep_env.ok);
+        let line = rep_env.to_single_line_json();
+        assert!(!line.contains('\n'));
+        let parsed: serde_json::Value = serde_json::from_str(&line).expect("valid JSON");
+        assert_eq!(
+            parsed["data"]["host"]["hostname"],
+            "node-sim-01\u{FFFD}\u{FFFD}"
+        );
+        assert_eq!(parsed["data"]["verdict"]["summary"], "test\u{FFFD}summary");
+
+        // Missing --incident -> usage
+        let (miss, miss_code) = execute_api(&argv(&[
+            "hwbox",
+            "api",
+            "report",
+            "--api",
+            "1",
+            "--state-dir",
+            &dir_s,
+        ]));
+        assert_eq!(miss_code, 1);
+        assert_eq!(miss.error.as_ref().unwrap().code, ApiErrorCode::Usage);
+
+        // List with limit=1
+        let (lst, lst_code) = execute_api(&argv(&[
+            "hwbox",
+            "api",
+            "list",
+            "--api",
+            "1",
+            "--limit",
+            "1",
+            "--state-dir",
+            &dir_s,
+        ]));
+        assert_eq!(lst_code, 0);
+        assert_eq!(lst.data.as_ref().unwrap()["incidents"], json!([inc_id]));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_action_sets_unknown_preserving_min_length_and_maps_permission_denied() {
+        let (env, code) = execute_api(&argv(&["hwbox", "api", "", "--api", "1"]));
+        assert_eq!(code, 1);
+        assert!(!env.ok);
+        assert_eq!(env.action, "unknown");
+        assert!(!env.action.is_empty());
+        assert_eq!(env.error.as_ref().unwrap().code, ApiErrorCode::Usage);
+
+        let (env2, code2) = execute_api(&argv(&["hwbox", "--bogus", "api", "", "--api", "1"]));
+        assert_eq!(code2, 1);
+        assert_eq!(env2.action, "unknown");
+        assert_eq!(env2.error.as_ref().unwrap().code, ApiErrorCode::Usage);
+
+        assert_eq!(
+            map_store_error_code("permission denied: /var/lib/hwbox", "store_list_failed"),
+            (ApiErrorCode::PermissionDenied, "permission_denied")
+        );
+        assert_eq!(
+            map_store_error_code("Access is denied. (os error 5)", "load_failed"),
+            (ApiErrorCode::PermissionDenied, "permission_denied")
+        );
+        assert_eq!(
+            map_store_error_code("invalid JSON in report.json", "load_failed"),
+            (ApiErrorCode::Internal, "load_failed")
+        );
+    }
+}

@@ -1,0 +1,254 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+      - "[0-9]*.*.*"
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint-and-test:
+    name: Format, Clippy, Tests, ABI, Clean-Room & Schemas
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy with -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Install jsonschema for Draft-07 schema and E2E validation
+        run: |
+          if python3 -m venv /tmp/hwbox-py-venv 2>/dev/null; then
+            /tmp/hwbox-py-venv/bin/pip install --quiet --upgrade jsonschema
+            echo "/tmp/hwbox-py-venv/bin" >> "${GITHUB_PATH}"
+          else
+            python3 -m pip install --quiet --upgrade jsonschema \
+              || python3 -m pip install --quiet --upgrade --break-system-packages jsonschema
+          fi
+
+      - name: Run workspace unit and integration tests
+        run: cargo test --workspace
+
+      - name: Verify C11 hwbox-ingest-v1 ABI layout and canonical vector
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror tests/c_layout_check.c -o /tmp/c_layout_check
+          /tmp/c_layout_check
+
+      - name: Run clean-room, safety-boundary, and encoding audit
+        run: python3 tests/audit_cleanroom.py
+
+      - name: Validate Draft-07 JSON Schemas and fixtures
+        run: python3 tests/validate_schemas.py
+
+      - name: Run ShellCheck on packaging scripts
+        run: |
+          shellcheck \
+            deploy/packaging/install.sh \
+            deploy/packaging/uninstall.sh \
+            deploy/packaging/debian/postinst \
+            deploy/packaging/debian/prerm
+
+  musl-build-and-centos7-smoke:
+    name: Static musl Release Build & CentOS 7.9 Smoke Test
+    runs-on: ubuntu-latest
+    needs: lint-and-test
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install musl-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Install Rust toolchain with x86_64-unknown-linux-musl
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Build static x86_64-unknown-linux-musl binary
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl -p hwbox-cli
+
+      - name: Verify static linkage
+        run: |
+          BIN="target/x86_64-unknown-linux-musl/release/hwbox"
+          ls -lh "${BIN}"
+          file "${BIN}"
+          file "${BIN}" | grep -Eqi "statically linked|static-pie linked"
+
+      - name: Install jsonschema for smoke output verification
+        run: |
+          if python3 -m venv /tmp/hwbox-py-venv 2>/dev/null; then
+            /tmp/hwbox-py-venv/bin/pip install --quiet --upgrade jsonschema
+            echo "/tmp/hwbox-py-venv/bin" >> "${GITHUB_PATH}"
+          else
+            python3 -m pip install --quiet --upgrade jsonschema \
+              || python3 -m pip install --quiet --upgrade --break-system-packages jsonschema
+          fi
+
+      - name: CentOS 7.9 container smoke test
+        run: |
+          set -euo pipefail
+          BIN_ABS="$(pwd)/target/x86_64-unknown-linux-musl/release/hwbox"
+          IMG="quay.io/centos/centos:centos7"
+          if ! docker pull "${IMG}"; then
+            IMG="centos:7"
+            docker pull "${IMG}"
+          fi
+
+          docker run --rm -v "${BIN_ABS}:/usr/local/bin/hwbox:ro" "${IMG}" \
+            /usr/local/bin/hwbox --version
+
+          API_OUT="$(mktemp)"
+          API_ERR="$(mktemp)"
+          docker run --rm -v "${BIN_ABS}:/usr/local/bin/hwbox:ro" "${IMG}" \
+            /usr/local/bin/hwbox api version --api 1 >"${API_OUT}" 2>"${API_ERR}"
+          test ! -s "${API_ERR}"
+          test "$(wc -l < "${API_OUT}")" -eq 1
+          python3 tests/validate_schemas.py --schema schemas/hwbox-api-v1.schema.json "${API_OUT}"
+
+          BAD_OUT="$(mktemp)"
+          BAD_ERR="$(mktemp)"
+          set +e
+          docker run --rm -v "${BIN_ABS}:/usr/local/bin/hwbox:ro" "${IMG}" \
+            /usr/local/bin/hwbox --bogus api status --api 1 --request-id ci-smoke-1 >"${BAD_OUT}" 2>"${BAD_ERR}"
+          BAD_RC=$?
+          set -e
+          test "${BAD_RC}" -eq 1
+          test ! -s "${BAD_ERR}"
+          test "$(wc -l < "${BAD_OUT}")" -eq 1
+          python3 tests/validate_schemas.py --schema schemas/hwbox-api-v1.schema.json "${BAD_OUT}"
+          rm -f "${API_OUT}" "${API_ERR}" "${BAD_OUT}" "${BAD_ERR}"
+
+      - name: Upload static musl binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hwbox-x86_64-unknown-linux-musl
+          path: target/x86_64-unknown-linux-musl/release/hwbox
+          retention-days: 14
+
+  release:
+    name: Build Tarball, RPM, DEB & Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs:
+      - lint-and-test
+      - musl-build-and-centos7-smoke
+    if: startsWith(github.ref, 'refs/tags/')
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download static musl binary
+        uses: actions/download-artifact@v4
+        with:
+          name: hwbox-x86_64-unknown-linux-musl
+          path: dist-bin
+
+      - name: Install RPM and DEB packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rpm dpkg-dev debhelper fakeroot
+
+      - name: Package musl tarball, RPM, DEB, and SHA256SUMS
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          BIN_PATH="$(pwd)/dist-bin/hwbox"
+          chmod 0755 "${BIN_PATH}"
+
+          mkdir -p release-assets
+
+          # 1. Static musl tarball
+          STAGE="hwbox-${VERSION}-x86_64-unknown-linux-musl"
+          mkdir -p "${STAGE}"
+          cp "${BIN_PATH}" "${STAGE}/hwbox"
+          cp LICENSE README.md CHANGELOG.md "${STAGE}/"
+          cp -r docs schemas deploy "${STAGE}/"
+          tar -czf "release-assets/${STAGE}.tar.gz" "${STAGE}"
+          rm -rf "${STAGE}"
+
+          # 2. RPM package via rpmbuild
+          RPMTOP="$(pwd)/rpmbuild"
+          mkdir -p "${RPMTOP}"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+          git archive --format=tar.gz --prefix="hwbox-${VERSION}/" -o "${RPMTOP}/SOURCES/hwbox-${VERSION}.tar.gz" HEAD
+          cp deploy/packaging/hwbox.spec "${RPMTOP}/SPECS/hwbox.spec"
+          HWBOX_PREBUILT_BIN="${BIN_PATH}" rpmbuild \
+            --nodeps \
+            --define "_topdir ${RPMTOP}" \
+            --define "_unitdir /usr/lib/systemd/system" \
+            -bb "${RPMTOP}/SPECS/hwbox.spec"
+          find "${RPMTOP}/RPMS" -name '*.rpm' -exec cp {} release-assets/ \;
+
+          # 3. DEB package via dpkg-deb
+          DEB_STAGE="$(pwd)/deb-stage/hwbox_${VERSION}-1_amd64"
+          mkdir -p "${DEB_STAGE}/DEBIAN"
+          mkdir -p "${DEB_STAGE}/usr/bin"
+          mkdir -p "${DEB_STAGE}/lib/systemd/system"
+          mkdir -p "${DEB_STAGE}/etc/hwbox/providers.d"
+          mkdir -p "${DEB_STAGE}/usr/share/doc/hwbox"
+          mkdir -p "${DEB_STAGE}/var/lib/hwbox"
+          install -m 0755 "${BIN_PATH}" "${DEB_STAGE}/usr/bin/hwbox"
+          install -m 0644 deploy/hwbox-collect.service "${DEB_STAGE}/lib/systemd/system/hwbox-collect.service"
+          install -m 0644 deploy/hwbox-watch.service "${DEB_STAGE}/lib/systemd/system/hwbox-watch.service"
+          install -m 0644 deploy/hwbox.toml.example "${DEB_STAGE}/etc/hwbox/hwbox.toml.example"
+          install -m 0644 deploy/providers.d.example/90-custom-json.toml.example \
+            "${DEB_STAGE}/etc/hwbox/providers.d/90-custom-json.toml.example"
+          install -m 0644 LICENSE README.md CHANGELOG.md "${DEB_STAGE}/usr/share/doc/hwbox/"
+          install -m 0755 deploy/packaging/debian/postinst "${DEB_STAGE}/DEBIAN/postinst"
+          install -m 0755 deploy/packaging/debian/prerm "${DEB_STAGE}/DEBIAN/prerm"
+          cat > "${DEB_STAGE}/DEBIAN/control" <<EOF
+          Package: hwbox
+          Version: ${VERSION}-1
+          Section: admin
+          Priority: optional
+          Architecture: amd64
+          Maintainer: hwbox Maintainers <maintainers@example.invalid>
+          Homepage: https://github.com/SkyWalkerAMD/hwbox
+          Description: Read-only Linux hardware fault blackbox and reboot analyzer
+           hwbox captures early-boot crash evidence and continuous telemetry into a
+           fixed-size 256-byte blackbox ring buffer for P0-P4 reboot root-cause analysis.
+          EOF
+          sed -i 's/^          //' "${DEB_STAGE}/DEBIAN/control"
+          dpkg-deb --root-owner-group --build "${DEB_STAGE}" "release-assets/hwbox_${VERSION}-1_amd64.deb"
+
+          # 4. SHA256SUMS
+          (
+            cd release-assets
+            sha256sum * > SHA256SUMS
+          )
+          cat release-assets/SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-assets/* --clobber
+          else
+            gh release create "${TAG}" release-assets/* \
+              --title "hwbox ${TAG}" \
+              --generate-notes
+          fi

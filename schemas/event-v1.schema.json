@@ -1,0 +1,178 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/SkyWalkerAMD/hwbox/schemas/event-v1.schema.json",
+  "title": "hwbox FaultEvent v1",
+  "description": "Unified hardware fault and reboot forensic event emitted by hwbox (event-v1).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "event_id",
+    "timestamp_ns",
+    "aligned_ts_s",
+    "clock_delta_s",
+    "subsystem",
+    "severity",
+    "code",
+    "summary",
+    "correlation_keys",
+    "details",
+    "raw_hex"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "event_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "timestamp_ns": {
+      "type": ["integer", "null"]
+    },
+    "aligned_ts_s": {
+      "type": ["integer", "null"]
+    },
+    "clock_delta_s": {
+      "type": ["integer", "null"]
+    },
+    "subsystem": {
+      "$ref": "#/definitions/Subsystem"
+    },
+    "severity": {
+      "$ref": "#/definitions/Severity"
+    },
+    "code": {
+      "type": "string",
+      "minLength": 1
+    },
+    "summary": {
+      "type": "string"
+    },
+    "correlation_keys": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/CorrelationKey"
+      }
+    },
+    "details": {
+      "description": "Structured subsystem-specific forensic payload."
+    },
+    "raw_hex": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]*$"
+        }
+      ]
+    }
+  },
+  "definitions": {
+    "Subsystem": {
+      "type": "string",
+      "enum": [
+        "cpu_mca",
+        "memory_edac",
+        "pcie_aer",
+        "storage_nvme",
+        "storage_block",
+        "bmc_ipmi",
+        "acpi_cper",
+        "kernel_crash",
+        "watchdog",
+        "chipset_reset",
+        "thermal_power",
+        "os_shutdown"
+      ]
+    },
+    "Severity": {
+      "type": "string",
+      "enum": [
+        "info",
+        "warning",
+        "error",
+        "fatal"
+      ]
+    },
+    "CorrelationKey": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "value"],
+          "properties": {
+            "kind": {
+              "const": "pcie_bdf"
+            },
+            "value": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "value"],
+          "properties": {
+            "kind": {
+              "const": "smbios_handle"
+            },
+            "value": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 65535
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "value"],
+          "properties": {
+            "kind": {
+              "const": "dimm_locator"
+            },
+            "value": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "value"],
+          "properties": {
+            "kind": {
+              "const": "cpu_socket"
+            },
+            "value": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "value"],
+          "properties": {
+            "kind": {
+              "const": "boot_id"
+            },
+            "value": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,21 @@
+[Unit]
+Description=hwbox Early-Boot Hardware Fault and Reboot Forensic Collector
+Documentation=https://github.com/SkyWalkerAMD/hwbox
+DefaultDependencies=no
+After=local-fs.target
+Before=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/hwbox collect
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+StateDirectory=hwbox
+ReadWritePaths=/var/lib/hwbox
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

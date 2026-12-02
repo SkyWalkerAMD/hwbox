@@ -1,0 +1,1594 @@
+//! `hwbox collect` subcommand: early-boot oneshot forensic collector and P0-P4 classifier.
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use hwbox_decode::classifier::{classify_incident, ClassificationInput};
+use hwbox_decode::cper::{
+    cper_block_to_fault_events, parse_bert_table_header, parse_cper_status_block,
+};
+use hwbox_decode::cursor::DecodeError;
+use hwbox_decode::edac::{EdacDimmSample, EdacMonitorState};
+use hwbox_decode::ipmi::{
+    calibrate_bmc_clock, decode_chassis_status, decode_device_id, decode_restart_cause,
+    decode_sel_entry_response, decode_sel_info, decode_sel_record, decode_sel_time,
+    ipmi_to_fault_events, walk_sel_chain, SelRecord,
+};
+use hwbox_decode::kmsg::parse_kernel_logs;
+use hwbox_decode::nvme::{
+    nvme_to_fault_events, parse_block_ioerr_cnt, parse_nvme_error_log, parse_nvme_identify_elpe,
+    parse_nvme_smart_log,
+};
+use hwbox_decode::pcie_aer::{
+    parse_aer_kv_text, PcieAerCounters, PcieAerMonitorState, PcieDeviceSample,
+};
+use hwbox_decode::pstore::{decode_pstore_file, pstore_to_fault_events};
+use hwbox_decode::smbios::{parse_smbios_dmi, SmbiosDimm};
+use hwbox_decode::timeline::{build_correlations, build_timeline};
+use hwbox_decode::watchdog::{parse_bootstatus_str, watchdog_to_fault_events};
+use hwbox_decode::wtmp::{parse_wtmp_binary, wtmp_to_fault_events};
+use hwbox_os::chipset_reset::{detect_lockdown_mode, probe_chipset_reset, ChipsetResetStatus};
+use hwbox_os::ipmi_ioctl::{LinuxIpmiDevice, IPMI_SESSION_DEADLINE_MS};
+use hwbox_os::nvme_ioctl::LinuxNvmeDevice;
+use hwbox_os::pstore_kdump::{
+    probe_kdump_dir, probe_thermal_throttle, probe_watchdog_bootstatus,
+    read_previous_journald_logs, read_wtmp_bytes, salvage_pstore,
+};
+use hwbox_os::sysfs::RealSysfs;
+use hwbox_os::{Clock, IpmiTransport, NvmeTransport, ReadOnlyIpmiCmd, SysfsAccess, SystemClock};
+use hwbox_proto::api::sanitize_control_chars;
+use hwbox_proto::fault::{CorrelationKey, FaultEvent, Severity, Subsystem};
+use hwbox_proto::report::{
+    BmcClockInfo, CollectorState, CollectorStatus, HostSummary, IncidentKind, IncidentReport,
+    REPORT_SCHEMA_VERSION,
+};
+use serde_json::json;
+
+use crate::blackbox::ring::RingBuffer;
+use crate::config::HwboxConfig;
+use crate::store::IncidentStore;
+use crate::telemetry::TelemetryManager;
+
+#[derive(Debug, Clone)]
+pub enum CollectOutcome {
+    SkippedAlreadyCollected {
+        boot_id: String,
+    },
+    Saved {
+        report: Box<IncidentReport>,
+        path: PathBuf,
+    },
+}
+
+pub fn run(args: &[String]) -> i32 {
+    let mut config_path: Option<PathBuf> = None;
+    let mut state_dir: Option<PathBuf> = None;
+    let mut force = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "-h" || arg == "--help" {
+            println!("Usage: hwbox collect [--config PATH] [--force] [--state-dir DIR]");
+            return 0;
+        }
+        if arg == "--force" {
+            force = true;
+        } else if let Some(val) = arg.strip_prefix("--config=") {
+            config_path = Some(PathBuf::from(val));
+        } else if arg == "--config" {
+            i += 1;
+            let Some(val) = args.get(i) else {
+                eprintln!("error: --config requires <PATH>");
+                return 1;
+            };
+            config_path = Some(PathBuf::from(val));
+        } else if let Some(val) = arg.strip_prefix("--state-dir=") {
+            state_dir = Some(PathBuf::from(val));
+        } else if arg == "--state-dir" {
+            i += 1;
+            let Some(val) = args.get(i) else {
+                eprintln!("error: --state-dir requires <DIR>");
+                return 1;
+            };
+            state_dir = Some(PathBuf::from(val));
+        } else {
+            eprintln!("error: unknown argument '{arg}' for collect");
+            return 1;
+        }
+        i += 1;
+    }
+
+    let mut cfg = match HwboxConfig::load(config_path.as_deref()) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: failed to load config: {e}");
+            return 1;
+        }
+    };
+    if let Some(dir) = state_dir {
+        cfg.state_dir = dir;
+    }
+
+    let sysfs = RealSysfs::from_env();
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+
+    match run_collect_with(&cfg, &sysfs, clock, force) {
+        Ok(CollectOutcome::SkippedAlreadyCollected { boot_id }) => {
+            println!(
+                "hwbox collect: boot_id {boot_id} already collected; skipping (use --force to override)"
+            );
+            0
+        }
+        Ok(CollectOutcome::Saved { report, path }) => {
+            println!(
+                "hwbox collect: saved {} [{} {}] events={} path={}",
+                report.incident_id,
+                report.verdict.priority.as_str(),
+                report.verdict.category.as_str(),
+                report.events.len(),
+                path.display()
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("error: collect failed: {e}");
+            1
+        }
+    }
+}
+
+/// Core testable collector executing all forensic pipelines against `sysfs` and `clock`.
+pub fn run_collect_with(
+    cfg: &HwboxConfig,
+    sysfs: &RealSysfs,
+    clock: Arc<dyn Clock>,
+    force: bool,
+) -> Result<CollectOutcome, String> {
+    let store = IncidentStore::new(cfg.state_dir.clone(), cfg.retention_max_incidents);
+    let boot_id = read_boot_id(sysfs, clock.as_ref());
+    let prev_boot_id = store.read_last_boot_id();
+    let boot_changed = prev_boot_id.as_deref() != Some(boot_id.as_str());
+
+    if !boot_changed && !force {
+        return Ok(CollectOutcome::SkippedAlreadyCollected { boot_id });
+    }
+
+    let host = read_host_summary(sysfs);
+    let mut events: Vec<FaultEvent> = Vec::new();
+    let mut collectors_status: Vec<CollectorStatus> = Vec::new();
+    let mut raw_files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut bmc_clock = BmcClockInfo::default();
+    let mut max_sel_record_id: Option<u16> = None;
+
+    // 1. SMBIOS DMI (Type 17 DIMMs + Type 38 IPMI)
+    let dimms = collect_smbios(sysfs, &mut raw_files, &mut collectors_status);
+
+    // 2. ACPI BERT & data/BERT (NEVER reads raw physical memory)
+    collect_acpi_bert(
+        sysfs,
+        &dimms,
+        &mut events,
+        &mut raw_files,
+        &mut collectors_status,
+    );
+
+    // 3. pstore (ERST CPER + dmesg/console including *.enc.z)
+    collect_pstore(
+        sysfs,
+        &dimms,
+        &mut events,
+        &mut raw_files,
+        &mut collectors_status,
+    );
+
+    // 4. kdump (/var/crash)
+    collect_kdump(sysfs, &mut events, &mut raw_files, &mut collectors_status);
+
+    // 5. wtmp
+    collect_wtmp(sysfs, &mut events, &mut collectors_status);
+
+    // 6. journald -b -1 (or var/log/journal_prev.log under custom sysfs root)
+    collect_journald(sysfs, &mut events, &mut raw_files, &mut collectors_status);
+
+    // 7. Watchdog bootstatus
+    collect_watchdog(sysfs, &mut events, &mut collectors_status);
+
+    // 8. Thermal throttle counts
+    collect_thermal_throttle(sysfs, &mut events, &mut collectors_status);
+
+    // 9. EDAC (dimm* preferred, csrow* fallback)
+    collect_edac(sysfs, &dimms, &mut events, &mut collectors_status);
+
+    // 10. PCIe AER
+    collect_pcie_aer(sysfs, &mut events, &mut collectors_status);
+
+    // 11. NVMe & block ioerr_cnt
+    collect_nvme_and_block(sysfs, &mut events, &mut raw_files, &mut collectors_status);
+
+    // 12. IPMI (Linux ioctl or hermetic binary fixtures under custom root)
+    let prev_sel_id = store.read_last_sel_record_id();
+    collect_ipmi(
+        sysfs,
+        clock.as_ref(),
+        prev_sel_id,
+        &mut bmc_clock,
+        &mut max_sel_record_id,
+        &mut events,
+        &mut raw_files,
+        &mut collectors_status,
+    );
+
+    // 13. Chipset reset (lockdown-aware PCI config space only)
+    collect_chipset_reset(sysfs, &mut events, &mut collectors_status);
+
+    // 14. Blackbox ring frames
+    let ring_path = cfg.state_dir.join("blackbox.ring");
+    let blackbox_frames = if ring_path.is_file() {
+        match RingBuffer::read_valid_frames(&ring_path) {
+            Ok(frames) => {
+                collectors_status.push(CollectorStatus {
+                    name: "blackbox_ring".to_string(),
+                    status: CollectorState::Ok,
+                    detail: Some(format!("{} valid frames", frames.len())),
+                });
+                frames
+            }
+            Err(e) => {
+                collectors_status.push(CollectorStatus {
+                    name: "blackbox_ring".to_string(),
+                    status: CollectorState::Degraded,
+                    detail: Some(e),
+                });
+                Vec::new()
+            }
+        }
+    } else {
+        collectors_status.push(CollectorStatus {
+            name: "blackbox_ring".to_string(),
+            status: CollectorState::Unavailable,
+            detail: Some("blackbox.ring not found".to_string()),
+        });
+        Vec::new()
+    };
+
+    // 15. Optional drop-in baseline snapshot (read-only: never touch live watch ingest socket)
+    let tm = TelemetryManager::new_readonly(cfg, clock.clone());
+    let baseline_snapshot = tm.collect_baseline_snapshot();
+
+    // Correlate, build timeline, classify P0-P4
+    let correlations = build_correlations(&events, &dimms);
+    let timeline = build_timeline(&events);
+    let class_out = classify_incident(&ClassificationInput {
+        kind: IncidentKind::BootCollect,
+        events: &events,
+        blackbox_frames: &blackbox_frames,
+        prev_boot_id: prev_boot_id.as_deref(),
+        current_boot_id: &boot_id,
+        boot_changed,
+    });
+
+    let created_at_s = clock.now_realtime_s();
+    let incident_id = store.allocate_incident_id(created_at_s, &boot_id);
+
+    let report = IncidentReport {
+        schema_version: REPORT_SCHEMA_VERSION,
+        incident_id,
+        kind: IncidentKind::BootCollect,
+        created_at_s,
+        boot_id: boot_id.clone(),
+        prev_boot_id,
+        host,
+        verdict: class_out.verdict,
+        bmc_clock,
+        silent_reset_summary: class_out.silent_reset_summary,
+        baseline_snapshot,
+        correlations,
+        timeline,
+        events,
+        collectors_status,
+    };
+
+    let path = store.save_incident(&report, &raw_files)?;
+    store.write_last_boot_id(&boot_id)?;
+    if let Some(sel_id) = max_sel_record_id {
+        let _ = store.write_last_sel_record_id(sel_id);
+    }
+
+    Ok(CollectOutcome::Saved {
+        report: Box::new(report),
+        path,
+    })
+}
+
+pub(crate) fn read_boot_id(sysfs: &dyn SysfsAccess, clock: &dyn Clock) -> String {
+    if let Ok(raw) = sysfs.read_to_string("proc/sys/kernel/random/boot_id") {
+        let clean = sanitize_control_chars(raw.trim());
+        if !clean.is_empty() {
+            return clean;
+        }
+    }
+    let host = sysfs
+        .read_to_string("proc/sys/kernel/hostname")
+        .ok()
+        .map(|s| sanitize_control_chars(s.trim()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+    format!("synthetic-{host}-{}", clock.now_realtime_s())
+}
+
+pub(crate) fn read_host_summary(sysfs: &dyn SysfsAccess) -> HostSummary {
+    let hostname = sysfs
+        .read_to_string("proc/sys/kernel/hostname")
+        .ok()
+        .map(|s| sanitize_control_chars(s.trim()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+    let kernel = sysfs
+        .read_to_string("proc/sys/kernel/osrelease")
+        .ok()
+        .map(|s| sanitize_control_chars(s.trim()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| std::env::consts::OS.to_string());
+    let lockdown = detect_lockdown_mode(sysfs);
+    let secure_boot = sysfs
+        .read_bytes("sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c")
+        .ok()
+        .and_then(|b| (b.len() >= 5).then_some(b[4] == 1));
+
+    HostSummary {
+        hostname,
+        kernel,
+        arch: std::env::consts::ARCH.to_string(),
+        lockdown,
+        secure_boot,
+    }
+}
+
+pub(crate) fn read_smbios_dimms(sysfs: &dyn SysfsAccess) -> Vec<SmbiosDimm> {
+    let Ok(bytes) = sysfs.read_bytes("sys/firmware/dmi/tables/DMI") else {
+        return Vec::new();
+    };
+    parse_smbios_dmi(&bytes)
+        .map(|t| t.dimms)
+        .unwrap_or_default()
+}
+
+fn collect_smbios(
+    sysfs: &dyn SysfsAccess,
+    raw_files: &mut Vec<(String, Vec<u8>)>,
+    status: &mut Vec<CollectorStatus>,
+) -> Vec<SmbiosDimm> {
+    match sysfs.read_bytes("sys/firmware/dmi/tables/DMI") {
+        Ok(bytes) => {
+            raw_files.push(("smbios_dmi.bin".to_string(), bytes.clone()));
+            match parse_smbios_dmi(&bytes) {
+                Ok(table) => {
+                    status.push(CollectorStatus {
+                        name: "smbios".to_string(),
+                        status: CollectorState::Ok,
+                        detail: Some(format!(
+                            "{} DIMMs, {} IPMI entries",
+                            table.dimms.len(),
+                            table.ipmi_devices.len()
+                        )),
+                    });
+                    table.dimms
+                }
+                Err(e) => {
+                    status.push(CollectorStatus {
+                        name: "smbios".to_string(),
+                        status: CollectorState::Degraded,
+                        detail: Some(format!("DMI parse failed: {e}")),
+                    });
+                    Vec::new()
+                }
+            }
+        }
+        Err(_) => {
+            status.push(CollectorStatus {
+                name: "smbios".to_string(),
+                status: CollectorState::Unavailable,
+                detail: Some("sys/firmware/dmi/tables/DMI not readable".to_string()),
+            });
+            Vec::new()
+        }
+    }
+}
+
+fn collect_acpi_bert(
+    sysfs: &dyn SysfsAccess,
+    dimms: &[SmbiosDimm],
+    events: &mut Vec<FaultEvent>,
+    raw_files: &mut Vec<(String, Vec<u8>)>,
+    status: &mut Vec<CollectorStatus>,
+) {
+    let Ok(bert_hdr) = sysfs.read_bytes("sys/firmware/acpi/tables/BERT") else {
+        status.push(CollectorStatus {
+            name: "acpi_bert".to_string(),
+            status: CollectorState::Unavailable,
+            detail: Some("no ACPI BERT table".to_string()),
+        });
+        return;
+    };
+
+    raw_files.push(("acpi_bert_header.bin".to_string(), bert_hdr.clone()));
+    let hdr_detail = match parse_bert_table_header(&bert_hdr) {
+        Ok(h) => format!("region_len={}", h.boot_error_region_length),
+        Err(e) => format!("header_warn={e}"),
+    };
+
+    match sysfs.read_bytes("sys/firmware/acpi/tables/data/BERT") {
+        Ok(bert_data) => {
+            raw_files.push(("acpi_bert_data.bin".to_string(), bert_data.clone()));
+            match parse_cper_status_block(&bert_data) {
+                Ok(block) => {
+                    let evs = cper_block_to_fault_events(&block, "acpi_bert", dimms);
+                    let count = evs.len();
+                    events.extend(evs);
+                    status.push(CollectorStatus {
+                        name: "acpi_bert".to_string(),
+                        status: CollectorState::Ok,
+                        detail: Some(format!("{hdr_detail}, decoded {count} events")),
+                    });
+                }
+                Err(e) => {
+                    status.push(CollectorStatus {
+                        name: "acpi_bert".to_string(),
+                        status: CollectorState::Degraded,
+                        detail: Some(format!("{hdr_detail}, CPER parse error: {e}")),
+                    });
+                }
+            }
+        }
+        Err(_) => {
+            // Strictly never fall back to raw physical memory; report old-kernel condition.
+            status.push(CollectorStatus {
+                name: "acpi_bert".to_string(),
+                status: CollectorState::Degraded,
+                detail: Some("bert_data_unavailable_old_kernel".to_string()),
+            });
+        }
+    }
+}
+
+fn collect_pstore(
+    sysfs: &dyn SysfsAccess,
+    dimms: &[SmbiosDimm],
+    events: &mut Vec<FaultEvent>,
+    raw_files: &mut Vec<(String, Vec<u8>)>,
+    status: &mut Vec<CollectorStatus>,
+) {
+    match salvage_pstore(sysfs, None) {
+        Ok(files) => {
+            let mut decoded_events = 0usize;
+            let mut parse_errors = 0usize;
+            for f in &files {
+                raw_files.push((format!("pstore/{}", f.filename), f.bytes.clone()));
+                if f.filename.starts_with("erst-") {
+                    match parse_cper_status_block(&f.bytes) {
+                        Ok(block) => {
+                            let evs = cper_block_to_fault_events(
+                                &block,
+                                &format!("pstore:{}", f.filename),
+                                dimms,
+                            );
+                            decoded_events += evs.len();
+                            events.extend(evs);
+                        }
+                        Err(_) => parse_errors += 1,
+                    }
+                } else {
+                    match decode_pstore_file(&f.filename, &f.bytes) {
+                        Ok(decoded) => {
+                            let evs = pstore_to_fault_events(&decoded);
+                            decoded_events += evs.len();
+                            events.extend(evs);
+                        }
+                        Err(_) => parse_errors += 1,
+                    }
+                }
+            }
+            let st = if parse_errors > 0 && decoded_events == 0 {
+                CollectorState::Degraded
+            } else {
+                CollectorState::Ok
+            };
+            status.push(CollectorStatus {
+                name: "pstore".to_string(),
+                status: st,
+                detail: Some(format!(
+                    "salvaged {} files, {} events, {} parse errors",
+                    files.len(),
+                    decoded_events,
+                    parse_errors
+                )),
+            });
+        }
+        Err(_) => {
+            status.push(CollectorStatus {
+                name: "pstore".to_string(),
+                status: CollectorState::Unavailable,
+                detail: Some("sys/fs/pstore unavailable".to_string()),
+            });
+        }
+    }
+}
+
+fn collect_kdump(
+    sysfs: &dyn SysfsAccess,
+    events: &mut Vec<FaultEvent>,
+    raw_files: &mut Vec<(String, Vec<u8>)>,
+    status: &mut Vec<CollectorStatus>,
+) {
+    let entries = probe_kdump_dir(sysfs);
+    if entries.is_empty() {
+        status.push(CollectorStatus {
+            name: "kdump".to_string(),
+            status: if sysfs.exists("var/crash") {
+                CollectorState::Ok
+            } else {
+                CollectorState::Unavailable
+            },
+            detail: Some("0 crash dumps".to_string()),
+        });
+        return;
+    }
+
+    for (idx, entry) in entries.iter().enumerate() {
+        let dmesg_rel = format!("var/crash/{entry}/vmcore-dmesg.txt");
+        let mut extracted_panic = false;
+        if let Ok(bytes) = sysfs.read_bytes(&dmesg_rel) {
+            raw_files.push((format!("kdump/{entry}-vmcore-dmesg.txt"), bytes.clone()));
+            if let Ok(decoded) = decode_pstore_file("vmcore-dmesg.txt", &bytes) {
+                let evs = pstore_to_fault_events(&decoded);
+                if !evs.is_empty() {
+                    extracted_panic = true;
+                    events.extend(evs);
+                }
+            }
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                events.extend(parse_kernel_logs("kdump", text, None));
+            }
+        }
+        if !extracted_panic {
+            let mut ev = FaultEvent::new(
+                format!("kdump-{idx}"),
+                Subsystem::KernelCrash,
+                Severity::Fatal,
+                "KERNEL_PANIC",
+                format!("kdump crash artifact present: {entry}"),
+            );
+            ev.details = json!({
+                "source": "kdump",
+                "crash_entry": entry,
+            });
+            events.push(ev);
+        }
+    }
+
+    status.push(CollectorStatus {
+        name: "kdump".to_string(),
+        status: CollectorState::Ok,
+        detail: Some(format!("{} crash entries detected", entries.len())),
+    });
+}
+
+fn collect_wtmp(
+    sysfs: &dyn SysfsAccess,
+    events: &mut Vec<FaultEvent>,
+    status: &mut Vec<CollectorStatus>,
+) {
+    match read_wtmp_bytes(sysfs) {
+        Ok(bytes) => {
+            let summary = parse_wtmp_binary(&bytes);
+            let evs = wtmp_to_fault_events(&summary);
+            let graceful = summary.graceful_shutdown_before_boot;
+            events.extend(evs);
+            status.push(CollectorStatus {
+                name: "wtmp".to_string(),
+                status: CollectorState::Ok,
+                detail: Some(format!(
+                    "{} records, graceful_shutdown={graceful}",
+                    summary.records.len()
+                )),
+            });
+        }
+        Err(_) => {
+            status.push(CollectorStatus {
+                name: "wtmp".to_string(),
+                status: CollectorState::Unavailable,
+                detail: Some("var/log/wtmp unavailable".to_string()),
+            });
+        }
+    }
+}
+
+fn collect_journald(
+    sysfs: &RealSysfs,
+    events: &mut Vec<FaultEvent>,
+    raw_files: &mut Vec<(String, Vec<u8>)>,
+    status: &mut Vec<CollectorStatus>,
+) {
+    if sysfs.is_custom_root() {
+        if let Ok(text) = sysfs.read_to_string("var/log/journal_prev.log") {
+            let evs = parse_kernel_logs("journald", &text, None);
+            let count = evs.len();
+            events.extend(evs);
+            raw_files.push(("journal_prev.log".to_string(), text.into_bytes()));
+            status.push(CollectorStatus {
+                name: "journald".to_string(),
+                status: CollectorState::Ok,
+                detail: Some(format!("fixture journal_prev.log ({count} events)")),
+            });
+        } else {
+            status.push(CollectorStatus {
+                name: "journald".to_string(),
+                status: CollectorState::Unavailable,
+                detail: Some("no fixture var/log/journal_prev.log".to_string()),
+            });
+        }
+        return;
+    }
+
+    match read_previous_journald_logs() {
+        Ok(text) => {
+            let evs = parse_kernel_logs("journald", &text, None);
+            let count = evs.len();
+            events.extend(evs);
+            status.push(CollectorStatus {
+                name: "journald".to_string(),
+                status: CollectorState::Ok,
+                detail: Some(format!("journalctl -b -1 ({count} events)")),
+            });
+        }
+        Err(_) => {
+            status.push(CollectorStatus {
+                name: "journald".to_string(),
+                status: CollectorState::Unavailable,
+                detail: Some("previous boot journal unavailable".to_string()),
+            });
+        }
+    }
+}
+
+fn collect_watchdog(
+    sysfs: &dyn SysfsAccess,
+    events: &mut Vec<FaultEvent>,
+    status: &mut Vec<CollectorStatus>,
+) {
+    let entries = probe_watchdog_bootstatus(sysfs);
+    if entries.is_empty() {
+        status.push(CollectorStatus {
+            name: "watchdog".to_string(),
+            status: CollectorState::Unavailable,
+            detail: Some("no watchdog bootstatus entries".to_string()),
+        });
+        return;
+    }
+
+    let mut ev_count = 0usize;
+    for (dev, raw) in &entries {
+        if let Ok(parsed) = parse_bootstatus_str(raw) {
+            let evs = watchdog_to_fault_events(dev, &parsed);
+            ev_count += evs.len();
+            events.extend(evs);
+        }
+    }
+    status.push(CollectorStatus {
+        name: "watchdog".to_string(),
+        status: CollectorState::Ok,
+        detail: Some(format!("{} devices, {} events", entries.len(), ev_count)),
+    });
+}
+
+fn collect_thermal_throttle(
+    sysfs: &dyn SysfsAccess,
+    events: &mut Vec<FaultEvent>,
+    status: &mut Vec<CollectorStatus>,
+) {
+    let counts = probe_thermal_throttle(sysfs);
+    if counts.is_empty() {
+        status.push(CollectorStatus {
+            name: "thermal_throttle".to_string(),
+            status: CollectorState::Unavailable,
+            detail: Some("no thermal_throttle counters".to_string()),
+        });
+        return;
+    }
+
+    let nonzero: Vec<(String, u64)> = counts.into_iter().filter(|(_, c)| *c > 0).collect();
+    if !nonzero.is_empty() {
+        let total: u64 = nonzero.iter().map(|(_, c)| *c).sum();
+        let mut ev = FaultEvent::new(
+            "thermal-throttle-boot",
+            Subsystem::ThermalPower,
+            Severity::Warning,
+            "CPU_THERMAL_THROTTLE",
+            format!(
+                "CPU thermal throttle counters non-zero across {} entries (total={total})",
+                nonzero.len()
+            ),
+        );
+        ev.details = json!({
+            "total": total,
+            "counters": nonzero.iter().map(|(k, v)| json!({"path": k, "count": v})).collect::<Vec<_>>(),
+        });
+        events.push(ev);
+    }
+
+    status.push(CollectorStatus {
+        name: "thermal_throttle".to_string(),
+        status: CollectorState::Ok,
+        detail: Some(format!("{} non-zero counters", nonzero.len())),
+    });
+}
+
+pub(crate) fn collect_edac_samples(sysfs: &dyn SysfsAccess) -> Vec<EdacDimmSample> {
+    let Ok(mcs) = sysfs.list_dir("sys/devices/system/edac/mc") else {
+        return Vec::new();
+    };
+    let mut samples = Vec::new();
+    for mc in mcs {
+        if !mc.starts_with("mc") {
+            continue;
+        }
+        let mc_rel = format!("sys/devices/system/edac/mc/{mc}");
+        let Ok(children) = sysfs.list_dir(&mc_rel) else {
+            continue;
+        };
+
+        let dimm_dirs: Vec<&String> = children.iter().filter(|c| c.starts_with("dimm")).collect();
+        if !dimm_dirs.is_empty() {
+            for dimm_id in dimm_dirs {
+                let base = format!("{mc_rel}/{dimm_id}");
+                let label = sysfs
+                    .read_to_string(&format!("{base}/dimm_label"))
+                    .ok()
+                    .map(|s| sanitize_control_chars(s.trim()))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("{mc}/{dimm_id}"));
+                let ce_count = read_u64_sysfs(sysfs, &format!("{base}/dimm_ce_count")).unwrap_or(0);
+                let ue_count = read_u64_sysfs(sysfs, &format!("{base}/dimm_ue_count")).unwrap_or(0);
+                let size_mb = read_u64_sysfs(sysfs, &format!("{base}/size"));
+                let mem_type = sysfs
+                    .read_to_string(&format!("{base}/dimm_mem_type"))
+                    .ok()
+                    .map(|s| sanitize_control_chars(s.trim()))
+                    .filter(|s| !s.is_empty());
+
+                samples.push(EdacDimmSample {
+                    mc: mc.clone(),
+                    dimm_id: dimm_id.clone(),
+                    label,
+                    ce_count,
+                    ue_count,
+                    size_mb,
+                    mem_type,
+                });
+            }
+        } else {
+            for csrow_id in children.iter().filter(|c| c.starts_with("csrow")) {
+                let base = format!("{mc_rel}/{csrow_id}");
+                let label = sysfs
+                    .read_to_string(&format!("{base}/ch0_dimm_label"))
+                    .ok()
+                    .or_else(|| sysfs.read_to_string(&format!("{base}/ch1_dimm_label")).ok())
+                    .map(|s| sanitize_control_chars(s.trim()))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("{mc}/{csrow_id}"));
+                let ce_count = read_u64_sysfs(sysfs, &format!("{base}/ce_count")).unwrap_or(0);
+                let ue_count = read_u64_sysfs(sysfs, &format!("{base}/ue_count")).unwrap_or(0);
+                let size_mb = read_u64_sysfs(sysfs, &format!("{base}/size_mb"));
+                let mem_type = sysfs
+                    .read_to_string(&format!("{base}/mem_type"))
+                    .ok()
+                    .map(|s| sanitize_control_chars(s.trim()))
+                    .filter(|s| !s.is_empty());
+
+                samples.push(EdacDimmSample {
+                    mc: mc.clone(),
+                    dimm_id: csrow_id.clone(),
+                    label,
+                    ce_count,
+                    ue_count,
+                    size_mb,
+                    mem_type,
+                });
+            }
+        }
+    }
+    samples
+}
+
+fn collect_edac(
+    sysfs: &dyn SysfsAccess,
+    dimms: &[SmbiosDimm],
+    events: &mut Vec<FaultEvent>,
+    status: &mut Vec<CollectorStatus>,
+) {
+    let samples = collect_edac_samples(sysfs);
+    if samples.is_empty() {
+        status.push(CollectorStatus {
+            name: "edac".to_string(),
+            status: CollectorState::Unavailable,
+            detail: Some("no EDAC dimm*/csrow* entries".to_string()),
+        });
+        return;
+    }
+
+    let evs = EdacMonitorState::snapshot_initial_events(&samples, dimms);
+    let ev_count = evs.len();
+    events.extend(evs);
+    status.push(CollectorStatus {
+        name: "edac".to_string(),
+        status: CollectorState::Ok,
+        detail: Some(format!(
+            "{} DIMM entries, {} events",
+            samples.len(),
+            ev_count
+        )),
+    });
+}
+
+pub(crate) fn collect_pcie_samples(sysfs: &dyn SysfsAccess) -> Vec<PcieDeviceSample> {
+    let Ok(devs) = sysfs.list_dir("sys/bus/pci/devices") else {
+        return Vec::new();
+    };
+    let mut samples = Vec::new();
+    for bdf in devs {
+        let base = format!("sys/bus/pci/devices/{bdf}");
+        let vendor = read_trimmed(sysfs, &format!("{base}/vendor")).unwrap_or_default();
+        let device = read_trimmed(sysfs, &format!("{base}/device")).unwrap_or_default();
+        let class = read_trimmed(sysfs, &format!("{base}/class")).unwrap_or_default();
+
+        let current_link_speed = read_trimmed(sysfs, &format!("{base}/current_link_speed"))
+            .filter(|s| !s.eq_ignore_ascii_case("unknown"));
+        let max_link_speed = read_trimmed(sysfs, &format!("{base}/max_link_speed"))
+            .filter(|s| !s.eq_ignore_ascii_case("unknown"));
+
+        let current_link_width = read_link_width(sysfs, &format!("{base}/current_link_width"));
+        let max_link_width = read_link_width(sysfs, &format!("{base}/max_link_width"));
+
+        let correctable = sysfs
+            .read_to_string(&format!("{base}/aer_dev_correctable"))
+            .map(|t| parse_aer_kv_text(&t))
+            .unwrap_or_default();
+        let nonfatal = sysfs
+            .read_to_string(&format!("{base}/aer_dev_nonfatal"))
+            .map(|t| parse_aer_kv_text(&t))
+            .unwrap_or_default();
+        let fatal = sysfs
+            .read_to_string(&format!("{base}/aer_dev_fatal"))
+            .map(|t| parse_aer_kv_text(&t))
+            .unwrap_or_default();
+
+        let root_port_bdf = sysfs
+            .read_link(&base)
+            .ok()
+            .and_then(|target| extract_parent_bdf(&target, &bdf));
+
+        samples.push(PcieDeviceSample {
+            bdf,
+            root_port_bdf,
+            vendor,
+            device,
+            class,
+            current_link_speed,
+            max_link_speed,
+            current_link_width,
+            max_link_width,
+            aer: PcieAerCounters {
+                correctable,
+                nonfatal,
+                fatal,
+            },
+        });
+    }
+    samples
+}
+
+fn collect_pcie_aer(
+    sysfs: &dyn SysfsAccess,
+    events: &mut Vec<FaultEvent>,
+    status: &mut Vec<CollectorStatus>,
+) {
+    let samples = collect_pcie_samples(sysfs);
+    if samples.is_empty() {
+        status.push(CollectorStatus {
+            name: "pcie_aer".to_string(),
+            status: CollectorState::Unavailable,
+            detail: Some("no PCIe devices under sys/bus/pci/devices".to_string()),
+        });
+        return;
+    }
+
+    let evs = PcieAerMonitorState::evaluate_snapshot(&samples);
+    let ev_count = evs.len();
+    events.extend(evs);
+    status.push(CollectorStatus {
+        name: "pcie_aer".to_string(),
+        status: CollectorState::Ok,
+        detail: Some(format!("{} devices, {} events", samples.len(), ev_count)),
+    });
+}
+
+pub(crate) fn collect_nvme_and_block(
+    sysfs: &RealSysfs,
+    events: &mut Vec<FaultEvent>,
+    raw_files: &mut Vec<(String, Vec<u8>)>,
+    status: &mut Vec<CollectorStatus>,
+) {
+    // 1. Read block ioerr_cnt map across sys/block/*/device/ioerr_cnt
+    let mut block_ioerrs: BTreeMap<String, u64> = BTreeMap::new();
+    if let Ok(blocks) = sysfs.list_dir("sys/block") {
+        for blk in blocks {
+            if let Ok(raw) = sysfs.read_to_string(&format!("sys/block/{blk}/device/ioerr_cnt")) {
+                if let Ok(cnt) = parse_block_ioerr_cnt(&raw) {
+                    block_ioerrs.insert(blk, cnt);
+                }
+            }
+        }
+    }
+
+    let mut covered_blocks: HashSet<String> = HashSet::new();
+    let mut nvme_devs_checked = 0usize;
+
+    // 2. Hermetic binary fixtures under custom root
+    if sysfs.is_custom_root() && sysfs.exists("hwbox_fixture/nvme") {
+        if let Ok(devs) = sysfs.list_dir("hwbox_fixture/nvme") {
+            for dev in devs {
+                let base = format!("hwbox_fixture/nvme/{dev}");
+                let _elpe = sysfs
+                    .read_bytes(&format!("{base}/identify.bin"))
+                    .ok()
+                    .and_then(|b| {
+                        raw_files.push((format!("nvme/{dev}/identify.bin"), b.clone()));
+                        parse_nvme_identify_elpe(&b).ok()
+                    });
+                let smart = sysfs
+                    .read_bytes(&format!("{base}/smart.bin"))
+                    .ok()
+                    .and_then(|b| {
+                        raw_files.push((format!("nvme/{dev}/smart.bin"), b.clone()));
+                        parse_nvme_smart_log(&b).ok()
+                    });
+                let errors = sysfs
+                    .read_bytes(&format!("{base}/error_log.bin"))
+                    .ok()
+                    .and_then(|b| {
+                        raw_files.push((format!("nvme/{dev}/error_log.bin"), b.clone()));
+                        parse_nvme_error_log(&b).ok()
+                    })
+                    .unwrap_or_default();
+                let bdf = read_trimmed(sysfs, &format!("{base}/bdf.txt"));
+                let ioerr =
+                    find_nvme_ioerr(&dev, &block_ioerrs, &mut covered_blocks).or_else(|| {
+                        sysfs
+                            .read_to_string(&format!("{base}/ioerr_cnt.txt"))
+                            .ok()
+                            .and_then(|s| parse_block_ioerr_cnt(&s).ok())
+                    });
+
+                events.extend(nvme_to_fault_events(
+                    &dev,
+                    bdf.as_deref(),
+                    smart.as_ref(),
+                    &errors,
+                    ioerr,
+                ));
+                nvme_devs_checked += 1;
+            }
+        }
+    } else if !sysfs.is_custom_root() {
+        // 3. Real Linux NVMe controllers via LinuxNvmeDevice (RAE=1)
+        if let Ok(devs) = sysfs.list_dir("sys/class/nvme") {
+            let transport = LinuxNvmeDevice;
+            for dev in devs {
+                if !dev.starts_with("nvme") {
+                    continue;
+                }
+                let dev_path = format!("/dev/{dev}");
+                let elpe = transport
+                    .identify_controller(&dev_path)
+                    .ok()
+                    .and_then(|b| parse_nvme_identify_elpe(&b).ok())
+                    .unwrap_or(0);
+                let smart = transport
+                    .get_log_page(&dev_path, 0x02, 512)
+                    .ok()
+                    .and_then(|b| parse_nvme_smart_log(&b).ok());
+                let err_entries = (usize::from(elpe) + 1).min(64);
+                let errors = transport
+                    .get_log_page(&dev_path, 0x01, err_entries * 64)
+                    .ok()
+                    .and_then(|b| parse_nvme_error_log(&b).ok())
+                    .unwrap_or_default();
+                let bdf = read_trimmed(sysfs, &format!("sys/class/nvme/{dev}/address"));
+                let ioerr = find_nvme_ioerr(&dev, &block_ioerrs, &mut covered_blocks);
+
+                if smart.is_some() || !errors.is_empty() || ioerr.unwrap_or(0) > 0 {
+                    events.extend(nvme_to_fault_events(
+                        &dev,
+                        bdf.as_deref(),
+                        smart.as_ref(),
+                        &errors,
+                        ioerr,
+                    ));
+                }
+                nvme_devs_checked += 1;
+            }
+        }
+    }
+
+    // 4. Remaining block devices with non-zero ioerr_cnt
+    for (blk, cnt) in &block_ioerrs {
+        if covered_blocks.contains(blk) || *cnt == 0 {
+            continue;
+        }
+        if blk.starts_with("nvme") {
+            let bdf = read_trimmed(sysfs, &format!("sys/block/{blk}/device/address"));
+            events.extend(nvme_to_fault_events(
+                blk,
+                bdf.as_deref(),
+                None,
+                &[],
+                Some(*cnt),
+            ));
+        } else {
+            let mut ev = FaultEvent::new(
+                format!("block-ioerr-{blk}"),
+                Subsystem::StorageBlock,
+                Severity::Error,
+                "BLOCK_IOERR_CNT",
+                format!("Block device {blk} reports ioerr_cnt={cnt}"),
+            );
+            ev.details = json!({ "device": blk, "ioerr_cnt": cnt });
+            events.push(ev);
+        }
+    }
+
+    let st = if nvme_devs_checked > 0 || !block_ioerrs.is_empty() {
+        CollectorState::Ok
+    } else {
+        CollectorState::Unavailable
+    };
+    status.push(CollectorStatus {
+        name: "nvme".to_string(),
+        status: st,
+        detail: Some(format!(
+            "{nvme_devs_checked} nvme controllers, {} block devices",
+            block_ioerrs.len()
+        )),
+    });
+}
+
+fn find_nvme_ioerr(
+    nvme_ctrl: &str,
+    block_ioerrs: &BTreeMap<String, u64>,
+    covered: &mut HashSet<String>,
+) -> Option<u64> {
+    let mut sum = 0u64;
+    let mut found = false;
+    let ns_prefix = format!("{nvme_ctrl}n");
+    for (blk, &cnt) in block_ioerrs {
+        if blk == nvme_ctrl || blk.starts_with(&ns_prefix) {
+            sum = sum.saturating_add(cnt);
+            found = true;
+            covered.insert(blk.clone());
+        }
+    }
+    found.then_some(sum)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_ipmi(
+    sysfs: &RealSysfs,
+    clock: &dyn Clock,
+    prev_sel_record_id: Option<u16>,
+    bmc_clock: &mut BmcClockInfo,
+    max_sel_record_id: &mut Option<u16>,
+    events: &mut Vec<FaultEvent>,
+    raw_files: &mut Vec<(String, Vec<u8>)>,
+    status: &mut Vec<CollectorStatus>,
+) {
+    if sysfs.is_custom_root() {
+        if !sysfs.exists("hwbox_fixture/ipmi") {
+            status.push(CollectorStatus {
+                name: "ipmi".to_string(),
+                status: CollectorState::Unavailable,
+                detail: Some("no fixture hwbox_fixture/ipmi".to_string()),
+            });
+            return;
+        }
+
+        let mut any_fixture = false;
+        let iana_mfg_id = sysfs
+            .read_bytes("hwbox_fixture/ipmi/device_id.bin")
+            .ok()
+            .and_then(|b| {
+                any_fixture = true;
+                raw_files.push(("ipmi/device_id.bin".to_string(), b.clone()));
+                decode_device_id(&b).ok().map(|d| d.iana_mfg_id)
+            });
+
+        let chassis = sysfs
+            .read_bytes("hwbox_fixture/ipmi/chassis_status.bin")
+            .ok()
+            .and_then(|b| {
+                any_fixture = true;
+                raw_files.push(("ipmi/chassis_status.bin".to_string(), b.clone()));
+                decode_chassis_status(&b).ok()
+            });
+
+        let cause = sysfs
+            .read_bytes("hwbox_fixture/ipmi/restart_cause.bin")
+            .ok()
+            .and_then(|b| {
+                any_fixture = true;
+                raw_files.push(("ipmi/restart_cause.bin".to_string(), b.clone()));
+                decode_restart_cause(&b).ok()
+            });
+
+        let _sel_info = sysfs
+            .read_bytes("hwbox_fixture/ipmi/sel_info.bin")
+            .ok()
+            .and_then(|b| {
+                any_fixture = true;
+                raw_files.push(("ipmi/sel_info.bin".to_string(), b.clone()));
+                decode_sel_info(&b).ok()
+            });
+
+        if let Ok(b) = sysfs.read_bytes("hwbox_fixture/ipmi/sel_time.bin") {
+            any_fixture = true;
+            raw_files.push(("ipmi/sel_time.bin".to_string(), b.clone()));
+            if let Ok(bmc_now_s) = decode_sel_time(&b) {
+                *bmc_clock = calibrate_bmc_clock(clock.now_realtime_s(), bmc_now_s);
+            }
+        } else if any_fixture {
+            bmc_clock.bmc_present = true;
+        }
+
+        let sel_records = sysfs
+            .read_bytes("hwbox_fixture/ipmi/sel_entries.bin")
+            .ok()
+            .map(|b| {
+                any_fixture = true;
+                raw_files.push(("ipmi/sel_entries.bin".to_string(), b.clone()));
+                decode_sel_entries_fixture(&b, iana_mfg_id)
+            })
+            .unwrap_or_default();
+
+        if any_fixture && !bmc_clock.bmc_present {
+            bmc_clock.bmc_present = true;
+        }
+        *max_sel_record_id = sel_records.iter().map(|r| r.record_id).max();
+
+        let evs = ipmi_to_fault_events(
+            chassis.as_ref(),
+            cause,
+            &sel_records,
+            bmc_clock,
+            prev_sel_record_id,
+        );
+        let ev_count = evs.len();
+        events.extend(evs);
+        status.push(CollectorStatus {
+            name: "ipmi".to_string(),
+            status: CollectorState::Ok,
+            detail: Some(format!(
+                "fixture IPMI: {} SEL records, {} events",
+                sel_records.len(),
+                ev_count
+            )),
+        });
+        return;
+    }
+
+    // Real Linux IPMI device with 15s deadline and 6-command read-only whitelist.
+    let device = match LinuxIpmiDevice::open_default() {
+        Ok(d) => d,
+        Err(e) => {
+            status.push(CollectorStatus {
+                name: "ipmi".to_string(),
+                status: CollectorState::Unavailable,
+                detail: Some(e.to_string()),
+            });
+            return;
+        }
+    };
+
+    let deadline = clock
+        .now_monotonic_ns()
+        .saturating_add(IPMI_SESSION_DEADLINE_MS * 1_000_000);
+
+    let iana_mfg_id = device
+        .execute(ReadOnlyIpmiCmd::GetDeviceId, deadline)
+        .ok()
+        .and_then(|b| decode_device_id(&b).ok().map(|d| d.iana_mfg_id));
+
+    let chassis = device
+        .execute(ReadOnlyIpmiCmd::GetChassisStatus, deadline)
+        .ok()
+        .and_then(|b| decode_chassis_status(&b).ok());
+
+    let cause = device
+        .execute(ReadOnlyIpmiCmd::GetSystemRestartCause, deadline)
+        .ok()
+        .and_then(|b| decode_restart_cause(&b).ok());
+
+    let _sel_info = device
+        .execute(ReadOnlyIpmiCmd::GetSelInfo, deadline)
+        .ok()
+        .and_then(|b| decode_sel_info(&b).ok());
+
+    if let Ok(b) = device.execute(ReadOnlyIpmiCmd::GetSelTime, deadline) {
+        if let Ok(bmc_now_s) = decode_sel_time(&b) {
+            *bmc_clock = calibrate_bmc_clock(clock.now_realtime_s(), bmc_now_s);
+        }
+    } else {
+        bmc_clock.bmc_present = true;
+    }
+
+    let sel_records = walk_sel_chain(iana_mfg_id, |rec_id| {
+        device
+            .execute(ReadOnlyIpmiCmd::GetSelEntry { record_id: rec_id }, deadline)
+            .map_err(|e| DecodeError::InvalidFormat {
+                context: "ipmi_sel_fetch",
+                detail: e.to_string(),
+            })
+    })
+    .unwrap_or_default();
+
+    *max_sel_record_id = sel_records.iter().map(|r| r.record_id).max();
+    let evs = ipmi_to_fault_events(
+        chassis.as_ref(),
+        cause,
+        &sel_records,
+        bmc_clock,
+        prev_sel_record_id,
+    );
+    let ev_count = evs.len();
+    events.extend(evs);
+    status.push(CollectorStatus {
+        name: "ipmi".to_string(),
+        status: CollectorState::Ok,
+        detail: Some(format!(
+            "{} SEL records, {} events",
+            sel_records.len(),
+            ev_count
+        )),
+    });
+}
+
+fn decode_sel_entries_fixture(bytes: &[u8], iana_mfg_id: Option<u32>) -> Vec<SelRecord> {
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    // Concatenated 19-byte GetSelEntry IPMI responses (cc=0x00, 2B next_id, 16B record).
+    let looks_like_19b = bytes.len() % 19 == 0
+        && bytes
+            .chunks_exact(19)
+            .all(|c| c[0] == 0x00 && (c[5] == 0x02 || c[5] >= 0xC0));
+    if looks_like_19b {
+        let mut out = Vec::new();
+        for chunk in bytes.chunks_exact(19) {
+            if let Ok(entry) = decode_sel_entry_response(chunk, iana_mfg_id) {
+                out.push(entry.record);
+            }
+        }
+        return out;
+    }
+
+    // Concatenated 16-byte raw SEL records.
+    if bytes.len() % 16 == 0 {
+        let mut out = Vec::new();
+        for chunk in bytes.chunks_exact(16) {
+            if let Ok(rec) = decode_sel_record(chunk, iana_mfg_id) {
+                out.push(rec);
+            }
+        }
+        return out;
+    }
+
+    // Single GetSelEntry response buffer.
+    if bytes.len() >= 19 && bytes[0] == 0x00 {
+        if let Ok(entry) = decode_sel_entry_response(bytes, iana_mfg_id) {
+            return vec![entry.record];
+        }
+    }
+
+    Vec::new()
+}
+
+fn collect_chipset_reset(
+    sysfs: &dyn SysfsAccess,
+    events: &mut Vec<FaultEvent>,
+    status: &mut Vec<CollectorStatus>,
+) {
+    match probe_chipset_reset(sysfs) {
+        ChipsetResetStatus::Ok(reading) => {
+            if !reading.flags.is_empty() {
+                let has_sync_flood = reading
+                    .flags
+                    .iter()
+                    .any(|f| f.to_ascii_uppercase().contains("SYNC_FLOOD"));
+                let has_global_thermtrip = reading
+                    .flags
+                    .iter()
+                    .any(|f| f.contains("GLOBAL_RST_OR_THERMTRIP"));
+                let has_pwr_flr = reading.flags.iter().any(|f| f.contains("PWR_FLR"));
+
+                let (severity, code) = if has_sync_flood {
+                    (Severity::Fatal, "CHIPSET_SYNC_FLOOD")
+                } else if has_global_thermtrip {
+                    (Severity::Fatal, "CHIPSET_GLOBAL_RST_THERMTRIP")
+                } else if has_pwr_flr {
+                    (Severity::Error, "CHIPSET_PWR_FLR")
+                } else {
+                    (Severity::Warning, "CHIPSET_RESET_FLAGS")
+                };
+
+                let mut ev = FaultEvent::new(
+                    format!("chipset-reset-{}", reading.bdf),
+                    Subsystem::ChipsetReset,
+                    severity,
+                    code,
+                    format!(
+                        "Chipset {} ({:04x}:{:04x}) reset status=0x{:08x} flags=[{}]",
+                        reading.bdf,
+                        reading.vendor_id,
+                        reading.device_id,
+                        reading.status_reg,
+                        reading.flags.join(",")
+                    ),
+                );
+                ev.correlation_keys
+                    .push(CorrelationKey::PcieBdf(reading.bdf.clone()));
+                ev.details = json!({
+                    "bdf": reading.bdf,
+                    "vendor_id": format!("0x{:04x}", reading.vendor_id),
+                    "device_id": format!("0x{:04x}", reading.device_id),
+                    "status_reg": format!("0x{:08x}", reading.status_reg),
+                    "flags": reading.flags,
+                });
+                events.push(ev);
+            }
+            status.push(CollectorStatus {
+                name: "chipset_reset".to_string(),
+                status: CollectorState::Ok,
+                detail: Some(format!(
+                    "bdf={} status_reg=0x{:08x}",
+                    reading.bdf, reading.status_reg
+                )),
+            });
+        }
+        ChipsetResetStatus::SkippedLockdown { mode } => {
+            status.push(CollectorStatus {
+                name: "chipset_reset".to_string(),
+                status: CollectorState::Skipped,
+                detail: Some(format!("skipped_lockdown:{mode}")),
+            });
+        }
+        ChipsetResetStatus::SkippedRequiresKernelInterface { reason } => {
+            status.push(CollectorStatus {
+                name: "chipset_reset".to_string(),
+                status: CollectorState::Skipped,
+                detail: Some(reason),
+            });
+        }
+        ChipsetResetStatus::Unavailable { reason } => {
+            status.push(CollectorStatus {
+                name: "chipset_reset".to_string(),
+                status: CollectorState::Unavailable,
+                detail: Some(reason),
+            });
+        }
+    }
+}
+
+fn read_u64_sysfs(sysfs: &dyn SysfsAccess, rel: &str) -> Option<u64> {
+    sysfs.read_to_string(rel).ok()?.trim().parse::<u64>().ok()
+}
+
+fn read_trimmed(sysfs: &dyn SysfsAccess, rel: &str) -> Option<String> {
+    let s = sysfs.read_to_string(rel).ok()?;
+    let clean = sanitize_control_chars(s.trim());
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+fn read_link_width(sysfs: &dyn SysfsAccess, rel: &str) -> Option<u32> {
+    let raw = read_trimmed(sysfs, rel)?;
+    let stripped = raw
+        .strip_prefix('x')
+        .or_else(|| raw.strip_prefix('X'))
+        .unwrap_or(&raw);
+    let w = stripped.parse::<u32>().ok()?;
+    if w == 0 || w == 255 {
+        None
+    } else {
+        Some(w)
+    }
+}
+
+fn extract_parent_bdf(link_target: &str, self_bdf: &str) -> Option<String> {
+    let parts: Vec<&str> = link_target.split('/').collect();
+    let mut parent = None;
+    for seg in parts {
+        if seg == self_bdf {
+            break;
+        }
+        if is_pci_bdf(seg) {
+            parent = Some(seg.to_string());
+        }
+    }
+    parent
+}
+
+fn is_pci_bdf(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 12 {
+        return false;
+    }
+    bytes[4] == b':'
+        && bytes[7] == b':'
+        && bytes[10] == b'.'
+        && bytes[0..4].iter().all(u8::is_ascii_hexdigit)
+        && bytes[5..7].iter().all(u8::is_ascii_hexdigit)
+        && bytes[8..10].iter().all(u8::is_ascii_hexdigit)
+        && bytes[11].is_ascii_hexdigit()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hwbox_os::MockClock;
+    use hwbox_proto::report::{RebootCategory, VerdictPriority};
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COLLECT_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let n = COLLECT_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "hwbox-collect-test-{}-{}-{n}",
+            std::process::id(),
+            tag
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn write_fixture(root: &std::path::Path, rel: &str, bytes: &[u8]) {
+        let full = root.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).expect("create parent");
+        }
+        fs::write(full, bytes).expect("write fixture");
+    }
+
+    #[test]
+    fn collect_idempotent_lockdown_bert_degraded_and_watchdog_p3() {
+        let base = temp_dir("idempotent");
+        let sysfs_root = base.join("sysroot");
+        let state_dir = base.join("state");
+        fs::create_dir_all(&sysfs_root).expect("mkdir sysroot");
+
+        write_fixture(
+            &sysfs_root,
+            "proc/sys/kernel/random/boot_id",
+            b"11111111-2222-3333-4444-555555555555\n",
+        );
+        write_fixture(&sysfs_root, "proc/sys/kernel/hostname", b"node-sim-01\n");
+        write_fixture(&sysfs_root, "proc/sys/kernel/osrelease", b"6.6.0-sim\n");
+        write_fixture(
+            &sysfs_root,
+            "sys/kernel/security/lockdown",
+            b"none [integrity] confidentiality\n",
+        );
+        write_fixture(
+            &sysfs_root,
+            "sys/class/watchdog/watchdog0/bootstatus",
+            b"0x20\n",
+        );
+        // BERT header present WITHOUT data/BERT -> must mark bert_data_unavailable_old_kernel
+        let mut bert = vec![0u8; 48];
+        bert[0..4].copy_from_slice(b"BERT");
+        bert[4..8].copy_from_slice(&48u32.to_le_bytes());
+        let sum: u8 = bert.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        bert[9] = 0u8.wrapping_sub(sum);
+        write_fixture(&sysfs_root, "sys/firmware/acpi/tables/BERT", &bert);
+
+        let sysfs = RealSysfs::with_root(&sysfs_root);
+        let run_dir = base.join("run");
+        fs::create_dir_all(&run_dir).expect("mkdir run");
+        let sentinel_sock = run_dir.join("ingest.sock");
+        fs::write(&sentinel_sock, b"live-watch-socket-sentinel").expect("write sentinel");
+
+        let clock: Arc<dyn Clock> = Arc::new(MockClock::from_secs(1_700_000_000, 100));
+        let cfg = HwboxConfig {
+            state_dir,
+            run_dir,
+            providers_dirs: Vec::new(),
+            enable_turbostat: false,
+            enable_sensors: false,
+            ..HwboxConfig::default()
+        };
+
+        // First collect saves incident
+        let first = run_collect_with(&cfg, &sysfs, clock.clone(), false).expect("first collect");
+        assert!(
+            sentinel_sock.is_file(),
+            "hwbox collect must never unlink or delete an existing ingest.sock"
+        );
+        let CollectOutcome::Saved { report, .. } = first else {
+            panic!("expected Saved on first collect");
+        };
+        assert_eq!(report.host.hostname, "node-sim-01");
+        assert_eq!(report.host.lockdown, "integrity");
+        assert_eq!(report.verdict.priority, VerdictPriority::P3);
+        assert_eq!(report.verdict.category, RebootCategory::WatchdogTimeout);
+        assert!(report.collectors_status.iter().any(|c| {
+            c.name == "acpi_bert"
+                && c.status == CollectorState::Degraded
+                && c.detail.as_deref() == Some("bert_data_unavailable_old_kernel")
+        }));
+        assert!(report
+            .collectors_status
+            .iter()
+            .any(|c| { c.name == "chipset_reset" && c.status == CollectorState::Skipped }));
+
+        // Second collect with same boot_id and force=false skips idempotently
+        let second = run_collect_with(&cfg, &sysfs, clock.clone(), false).expect("second collect");
+        assert!(matches!(
+            second,
+            CollectOutcome::SkippedAlreadyCollected { .. }
+        ));
+
+        // Third collect with force=true saves a second distinct incident
+        let third = run_collect_with(&cfg, &sysfs, clock, true).expect("third collect");
+        let CollectOutcome::Saved {
+            report: report2, ..
+        } = third
+        else {
+            panic!("expected Saved on --force collect");
+        };
+        assert_ne!(report.incident_id, report2.incident_id);
+        assert!(report.incident_id < report2.incident_id);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sel_fixture_decoder_handles_19b_responses_and_16b_raw_records() {
+        // 16-byte standard SEL record: record_id=1, type=0x02, sensor_type=0x07 (Processor), offset=0x01 (Thermal Trip)
+        let mut rec16 = [0u8; 16];
+        rec16[0..2].copy_from_slice(&1u16.to_le_bytes());
+        rec16[2] = 0x02;
+        rec16[3..7].copy_from_slice(&1_700_000_000u32.to_le_bytes());
+        rec16[10] = 0x07;
+        rec16[11] = 0x01;
+        rec16[12] = 0x6F;
+        rec16[13] = 0x01;
+
+        let from_16 = decode_sel_entries_fixture(&rec16, None);
+        assert_eq!(from_16.len(), 1);
+        assert_eq!(from_16[0].record_id, 1);
+
+        let mut resp19 = Vec::with_capacity(19);
+        resp19.push(0x00); // completion code OK
+        resp19.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        resp19.extend_from_slice(&rec16);
+
+        let from_19 = decode_sel_entries_fixture(&resp19, None);
+        assert_eq!(from_19.len(), 1);
+        assert_eq!(from_19[0].record_id, 1);
+    }
+}

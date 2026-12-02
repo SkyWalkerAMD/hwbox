@@ -1,0 +1,37 @@
+# hwbox configuration file
+# Copy to /etc/hwbox/hwbox.toml and adjust as needed.
+# All values shown below are the built-in defaults.
+
+# Persistent directory for blackbox.ring, incidents/, and boot/SEL watermarks.
+state_dir = "/var/lib/hwbox"
+
+# Runtime directory for the hwbox-ingest-v1 Unix datagram socket (ingest.sock).
+run_dir = "/run/hwbox"
+
+# Directories scanned in lexicographic order for drop-in exec-json providers (*.toml).
+providers_dirs = [
+    "/etc/hwbox/providers.d",
+    "/usr/lib/hwbox/providers.d",
+]
+
+# FIFO retention cap on stored incident directories (protects against reboot storms).
+retention_max_incidents = 50
+
+# Fixed pre-allocated size of <state_dir>/blackbox.ring in bytes (8 MiB = 32768 x 256B frames).
+ring_size_bytes = 8388608
+
+# Telemetry and hardware fault polling interval for `hwbox watch` in milliseconds.
+watch_interval_ms = 1000
+
+# Inactivity threshold before Priority-1 Unix datagram ingest falls back to lower providers.
+ingest_stale_timeout_ms = 3000
+
+# Optional off-box UDP mirror endpoint for surviving instant PSU/VRM hard resets.
+# Example uses RFC 5737 TEST-NET-1 documentation address; replace with your receiver address.
+# udp_mirror = "192.0.2.10:9420"
+
+# Enable Priority-3 resident `turbostat` telemetry provider when available in PATH.
+enable_turbostat = true
+
+# Enable Priority-4 `sensors -j` supplemental temperature provider when available in PATH.
+enable_sensors = true

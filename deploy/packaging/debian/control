@@ -1,0 +1,18 @@
+Source: hwbox
+Section: admin
+Priority: optional
+Maintainer: hwbox Maintainers <maintainers@example.invalid>
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.6.2
+Homepage: https://github.com/SkyWalkerAMD/hwbox
+Rules-Requires-Root: no
+
+Package: hwbox
+Architecture: amd64
+Depends: ${misc:Depends}
+Description: Read-only Linux hardware fault blackbox and reboot analyzer
+ hwbox is a read-only Linux hardware fault blackbox and reboot root-cause
+ analyzer designed for production servers and high-frequency workstations.
+ It correlates ACPI BERT/CPER, pstore, BMC IPMI SEL, EDAC, PCIe AER, NVMe
+ SMART/Error Log, watchdog bootstatus, and a 256-byte fixed-size telemetry
+ blackbox ring buffer into structured P0-P4 incident reports.

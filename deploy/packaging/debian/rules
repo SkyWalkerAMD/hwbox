@@ -1,0 +1,29 @@
+#!/usr/bin/make -f
+
+export DH_VERBOSE = 1
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	if [ -n "$(HWBOX_PREBUILT_BIN)" ] && [ -x "$(HWBOX_PREBUILT_BIN)" ]; then \
+		cp "$(HWBOX_PREBUILT_BIN)" ./hwbox; \
+	else \
+		cargo build --release --locked -p hwbox-cli; \
+		cp target/release/hwbox ./hwbox; \
+	fi
+
+override_dh_auto_install:
+	install -D -m 0755 ./hwbox debian/hwbox/usr/bin/hwbox
+	install -D -m 0644 deploy/hwbox-collect.service debian/hwbox/lib/systemd/system/hwbox-collect.service
+	install -D -m 0644 deploy/hwbox-watch.service debian/hwbox/lib/systemd/system/hwbox-watch.service
+	install -D -m 0644 deploy/hwbox.toml.example debian/hwbox/etc/hwbox/hwbox.toml.example
+	install -D -m 0644 deploy/providers.d.example/90-custom-json.toml.example debian/hwbox/etc/hwbox/providers.d/90-custom-json.toml.example
+	install -D -m 0644 LICENSE debian/hwbox/usr/share/doc/hwbox/LICENSE
+	install -D -m 0644 README.md debian/hwbox/usr/share/doc/hwbox/README.md
+	install -D -m 0644 CHANGELOG.md debian/hwbox/usr/share/doc/hwbox/CHANGELOG.md
+	install -d -m 0755 debian/hwbox/var/lib/hwbox
+
+override_dh_auto_clean:
+	rm -f ./hwbox
+	dh_auto_clean

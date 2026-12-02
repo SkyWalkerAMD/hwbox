@@ -1,0 +1,430 @@
+#!/usr/bin/env python3
+"""Strict JSON Schema Draft-07 validator for hwbox schemas and JSON outputs.
+
+Usage:
+  python3 tests/validate_schemas.py
+  python3 tests/validate_schemas.py --check-schemas
+  python3 tests/validate_schemas.py --schema schemas/hwbox-api-v1.schema.json response.json
+  hwbox api version --api 1 | python3 tests/validate_schemas.py --schema schemas/hwbox-api-v1.schema.json -
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+try:
+    from jsonschema import Draft7Validator
+    from jsonschema.exceptions import SchemaError
+except ImportError:
+    sys.stderr.write(
+        "error: Python package 'jsonschema' is required.\n"
+        "Install with: python3 -m pip install jsonschema\n"
+        "Or run with: uv run --with jsonschema python tests/validate_schemas.py\n"
+    )
+    sys.exit(2)
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCHEMAS_DIR = REPO_ROOT / "schemas"
+
+
+def load_json(path: Path) -> Any:
+    with path.open("r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def load_validator(schema_path: Path) -> Draft7Validator:
+    schema = load_json(schema_path)
+    Draft7Validator.check_schema(schema)
+    return Draft7Validator(schema)
+
+
+def format_errors(validator: Draft7Validator, instance: Any) -> list[str]:
+    errs = sorted(validator.iter_errors(instance), key=lambda e: list(e.path))
+    out: list[str] = []
+    for err in errs:
+        loc = "/".join(str(p) for p in err.path) or "<root>"
+        out.append(f"{loc}: {err.message}")
+    return out
+
+
+def make_valid_event() -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "event_id": "evt-0001",
+        "timestamp_ns": 1700000000123456789,
+        "aligned_ts_s": 1700000000,
+        "clock_delta_s": -2,
+        "subsystem": "memory_edac",
+        "severity": "fatal",
+        "code": "EDAC_MEM_UE",
+        "summary": "Uncorrectable ECC error on DIMM_A1",
+        "correlation_keys": [
+            {"kind": "dimm_locator", "value": "DIMM_A1"},
+            {"kind": "smbios_handle", "value": 44},
+            {"kind": "cpu_socket", "value": 0},
+            {"kind": "pcie_bdf", "value": "0000:3b:00.0"},
+            {"kind": "boot_id", "value": "11111111-2222-3333-4444-555555555555"},
+        ],
+        "details": {
+            "mc": "mc0",
+            "dimm_id": "dimm0",
+            "serial": "SN-SIM-0001",
+        },
+        "raw_hex": "deadbeef0102",
+    }
+
+
+def make_valid_report() -> dict[str, Any]:
+    event = make_valid_event()
+    return {
+        "schema_version": 1,
+        "incident_id": "20261202T073000Z-11111111",
+        "kind": "boot_collect",
+        "created_at_s": 1796196600,
+        "boot_id": "11111111-2222-3333-4444-555555555555",
+        "prev_boot_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        "host": {
+            "hostname": "node-sim-01",
+            "kernel": "6.8.0-generic",
+            "arch": "x86_64",
+            "lockdown": "integrity",
+            "secure_boot": True,
+        },
+        "verdict": {
+            "priority": "P2",
+            "category": "memory_ecc_ue",
+            "confidence": "high",
+            "summary": "Uncorrectable ECC memory fault corroborated across CPER and EDAC.",
+            "primary_evidence_ids": ["evt-0001"],
+            "secondary_evidence_ids": [],
+            "conflicts": [],
+        },
+        "bmc_clock": {
+            "bmc_present": True,
+            "bmc_clock_valid": True,
+            "delta_s": -2,
+            "host_sample_s": 1796196600,
+            "bmc_sample_s": 1796196602,
+        },
+        "silent_reset_summary": {
+            "window_frames_10s": 10,
+            "peak_pkg_power_w": 285.5,
+            "peak_psu_input_w": 540.0,
+            "peak_cpu_temp_c": 84.25,
+            "peak_dimm_temp_c": 52.0,
+            "peak_vrm_temp_c": 71.5,
+            "peak_core_mhz": 4800,
+            "min_vcore_mv": 1150,
+            "throttle_flags_seen": 1,
+            "delta_pkg_power_w": 42.5,
+            "delta_cpu_busy_pct": 18.2,
+            "precursor_soft_errors_5m": ["EDAC_CE_STORM:mc0/dimm0"],
+        },
+        "baseline_snapshot": {
+            "provider": "custom-json-monitor",
+            "hostname": "node-sim-01",
+        },
+        "correlations": [
+            {
+                "key": {"kind": "dimm_locator", "value": "DIMM_A1"},
+                "subsystems": ["acpi_cper", "memory_edac"],
+                "event_ids": ["evt-0001"],
+                "summary": "Correlated DIMM_A1 fault",
+            }
+        ],
+        "timeline": [
+            {
+                "aligned_ts_s": 1700000000,
+                "source": "edac",
+                "subsystem": "memory_edac",
+                "severity": "fatal",
+                "event_id": "evt-0001",
+                "summary": "Uncorrectable ECC error on DIMM_A1",
+            }
+        ],
+        "events": [event],
+        "collectors_status": [
+            {
+                "name": "ipmi",
+                "status": "ok",
+                "detail": None,
+            },
+            {
+                "name": "chipset_reset",
+                "status": "skipped",
+                "detail": "lockdown=integrity",
+            },
+        ],
+    }
+
+
+def make_valid_api_ok() -> dict[str, Any]:
+    return {
+        "api": 1,
+        "action": "version",
+        "ok": True,
+        "product": "hwbox",
+        "product_version": "0.1.0",
+        "request_id": "req-01.abc_XYZ",
+        "mode": "ro",
+        "data": {
+            "api_versions": [1],
+        },
+    }
+
+
+def make_valid_api_err() -> dict[str, Any]:
+    return {
+        "api": 1,
+        "action": "report",
+        "ok": False,
+        "product": "hwbox",
+        "product_version": "0.1.0",
+        "request_id": None,
+        "mode": "ro",
+        "error": {
+            "code": "not_found",
+            "reason": "incident_not_found",
+            "changed": "no",
+            "product_exit": None,
+            "message": "incident does not exist",
+            "details": {
+                "incident_id": "missing-id",
+            },
+        },
+    }
+
+
+def run_self_tests() -> int:
+    failures: list[str] = []
+
+    event_validator = load_validator(SCHEMAS_DIR / "event-v1.schema.json")
+    report_validator = load_validator(SCHEMAS_DIR / "report-v1.schema.json")
+    api_validator = load_validator(SCHEMAS_DIR / "hwbox-api-v1.schema.json")
+
+    def expect_valid(name: str, validator: Draft7Validator, doc: Any) -> None:
+        errs = format_errors(validator, doc)
+        if errs:
+            failures.append(f"[expected VALID] {name} failed: {'; '.join(errs)}")
+
+    def expect_invalid(name: str, validator: Draft7Validator, doc: Any) -> None:
+        errs = format_errors(validator, doc)
+        if not errs:
+            failures.append(f"[expected INVALID] {name} unexpectedly passed validation")
+
+    # --- event-v1 positive & negative fixtures ---
+    valid_evt = make_valid_event()
+    expect_valid("event-v1 canonical", event_validator, valid_evt)
+
+    minimal_evt = copy.deepcopy(valid_evt)
+    minimal_evt["timestamp_ns"] = None
+    minimal_evt["aligned_ts_s"] = None
+    minimal_evt["clock_delta_s"] = None
+    minimal_evt["correlation_keys"] = []
+    minimal_evt["raw_hex"] = None
+    expect_valid("event-v1 nullable fields", event_validator, minimal_evt)
+
+    bad_evt_ver = copy.deepcopy(valid_evt)
+    bad_evt_ver["schema_version"] = 2
+    expect_invalid("event-v1 wrong schema_version", event_validator, bad_evt_ver)
+
+    bad_evt_sub = copy.deepcopy(valid_evt)
+    bad_evt_sub["subsystem"] = "unknown_bus"
+    expect_invalid("event-v1 invalid subsystem", event_validator, bad_evt_sub)
+
+    bad_evt_sev = copy.deepcopy(valid_evt)
+    bad_evt_sev["severity"] = "critical"
+    expect_invalid("event-v1 invalid severity", event_validator, bad_evt_sev)
+
+    bad_evt_key = copy.deepcopy(valid_evt)
+    bad_evt_key["correlation_keys"] = [{"kind": "smbios_handle", "value": "not-an-int"}]
+    expect_invalid("event-v1 invalid CorrelationKey value type", event_validator, bad_evt_key)
+
+    bad_evt_extra = copy.deepcopy(valid_evt)
+    bad_evt_extra["unexpected_field"] = True
+    expect_invalid("event-v1 extra property rejected", event_validator, bad_evt_extra)
+
+    bad_evt_hex = copy.deepcopy(valid_evt)
+    bad_evt_hex["raw_hex"] = "zzzz"
+    expect_invalid("event-v1 invalid raw_hex", event_validator, bad_evt_hex)
+
+    # --- report-v1 positive & negative fixtures ---
+    valid_rep = make_valid_report()
+    expect_valid("report-v1 boot_collect canonical", report_validator, valid_rep)
+
+    runtime_rep = copy.deepcopy(valid_rep)
+    runtime_rep["kind"] = "runtime_fault"
+    runtime_rep["prev_boot_id"] = None
+    runtime_rep["silent_reset_summary"] = None
+    runtime_rep["baseline_snapshot"] = None
+    runtime_rep["verdict"]["priority"] = "P2"
+    runtime_rep["verdict"]["category"] = "runtime_hardware_fault"
+    runtime_rep["verdict"]["confidence"] = "medium"
+    expect_valid("report-v1 runtime_fault with null optionals", report_validator, runtime_rep)
+
+    # Verify all 15 RebootCategory enum values are accepted.
+    all_categories = [
+        "graceful_shutdown",
+        "remote_bmc_reset",
+        "power_loss",
+        "psu_failure",
+        "thermal_trip",
+        "vrm_protection",
+        "hw_mce_fatal",
+        "memory_ecc_ue",
+        "pcie_fatal",
+        "sync_flood",
+        "kernel_panic",
+        "watchdog_timeout",
+        "silent_hard_reset",
+        "runtime_hardware_fault",
+        "unknown",
+    ]
+    for cat in all_categories:
+        doc = copy.deepcopy(valid_rep)
+        doc["verdict"]["category"] = cat
+        expect_valid(f"report-v1 category={cat}", report_validator, doc)
+
+    bad_rep_prio = copy.deepcopy(valid_rep)
+    bad_rep_prio["verdict"]["priority"] = "p0"
+    expect_invalid("report-v1 lowercase priority rejected", report_validator, bad_rep_prio)
+
+    bad_rep_cat = copy.deepcopy(valid_rep)
+    bad_rep_cat["verdict"]["category"] = "mystery_reboot"
+    expect_invalid("report-v1 unknown RebootCategory rejected", report_validator, bad_rep_cat)
+
+    bad_rep_collector = copy.deepcopy(valid_rep)
+    bad_rep_collector["collectors_status"] = [{"name": "ipmi", "status": "failed", "detail": None}]
+    expect_invalid("report-v1 invalid collector status rejected", report_validator, bad_rep_collector)
+
+    bad_rep_missing = copy.deepcopy(valid_rep)
+    del bad_rep_missing["bmc_clock"]
+    expect_invalid("report-v1 missing required bmc_clock rejected", report_validator, bad_rep_missing)
+
+    # --- hwbox-api-v1 positive & negative fixtures ---
+    valid_ok = make_valid_api_ok()
+    expect_valid("hwbox-api-v1 ok=true canonical", api_validator, valid_ok)
+
+    valid_err = make_valid_api_err()
+    expect_valid("hwbox-api-v1 ok=false canonical", api_validator, valid_err)
+
+    bad_api_both = copy.deepcopy(valid_ok)
+    bad_api_both["error"] = valid_err["error"]
+    expect_invalid("hwbox-api-v1 ok=true with both data and error rejected", api_validator, bad_api_both)
+
+    bad_api_no_data = copy.deepcopy(valid_ok)
+    del bad_api_no_data["data"]
+    expect_invalid("hwbox-api-v1 ok=true missing data rejected", api_validator, bad_api_no_data)
+
+    bad_api_err_with_data = copy.deepcopy(valid_err)
+    bad_api_err_with_data["data"] = {}
+    expect_invalid("hwbox-api-v1 ok=false with data rejected", api_validator, bad_api_err_with_data)
+
+    bad_api_no_err = copy.deepcopy(valid_err)
+    del bad_api_no_err["error"]
+    expect_invalid("hwbox-api-v1 ok=false missing error rejected", api_validator, bad_api_no_err)
+
+    bad_api_reqid_space = copy.deepcopy(valid_ok)
+    bad_api_reqid_space["request_id"] = "bad request id"
+    expect_invalid("hwbox-api-v1 invalid request_id whitespace rejected", api_validator, bad_api_reqid_space)
+
+    bad_api_reqid_len = copy.deepcopy(valid_ok)
+    bad_api_reqid_len["request_id"] = "a" * 65
+    expect_invalid("hwbox-api-v1 request_id > 64 chars rejected", api_validator, bad_api_reqid_len)
+
+    bad_api_changed = copy.deepcopy(valid_err)
+    bad_api_changed["error"]["changed"] = "yes"
+    expect_invalid("hwbox-api-v1 error.changed != no rejected", api_validator, bad_api_changed)
+
+    bad_api_exit = copy.deepcopy(valid_err)
+    bad_api_exit["error"]["product_exit"] = 1
+    expect_invalid("hwbox-api-v1 error.product_exit != null rejected", api_validator, bad_api_exit)
+
+    bad_api_code = copy.deepcopy(valid_err)
+    bad_api_code["error"]["code"] = "unauthorized"
+    expect_invalid("hwbox-api-v1 unknown error.code rejected", api_validator, bad_api_code)
+
+    bad_api_mode = copy.deepcopy(valid_ok)
+    bad_api_mode["mode"] = "admin"
+    expect_invalid("hwbox-api-v1 invalid mode rejected", api_validator, bad_api_mode)
+
+    if failures:
+        for item in failures:
+            sys.stderr.write(f"FAIL: {item}\n")
+        return 1
+
+    print("validate_schemas: OK (3 Draft-07 schemas verified + all positive/negative fixtures passed)")
+    return 0
+
+
+def validate_single(schema_path: Path, json_target: str) -> int:
+    try:
+        validator = load_validator(schema_path)
+    except (OSError, json.JSONDecodeError, SchemaError) as exc:
+        sys.stderr.write(f"FAIL: failed to load schema {schema_path}: {exc}\n")
+        return 1
+
+    try:
+        if json_target == "-":
+            raw = sys.stdin.read()
+            instance = json.loads(raw)
+        else:
+            instance = load_json(Path(json_target))
+    except (OSError, json.JSONDecodeError) as exc:
+        sys.stderr.write(f"FAIL: failed to parse JSON input ({json_target}): {exc}\n")
+        return 1
+
+    errs = format_errors(validator, instance)
+    if errs:
+        sys.stderr.write(f"FAIL: {json_target} failed validation against {schema_path}:\n")
+        for err in errs:
+            sys.stderr.write(f"  - {err}\n")
+        return 1
+
+    print(f"validate_schemas: OK ({json_target} conforms to {schema_path.name})")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        description="Validate hwbox Draft-07 JSON Schemas and JSON payloads."
+    )
+    parser.add_argument(
+        "--check-schemas",
+        action="store_true",
+        help="Validate all schemas in schemas/ and run built-in positive/negative fixtures (default).",
+    )
+    parser.add_argument(
+        "--schema",
+        type=Path,
+        default=None,
+        help="Path to a specific JSON Schema file to validate against.",
+    )
+    parser.add_argument(
+        "json_input",
+        nargs="?",
+        default=None,
+        help="Path to JSON file to validate, or '-' to read JSON from stdin.",
+    )
+
+    args = parser.parse_args(argv)
+
+    if args.schema is not None:
+        if not args.json_input:
+            parser.error("--schema requires a JSON file path or '-' for stdin")
+        return validate_single(args.schema, args.json_input)
+
+    if args.json_input is not None:
+        parser.error("positional json_input requires --schema <path>")
+
+    return run_self_tests()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
