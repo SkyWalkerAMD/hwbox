@@ -1,3 +1,17 @@
+hwbox (0.1.2-1) unstable; urgency=medium
+
+  * Release v0.1.2:
+    - Prevent systemctl restart P0 false positives via MARKER_SERVICE_STOP (7),
+      is_host_shutting_down() probe, strict cross-boot_id blackbox isolation,
+      and terminal shutdown validation.
+    - Upgrade drop-in exec-json provider engine with wildcard aggregation
+      prefixes (sum/max/min/avg/any_true/any_eq), nested wildcards, 4096-node
+      cap, fallback pointer lists, all 18 physical quantities, and baseline
+      ok_pointer checking.
+    - Add `hwbox doctor --test-providers` live provider validation workflow.
+
+ -- hwbox Maintainers <maintainers@example.invalid>  Wed, 02 Dec 2026 20:15:00 +0900
+
 hwbox (0.1.1-1) unstable; urgency=medium
 
   * Release v0.1.1:

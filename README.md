@@ -4,7 +4,7 @@
 **只读型 Linux 硬件故障黑匣子与重启根因分析工具**
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Version: 0.1.1](https://img.shields.io/badge/Version-0.1.1-green.svg)](CHANGELOG.md)
+[![Version: 0.1.2](https://img.shields.io/badge/Version-0.1.2-green.svg)](CHANGELOG.md)
 
 ---
 
@@ -39,7 +39,7 @@
 | Priority | Provider (`provider_kind`) | Transport / Source | Fallback Behavior |
 | --- | --- | --- | --- |
 | **1** | `ingest` (`1`) | Unix Datagram socket (`/run/hwbox/ingest.sock`) carrying 256B `hwbox-ingest-v1` frames | Falls back if no valid frame arrives within `ingest_stale_timeout_ms` (default `3000 ms`) |
-| **2** | `exec_json` (`2`) | Drop-in executables configured in `/etc/hwbox/providers.d/*.toml` (`ok_pointer` + RFC 6901 JSON Pointer `[map]`) | Enforces root ownership & non-writable mode (`0o022`), clean env, monotonic timeout; falls back if command fails or `ok_pointer` is `false` |
+| **2** | `exec_json` (`2`) | Drop-in executables configured in `/etc/hwbox/providers.d/*.toml` (`ok_pointer`, wildcard aggregation `sum:`/`max:`/`min:`/`avg:`/`any_true:`/`any_eq:`, nested `*`, ordered fallback pointer lists, 4096-node cap) | Enforces root ownership & non-writable mode (`0o022`), clean env, monotonic timeout; falls back if command fails or `ok_pointer` is `false`; verify live via `hwbox doctor --test-providers` |
 | **3** | `turbostat` (`3`) | Resident `turbostat --Summary --quiet` child process | Dynamic header column binding; falls back if binary is absent or exits |
 | **4** | `sensors` (`4`) | Supplemental `sensors -j` overlay | Fills only missing temperature channels (VRM/DIMM/board); never overwrites higher-priority values |
 | **5** | `native_linux` (`5`) | Pure-Rust sysfs/procfs reader (`hwmon`, `intel-rapl` with wraparound handling, `cpufreq`, `/proc/stat`, `/proc/meminfo`) | Always available baseline fallback |
@@ -73,11 +73,12 @@ rustup target add x86_64-unknown-linux-musl
 cargo build --release --locked --target x86_64-unknown-linux-musl -p hwbox-cli
 ```
 
-### Verify Host Readiness
+### Verify Host Readiness & Test Drop-in Providers
 
 ```bash
 sudo hwbox doctor
 sudo hwbox doctor --json
+sudo hwbox doctor --test-providers
 ```
 
 ---
@@ -86,7 +87,7 @@ sudo hwbox doctor --json
 
 | Subcommand | Description |
 | --- | --- |
-| `hwbox doctor [--config PATH] [--json] [--state-dir DIR]` | Audit firmware/kernel readiness (IPMI, BERT, pstore, kdump, persistent journald, EDAC, PCIe AER, watchdog, Lockdown, telemetry providers) and print remediation hints. |
+| `hwbox doctor [--config PATH] [--json] [--state-dir DIR] [--test-providers]` | Audit firmware/kernel readiness (IPMI, BERT, pstore, kdump, persistent journald, EDAC, PCIe AER, watchdog, Lockdown, telemetry providers) and print remediation hints. Pass `--test-providers` to run opt-in live trust & field-extraction tests on `/etc/hwbox/providers.d/*.toml` (default off). |
 | `hwbox collect [--config PATH] [--force] [--state-dir DIR]` | Run early-boot forensic collection idempotently per `boot_id`, save incident report + raw artifacts, enforce FIFO retention quota (default 50). |
 | `hwbox watch [--config PATH] [--once] [--state-dir DIR]` | Continuously sample telemetry into `blackbox.ring` (+ optional UDP mirror), watch `/dev/kmsg` / EDAC / PCIe AER / BMC SEL / NVMe, and freeze `runtime_fault` incidents. |
 | `hwbox analyze [latest\|<incident_id>] [--state-dir DIR]` | Print a human-readable summary of verdict, conflicts, cross-subsystem correlations, aligned timeline, and `SilentResetSummary`. |

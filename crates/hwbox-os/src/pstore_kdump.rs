@@ -206,6 +206,76 @@ pub fn read_wtmp_bytes(sysfs: &dyn SysfsAccess) -> Result<Vec<u8>, OsError> {
     sysfs.read_bytes("var/log/wtmp")
 }
 
+/// Pure read-only probe indicating whether the host OS is actively shutting down
+/// (vs. a routine `systemctl restart` / `systemctl stop` of `hwbox-watch.service`).
+///
+/// Honors `HWBOX_HOST_SHUTTING_DOWN=1|0` for deterministic offline testing.
+pub fn is_host_shutting_down(sysfs: &dyn SysfsAccess) -> bool {
+    let override_val = std::env::var("HWBOX_HOST_SHUTTING_DOWN").ok();
+    is_host_shutting_down_with_override(sysfs, override_val.as_deref())
+}
+
+fn is_host_shutting_down_with_override(
+    sysfs: &dyn SysfsAccess,
+    env_override: Option<&str>,
+) -> bool {
+    if let Some(raw) = env_override {
+        let trimmed = raw.trim();
+        if trimmed == "1" {
+            return true;
+        }
+        if trimmed == "0" {
+            return false;
+        }
+    }
+
+    if sysfs.exists("run/systemd/shutdown/scheduled") {
+        return true;
+    }
+
+    if let Ok(content) = sysfs.read_to_string("run/nologin") {
+        let lower = content.to_ascii_lowercase();
+        if lower.contains("shutdown")
+            || lower.contains("going down")
+            || lower.contains("poweroff")
+            || lower.contains("reboot")
+            || lower.contains("halt")
+        {
+            return true;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("HWBOX_SYSFS_ROOT").is_none() {
+            let bin = ["/usr/bin/systemctl", "/bin/systemctl"]
+                .into_iter()
+                .find(|p| Path::new(p).is_file())
+                .unwrap_or("systemctl");
+
+            let mut cmd = Command::new(bin);
+            cmd.env_clear()
+                .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+                .env("LC_ALL", "C")
+                .arg("is-system-running");
+
+            if let Ok(output) = run_command_bounded(
+                &mut cmd,
+                "systemctl",
+                Duration::from_millis(300),
+                1024,
+                1024,
+            ) {
+                if String::from_utf8_lossy(&output.stdout).trim() == "stopping" {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
 #[cfg(any(target_os = "linux", test))]
 struct BoundedCommandOutput {
     status: ExitStatus,
@@ -563,6 +633,64 @@ mod tests {
                 },
             ]
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn host_shutdown_probe_honors_override_scheduled_and_nologin() {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "hwbox-shutdown-probe-test-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let sysfs = RealSysfs::with_root(&root);
+
+        // Absent files -> false
+        assert!(!is_host_shutting_down_with_override(&sysfs, None));
+        // Override "1" -> true even without files
+        assert!(is_host_shutting_down_with_override(&sysfs, Some("1")));
+        assert!(is_host_shutting_down_with_override(&sysfs, Some(" 1 \n")));
+
+        // run/nologin with non-shutdown boot message -> false
+        fs::create_dir_all(root.join("run")).unwrap();
+        fs::write(
+            root.join("run/nologin"),
+            b"System is booting up. Unprivileged users are not permitted to log in yet.\n",
+        )
+        .unwrap();
+        assert!(!is_host_shutting_down_with_override(&sysfs, None));
+
+        // run/nologin with shutdown hints -> true
+        for msg in [
+            "System is going down for maintenance",
+            "Scheduled SHUTDOWN in progress",
+            "Host PowerOff initiated",
+            "Initiating system reboot now",
+            "Preparing system halt",
+        ] {
+            fs::write(root.join("run/nologin"), msg.as_bytes()).unwrap();
+            assert!(
+                is_host_shutting_down_with_override(&sysfs, None),
+                "expected shutdown hint to match: {msg}"
+            );
+        }
+
+        // Remove nologin, create run/systemd/shutdown/scheduled -> true
+        fs::remove_file(root.join("run/nologin")).unwrap();
+        assert!(!is_host_shutting_down_with_override(&sysfs, None));
+        fs::create_dir_all(root.join("run/systemd/shutdown")).unwrap();
+        fs::write(
+            root.join("run/systemd/shutdown/scheduled"),
+            b"USEC=1700000000000000\nMODE=poweroff\n",
+        )
+        .unwrap();
+        assert!(is_host_shutting_down_with_override(&sysfs, None));
+        // Override "0" forces false even when scheduled file exists
+        assert!(!is_host_shutting_down_with_override(&sysfs, Some("0")));
 
         let _ = fs::remove_dir_all(&root);
     }

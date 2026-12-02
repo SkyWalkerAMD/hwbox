@@ -71,28 +71,92 @@ impl HwboxConfig {
     }
 }
 
-/// RFC 6901 JSON Pointer mapping for `exec-json` drop-in providers.
+/// Either a single JSON Pointer expression or an ordered fallback list of expressions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum StringOrList {
+    Single(String),
+    List(Vec<String>),
+}
+
+impl StringOrList {
+    /// Iterate over non-empty expressions in configured fallback priority order.
+    pub fn iter_non_empty(&self) -> Vec<&str> {
+        match self {
+            Self::Single(s) => {
+                if s.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    vec![s.as_str()]
+                }
+            }
+            Self::List(items) => items
+                .iter()
+                .map(String::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .collect(),
+        }
+    }
+}
+
+impl From<&str> for StringOrList {
+    fn from(s: &str) -> Self {
+        Self::Single(s.to_string())
+    }
+}
+
+impl From<String> for StringOrList {
+    fn from(s: String) -> Self {
+        Self::Single(s)
+    }
+}
+
+impl From<Vec<String>> for StringOrList {
+    fn from(v: Vec<String>) -> Self {
+        Self::List(v)
+    }
+}
+
+/// JSON Pointer / wildcard aggregation mapping for `exec-json` drop-in providers.
+///
+/// Covers all 18 physical quantities in `IngestFrameV1` (power, thermal, clocks,
+/// voltage, utilization, and all 6 throttle/fault flag bits). Each key accepts either
+/// a single expression or a fallback list evaluated left-to-right.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DropinFieldMap {
-    pub pkg_power_w: Option<String>,
-    pub dram_power_w: Option<String>,
-    pub psu_input_w: Option<String>,
-    pub cpu_temp_max_c: Option<String>,
-    pub tjmax_c: Option<String>,
-    pub dimm_temp_max_c: Option<String>,
-    pub vrm_temp_max_c: Option<String>,
-    pub core_mhz_avg: Option<String>,
-    pub core_mhz_max: Option<String>,
-    pub vcore_v: Option<String>,
-    pub uncore_mhz: Option<String>,
-    pub mem_mts: Option<String>,
-    pub cpu_busy_pct: Option<String>,
-    pub mem_used_pct: Option<String>,
-    pub throttle_text: Option<String>,
-    pub prochot_bool: Option<String>,
-    pub psu_arrangement_kind: Option<String>,
-    pub ppt_limit_w: Option<String>,
+    pub pkg_power_w: Option<StringOrList>,
+    pub dram_power_w: Option<StringOrList>,
+    pub psu_input_w: Option<StringOrList>,
+    pub ppt_limit_w: Option<StringOrList>,
+    pub cpu_temp_max_c: Option<StringOrList>,
+    pub tjmax_c: Option<StringOrList>,
+    pub dimm_temp_max_c: Option<StringOrList>,
+    pub vrm_temp_max_c: Option<StringOrList>,
+    pub core_mhz_avg: Option<StringOrList>,
+    pub core_mhz_max: Option<StringOrList>,
+    pub uncore_mhz: Option<StringOrList>,
+    pub mem_mts: Option<StringOrList>,
+    pub vcore_v: Option<StringOrList>,
+    pub vcore_mv: Option<StringOrList>,
+    pub cpu_busy_pct: Option<StringOrList>,
+    pub mem_used_pct: Option<StringOrList>,
+    pub prochot_bool: Option<StringOrList>,
+    pub throttle_text: Option<StringOrList>,
+    pub throttle_bool: Option<StringOrList>,
+    pub power_limit_bool: Option<StringOrList>,
+    pub psu_arrangement_kind: Option<StringOrList>,
+    pub vrm_alert_bool: Option<StringOrList>,
+    pub fan_fault_bool: Option<StringOrList>,
+}
+
+/// Metadata for a discovered `providers.d/*.toml` file (including disabled or parse-error files).
+#[derive(Debug, Clone)]
+pub struct DiscoveredDropin {
+    pub filename: String,
+    pub path: PathBuf,
+    pub config: Option<DropinProviderConfig>,
+    pub parse_error: Option<String>,
 }
 
 /// Configuration for a single drop-in `exec-json` telemetry provider.
@@ -126,10 +190,10 @@ impl Default for DropinProviderConfig {
     }
 }
 
-/// Scan `*.toml` drop-in files across `dirs` in lexicographic filename order,
-/// letting earlier directories override identical filenames in later directories,
-/// filtering to `enabled == true`, and sorting by `(priority, filename)`.
-pub fn load_dropin_providers(dirs: &[PathBuf]) -> Vec<DropinProviderConfig> {
+/// Discover all `*.toml` drop-in files across `dirs` in lexicographic filename order,
+/// letting earlier directories override identical filenames in later directories.
+/// Retains disabled files and TOML parse errors for `hwbox doctor --test-providers`.
+pub fn discover_all_dropin_providers(dirs: &[PathBuf]) -> Vec<DiscoveredDropin> {
     let mut by_filename: BTreeMap<String, PathBuf> = BTreeMap::new();
 
     for dir in dirs {
@@ -156,26 +220,56 @@ pub fn load_dropin_providers(dirs: &[PathBuf]) -> Vec<DropinProviderConfig> {
         }
     }
 
-    let mut loaded: Vec<(i32, String, DropinProviderConfig)> = Vec::new();
-    for (fname, path) in by_filename {
-        let Ok(raw) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(mut cfg) = toml::from_str::<DropinProviderConfig>(&raw) else {
-            continue;
-        };
-        if cfg.name.trim().is_empty() {
-            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                cfg.name = stem.to_string();
-            }
-        }
-        if cfg.enabled {
-            loaded.push((cfg.priority, fname, cfg));
+    let mut discovered = Vec::with_capacity(by_filename.len());
+    for (filename, path) in by_filename {
+        match fs::read_to_string(&path) {
+            Ok(raw) => match toml::from_str::<DropinProviderConfig>(&raw) {
+                Ok(mut cfg) => {
+                    if cfg.name.trim().is_empty() {
+                        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                            cfg.name = stem.to_string();
+                        }
+                    }
+                    discovered.push(DiscoveredDropin {
+                        filename,
+                        path,
+                        config: Some(cfg),
+                        parse_error: None,
+                    });
+                }
+                Err(e) => discovered.push(DiscoveredDropin {
+                    filename,
+                    path,
+                    config: None,
+                    parse_error: Some(format!("TOML parse error: {e}")),
+                }),
+            },
+            Err(e) => discovered.push(DiscoveredDropin {
+                filename,
+                path,
+                config: None,
+                parse_error: Some(format!("read error: {e}")),
+            }),
         }
     }
 
-    loaded.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    loaded.into_iter().map(|(_, _, cfg)| cfg).collect()
+    discovered.sort_by(|a, b| {
+        let pa = a.config.as_ref().map(|c| c.priority).unwrap_or(i32::MAX);
+        let pb = b.config.as_ref().map(|c| c.priority).unwrap_or(i32::MAX);
+        pa.cmp(&pb).then_with(|| a.filename.cmp(&b.filename))
+    });
+    discovered
+}
+
+/// Scan `*.toml` drop-in files across `dirs` in lexicographic filename order,
+/// letting earlier directories override identical filenames in later directories,
+/// filtering to `enabled == true`, and sorting by `(priority, filename)`.
+pub fn load_dropin_providers(dirs: &[PathBuf]) -> Vec<DropinProviderConfig> {
+    discover_all_dropin_providers(dirs)
+        .into_iter()
+        .filter_map(|d| d.config)
+        .filter(|cfg| cfg.enabled)
+        .collect()
 }
 
 #[cfg(test)]
@@ -328,6 +422,146 @@ command = ["/usr/bin/first"]
         assert_eq!(names, vec!["first", "alpha", "beta"]);
         assert_eq!(providers[0].timeout_ms, 1500);
         assert!(providers[0].require_root_owned);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn string_or_list_and_all_23_dropin_field_map_keys_parse_from_toml() {
+        let raw = r#"
+name = "example-monitor"
+priority = 10
+enabled = true
+command = ["/usr/local/bin/example-monitor", "--json"]
+baseline_command = ["/usr/local/bin/example-monitor", "--baseline-json"]
+timeout_ms = 2000
+require_root_owned = true
+ok_pointer = "/ok"
+
+[map]
+pkg_power_w = "sum:/data/sockets/*/pkg_power_w"
+dram_power_w = ["sum:/data/sockets/*/dram_power_w", "/data/dram_w"]
+psu_input_w = "sum:/data/psus/*/input_w"
+ppt_limit_w = "sum:/data/sockets/*/ppt_limit_w"
+cpu_temp_max_c = "max:/data/sockets/*/temp_c"
+tjmax_c = "min:/data/sockets/*/tjmax_c"
+dimm_temp_max_c = "max:/data/dimms/*/temp_c"
+vrm_temp_max_c = "max:/data/vrm/*/temp_c"
+core_mhz_avg = "avg:/data/sockets/*/core_mhz_avg"
+core_mhz_max = "max:/data/sockets/*/core_mhz_max"
+uncore_mhz = "avg:/data/sockets/*/uncore_mhz"
+mem_mts = "max:/data/dimms/*/speed_mts"
+vcore_v = ["max:/data/sockets/*/vcore/*/v", "max:/data/sockets/*/vid_v", "max:/data/sockets/*/vid_nominal_v"]
+vcore_mv = ["max:/data/sockets/*/vcore_mv", "  ", ""]
+cpu_busy_pct = "avg:/data/sockets/*/busy_pct"
+mem_used_pct = "/data/mem/used_pct"
+prochot_bool = "any_true:/data/sockets/*/prochot"
+throttle_text = "/data/thermal/throttle_text"
+throttle_bool = "any_eq:throttling:/data/sockets/*/thermal_state"
+power_limit_bool = "any_true:/data/sockets/*/power_limited"
+psu_arrangement_kind = "/data/psu/arrangement"
+vrm_alert_bool = "any_true:/data/vrm/*/alert"
+fan_fault_bool = "any_true:/data/fans/*/fault"
+"#;
+
+        let cfg: DropinProviderConfig = toml::from_str(raw).expect("parse full 23-key dropin");
+        assert_eq!(cfg.name, "example-monitor");
+        assert_eq!(cfg.priority, 10);
+        assert!(cfg.enabled);
+        assert_eq!(cfg.ok_pointer.as_deref(), Some("/ok"));
+
+        assert_eq!(
+            cfg.map.pkg_power_w.as_ref().unwrap().iter_non_empty(),
+            vec!["sum:/data/sockets/*/pkg_power_w"]
+        );
+        assert_eq!(
+            cfg.map.vcore_v.as_ref().unwrap().iter_non_empty(),
+            vec![
+                "max:/data/sockets/*/vcore/*/v",
+                "max:/data/sockets/*/vid_v",
+                "max:/data/sockets/*/vid_nominal_v",
+            ]
+        );
+        // Blank/whitespace entries are filtered out cleanly
+        assert_eq!(
+            cfg.map.vcore_mv.as_ref().unwrap().iter_non_empty(),
+            vec!["max:/data/sockets/*/vcore_mv"]
+        );
+        assert_eq!(
+            cfg.map.throttle_bool.as_ref().unwrap().iter_non_empty(),
+            vec!["any_eq:throttling:/data/sockets/*/thermal_state"]
+        );
+        assert!(cfg.map.dram_power_w.is_some());
+        assert!(cfg.map.psu_input_w.is_some());
+        assert!(cfg.map.ppt_limit_w.is_some());
+        assert!(cfg.map.cpu_temp_max_c.is_some());
+        assert!(cfg.map.tjmax_c.is_some());
+        assert!(cfg.map.dimm_temp_max_c.is_some());
+        assert!(cfg.map.vrm_temp_max_c.is_some());
+        assert!(cfg.map.core_mhz_avg.is_some());
+        assert!(cfg.map.core_mhz_max.is_some());
+        assert!(cfg.map.uncore_mhz.is_some());
+        assert!(cfg.map.mem_mts.is_some());
+        assert!(cfg.map.cpu_busy_pct.is_some());
+        assert!(cfg.map.mem_used_pct.is_some());
+        assert!(cfg.map.prochot_bool.is_some());
+        assert!(cfg.map.throttle_text.is_some());
+        assert!(cfg.map.power_limit_bool.is_some());
+        assert!(cfg.map.psu_arrangement_kind.is_some());
+        assert!(cfg.map.vrm_alert_bool.is_some());
+        assert!(cfg.map.fan_fault_bool.is_some());
+    }
+
+    #[test]
+    fn discover_all_dropin_providers_retains_disabled_broken_and_overrides() {
+        let dir = temp_test_dir("discover-all");
+        let etc_dir = dir.join("etc");
+        let usr_dir = dir.join("usr");
+        fs::create_dir_all(&etc_dir).unwrap();
+        fs::create_dir_all(&usr_dir).unwrap();
+
+        fs::write(
+            usr_dir.join("10-override.toml"),
+            "name = \"usr-ver\"\npriority = 10\nenabled = true\ncommand = [\"/usr/local/bin/example-monitor\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            etc_dir.join("10-override.toml"),
+            "name = \"etc-disabled\"\npriority = 10\nenabled = false\ncommand = [\"/usr/local/bin/example-monitor\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            usr_dir.join("20-enabled.toml"),
+            "priority = 5\nenabled = true\ncommand = [\"/usr/local/bin/example-monitor\"]\n",
+        )
+        .unwrap();
+        fs::write(etc_dir.join("30-broken.toml"), "enabled = [invalid").unwrap();
+
+        let all = discover_all_dropin_providers(&[etc_dir.clone(), usr_dir.clone()]);
+        assert_eq!(all.len(), 3);
+
+        // Priority 5 comes first; empty name falls back to file stem
+        assert_eq!(all[0].filename, "20-enabled.toml");
+        assert!(all[0].parse_error.is_none());
+        let c0 = all[0].config.as_ref().expect("parsed enabled");
+        assert_eq!(c0.name, "20-enabled");
+        assert!(c0.enabled);
+
+        // Priority 10: /etc disabled override wins over /usr enabled
+        assert_eq!(all[1].filename, "10-override.toml");
+        assert_eq!(all[1].path, etc_dir.join("10-override.toml"));
+        let c1 = all[1].config.as_ref().expect("parsed disabled");
+        assert_eq!(c1.name, "etc-disabled");
+        assert!(!c1.enabled);
+
+        // Broken TOML retained at end with parse_error
+        assert_eq!(all[2].filename, "30-broken.toml");
+        assert!(all[2].config.is_none());
+        assert!(all[2]
+            .parse_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("TOML parse error"));
 
         let _ = fs::remove_dir_all(&dir);
     }

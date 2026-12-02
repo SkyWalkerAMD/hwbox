@@ -47,8 +47,11 @@ use hwbox_decode::wtmp::{
     UT_RUN_LVL,
 };
 use hwbox_proto::fault::{CorrelationKey, FaultEvent, Severity, Subsystem};
-use hwbox_proto::ingest::IngestFrameV1;
-use hwbox_proto::report::IncidentKind;
+use hwbox_proto::ingest::{
+    IngestFrameV1, FRAME_TYPE_TELEMETRY, MARKER_PREPARE_FOR_SHUTDOWN, MARKER_SERVICE_STOP,
+    MARKER_SHUTDOWN_SIGNAL, MARKER_WATCH_START,
+};
+use hwbox_proto::report::{IncidentKind, RebootCategory, VerdictPriority};
 
 /// Deterministic 64-bit xorshift PRNG (zero external fuzz dependencies).
 struct XorShift64 {
@@ -1399,4 +1402,220 @@ fn v011_pcie_bridge_parent_width_and_block_ioerr_adversarial() {
     assert_eq!(max_inc_evs[0].code, "BLOCK_IOERR_INCREMENT");
     assert_eq!(max_inc_evs[0].severity, Severity::Error);
     assert_eq!(max_inc_evs[0].details["delta"], u64::MAX);
+}
+
+#[test]
+fn v012_service_stop_superseded_shutdown_and_multi_boot_isolation_fuzz() {
+    let mut rng = XorShift64::new(0x0012_CAFE_BEEF_5EED);
+    let boot_ids = [
+        "b0010000-0000-0000-0000-000000000001",
+        "b0010000-0000-0000-0000-000000000002",
+        "b0010000-0000-0000-0000-000000000003",
+    ];
+    let extreme_monos: [u64; 8] = [
+        0,
+        1,
+        500_000_000,
+        1_000_000_000,
+        1_000_000_001,
+        10_000_000_000,
+        u64::MAX - 1,
+        u64::MAX,
+    ];
+    let extreme_walls: [i64; 6] = [
+        i64::MIN,
+        -1,
+        0,
+        1_700_000_000_000_000_000,
+        i64::MAX - 1,
+        i64::MAX,
+    ];
+    let marker_pool: [u16; 4] = [
+        MARKER_SERVICE_STOP,
+        MARKER_SHUTDOWN_SIGNAL,
+        MARKER_PREPARE_FOR_SHUTDOWN,
+        MARKER_WATCH_START,
+    ];
+
+    // Phase 1: 1,000 randomized stress iterations mixing all v0.1.2 marker types, telemetry,
+    // interleaved multi-boot_id hashes, and extreme/non-monotonic timestamps -> 0 panics.
+    for iter in 0..1000usize {
+        let count = (rng.next_u64() % 24) as usize + 1;
+        let mut frames = Vec::with_capacity(count);
+        for idx in 0..count {
+            let boot = boot_ids[(rng.next_u64() as usize) % boot_ids.len()];
+            let mono = if rng.next_u64() % 3 == 0 {
+                extreme_monos[(rng.next_u64() as usize) % extreme_monos.len()]
+            } else {
+                rng.next_u64()
+            };
+            let wall = if rng.next_u64() % 3 == 0 {
+                extreme_walls[(rng.next_u64() as usize) % extreme_walls.len()]
+            } else {
+                rng.next_u64() as i64
+            };
+            let seq = (iter as u64).wrapping_mul(32).wrapping_add(idx as u64 + 1);
+            if rng.next_u64() % 2 == 0 {
+                let code = marker_pool[(rng.next_u64() as usize) % marker_pool.len()];
+                frames.push(IngestFrameV1::new_marker(
+                    seq, boot, mono, wall, code, "fuzz",
+                ));
+            } else {
+                let mut f = IngestFrameV1::new_telemetry(seq, boot, mono, wall);
+                assert_eq!(f.frame_type, FRAME_TYPE_TELEMETRY);
+                if rng.next_u64() % 2 == 0 {
+                    f.set_pkg_power_mw(Some((rng.next_u64() % 600_000) as u32));
+                }
+                if rng.next_u64() % 2 == 0 {
+                    f.set_cpu_temp_max_mc(Some((rng.next_u64() % 90_000) as i32));
+                    f.set_tjmax_mc(Some(100_000));
+                }
+                frames.push(f);
+            }
+        }
+
+        let input = ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[],
+            blackbox_frames: &frames,
+            prev_boot_id: Some(boot_ids[0]),
+            current_boot_id: boot_ids[1],
+            boot_changed: rng.next_u64() % 2 == 0,
+        };
+        let out = classify_incident(&input);
+        assert!(!out.verdict.summary.is_empty());
+    }
+
+    // Phase 2: Strict security/classification invariant — across 500 seeded iterations where
+    // ONLY MARKER_SERVICE_STOP + MARKER_WATCH_START + telemetry frames exist (no shutdown
+    // marker, no P0 events), `classify_incident` must NEVER return P0 / graceful_shutdown.
+    for iter in 0..500usize {
+        let count = (rng.next_u64() % 20) as usize + 2;
+        let mut frames = Vec::with_capacity(count);
+        for idx in 0..count {
+            let boot = boot_ids[(rng.next_u64() as usize) % boot_ids.len()];
+            let mono = extreme_monos[(rng.next_u64() as usize) % extreme_monos.len()]
+                .wrapping_add(idx as u64 * 1_000_000_000);
+            let wall = extreme_walls[(rng.next_u64() as usize) % extreme_walls.len()];
+            let seq = (iter as u64) * 32 + idx as u64 + 1;
+            match rng.next_u64() % 3 {
+                0 => frames.push(IngestFrameV1::new_marker(
+                    seq,
+                    boot,
+                    mono,
+                    wall,
+                    MARKER_SERVICE_STOP,
+                    "service-stop",
+                )),
+                1 => frames.push(IngestFrameV1::new_marker(
+                    seq,
+                    boot,
+                    mono,
+                    wall,
+                    MARKER_WATCH_START,
+                    "watch-start",
+                )),
+                _ => {
+                    let mut f = IngestFrameV1::new_telemetry(seq, boot, mono, wall);
+                    f.set_pkg_power_mw(Some(250_000));
+                    f.set_cpu_temp_max_mc(Some(70_000));
+                    f.set_tjmax_mc(Some(100_000));
+                    frames.push(f);
+                }
+            }
+        }
+
+        let input = ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[],
+            blackbox_frames: &frames,
+            prev_boot_id: Some(boot_ids[0]),
+            current_boot_id: boot_ids[1],
+            boot_changed: true,
+        };
+        let out = classify_incident(&input);
+        assert_ne!(
+            out.verdict.priority,
+            VerdictPriority::P0,
+            "MARKER_SERVICE_STOP must never produce P0 (iter {iter})"
+        );
+        assert_ne!(
+            out.verdict.category,
+            RebootCategory::GracefulShutdown,
+            "MARKER_SERVICE_STOP must never produce graceful_shutdown (iter {iter})"
+        );
+    }
+
+    // Phase 3: Deterministic superseded-shutdown + cross-boot isolation invariant across 200
+    // seeded iterations — shutdown marker on boot_0 followed by >1s telemetry or
+    // MARKER_WATCH_START on boot_0 (plus a terminal MARKER_SHUTDOWN_SIGNAL on boot_1) must
+    // never bleed boot_1's shutdown into boot_0, never yield P0, and always record conflict.
+    for iter in 0..200usize {
+        let mut frames = Vec::new();
+        let shutdown_code = if iter % 2 == 0 {
+            MARKER_SHUTDOWN_SIGNAL
+        } else {
+            MARKER_PREPARE_FOR_SHUTDOWN
+        };
+        let base_mono = 10_000_000_000u64 + (iter as u64) * 1_000_000_000;
+        frames.push(IngestFrameV1::new_marker(
+            1,
+            boot_ids[0],
+            base_mono,
+            1_700_000_000_000_000_000,
+            shutdown_code,
+            "stale-shutdown",
+        ));
+        // Interleave a terminal shutdown marker from another boot_id (boot_1) — must be isolated.
+        frames.push(IngestFrameV1::new_marker(
+            2,
+            boot_ids[1],
+            base_mono + 500_000_000,
+            1_700_000_000_500_000_000,
+            MARKER_SHUTDOWN_SIGNAL,
+            "other-boot-shutdown",
+        ));
+        if iter % 3 == 0 {
+            frames.push(IngestFrameV1::new_marker(
+                3,
+                boot_ids[0],
+                base_mono + 100_000_000,
+                1_700_000_000_100_000_000,
+                MARKER_WATCH_START,
+                "restart",
+            ));
+        } else {
+            let mut f = IngestFrameV1::new_telemetry(
+                3,
+                boot_ids[0],
+                base_mono + 2_000_000_000,
+                1_700_000_002_000_000_000,
+            );
+            f.set_pkg_power_mw(Some(280_000));
+            frames.push(f);
+        }
+
+        let input = ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[],
+            blackbox_frames: &frames,
+            prev_boot_id: Some(boot_ids[0]),
+            current_boot_id: boot_ids[1],
+            boot_changed: true,
+        };
+        let out = classify_incident(&input);
+        assert_ne!(
+            out.verdict.priority,
+            VerdictPriority::P0,
+            "superseded shutdown marker must never produce P0 (iter {iter})"
+        );
+        assert!(
+            out.verdict
+                .conflicts
+                .iter()
+                .any(|c| c == "stale_shutdown_marker_superseded_by_subsequent_activity"),
+            "expected stale shutdown conflict (iter {iter}): {:?}",
+            out.verdict.conflicts
+        );
+    }
 }

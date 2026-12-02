@@ -26,7 +26,9 @@ On every `hwbox watch` sampling tick, `TelemetryManager` selects the highest-pri
 
 `hwbox` scans all `*.toml` files across `providers_dirs` (default `["/etc/hwbox/providers.d", "/usr/lib/hwbox/providers.d"]`) in lexicographic filename order, keeps entries with `enabled = true`, and orders active providers by `(priority, filename)` ascending (lower `priority` integer = higher precedence).
 
-### TOML Schema
+### TOML Schema (v0.1.2+)
+
+Every `[map]` key accepts `StringOrList` — either a single expression string or an ordered array of fallback expressions evaluated left-to-right (stopping at the first expression that yields a non-`null` value):
 
 ```toml
 name = "custom-json-monitor"
@@ -39,24 +41,34 @@ require_root_owned = true
 ok_pointer = "/ok"
 
 [map]
-pkg_power_w = "/metrics/cpu/package_power_w"
-dram_power_w = "/metrics/memory/dram_power_w"
-psu_input_w = "/metrics/psu/input_power_w"
-cpu_temp_max_c = "/metrics/cpu/max_temp_c"
-tjmax_c = "/metrics/cpu/tjmax_c"
-dimm_temp_max_c = "/metrics/memory/max_temp_c"
-vrm_temp_max_c = "/metrics/vrm/max_temp_c"
-core_mhz_avg = "/metrics/cpu/core_mhz_avg"
-core_mhz_max = "/metrics/cpu/core_mhz_max"
-vcore_v = "/metrics/cpu/vcore_v"
-uncore_mhz = "/metrics/cpu/uncore_mhz"
-mem_mts = "/metrics/memory/speed_mts"
-cpu_busy_pct = "/metrics/cpu/busy_pct"
+pkg_power_w = ["sum:/data/sockets/*/pkg_power_w", "/metrics/cpu/package_power_w"]
+dram_power_w = ["sum:/data/sockets/*/dram_power_w", "/metrics/memory/dram_power_w"]
+psu_input_w = ["sum:/data/psus/*/input_power_w", "/metrics/psu/input_power_w"]
+ppt_limit_w = ["sum:/data/sockets/*/ppt_limit_w", "/metrics/cpu/ppt_limit_w"]
+cpu_temp_max_c = ["max:/data/sockets/*/temp_c", "/metrics/cpu/max_temp_c"]
+tjmax_c = ["min:/data/sockets/*/tjmax_c", "/metrics/cpu/tjmax_c"]
+dimm_temp_max_c = ["max:/data/dimms/*/temp_c", "/metrics/memory/max_temp_c"]
+vrm_temp_max_c = ["max:/data/vrms/*/temp_c", "/metrics/vrm/max_temp_c"]
+core_mhz_avg = ["avg:/data/sockets/*/core_mhz_avg", "/metrics/cpu/core_mhz_avg"]
+core_mhz_max = ["max:/data/sockets/*/core_mhz_max", "/metrics/cpu/core_mhz_max"]
+uncore_mhz = ["max:/data/sockets/*/uncore_mhz", "/metrics/cpu/uncore_mhz"]
+mem_mts = ["max:/data/memory/speed_mts", "/metrics/memory/speed_mts"]
+vcore_v = [
+    "max:/data/sockets/*/vcore/*/v",
+    "max:/data/sockets/*/vid_v",
+    "max:/data/sockets/*/vid_nominal_v",
+]
+# Optional direct millivolt fallback when `vcore_v` yields None:
+# vcore_mv = ["max:/data/sockets/*/vcore_mv", "/metrics/cpu/vcore_mv"]
+cpu_busy_pct = ["avg:/data/sockets/*/busy_pct", "/metrics/cpu/busy_pct"]
 mem_used_pct = "/metrics/memory/used_pct"
+prochot_bool = ["any_true:/data/sockets/*/prochot", "/metrics/cpu/prochot_active"]
 throttle_text = "/metrics/cpu/throttle_status"
-prochot_bool = "/metrics/cpu/prochot_active"
-psu_arrangement_kind = "/metrics/psu/redundancy_state"
-ppt_limit_w = "/metrics/cpu/ppt_limit_w"
+throttle_bool = ["any_eq:throttling:/data/sockets/*/thermal_state", "any_true:/data/sockets/*/throttling"]
+power_limit_bool = ["any_true:/data/sockets/*/power_limited", "/metrics/cpu/power_limit_active"]
+psu_arrangement_kind = ["/data/psu/arrangement_kind", "/metrics/psu/redundancy_state"]
+vrm_alert_bool = ["any_true:/data/vrms/*/alert", "/metrics/vrm/alert_active"]
+fan_fault_bool = ["any_true:/data/fans/*/fault", "/metrics/fans/fault_active"]
 ```
 
 ### Configuration Fields
@@ -67,11 +79,28 @@ ppt_limit_w = "/metrics/cpu/ppt_limit_w"
 | `priority` | i32 | `50` | Priority rank among drop-in providers (smaller runs first). |
 | `enabled` | bool | `false` | Must be `true` to activate. |
 | `command` | array of string | `[]` | Executable path (`command[0]`) and arguments for periodic telemetry polling. |
-| `baseline_command` | optional array of string | `null` | Optional one-shot command run during `hwbox collect`; parsed JSON stdout is stored in `IncidentReport.baseline_snapshot`. |
+| `baseline_command` | optional array of string | `null` | Optional one-shot command run during `hwbox collect`; parsed JSON stdout is stored in `IncidentReport.baseline_snapshot`. Also honors `ok_pointer`: if `ok_pointer` evaluates to `false`, `baseline_snapshot` is NOT populated and `collectors_status` records `dropin_baseline` as `degraded`. |
 | `timeout_ms` | u64 | `1500` | Monotonic execution timeout in milliseconds. Timed-out processes are killed and reaped (zero zombies). |
 | `require_root_owned` | bool | `true` | Enforces strict root ownership and non-writable permission checks on `command[0]` / `baseline_command[0]`. |
-| `ok_pointer` | optional string | `null` | RFC 6901 JSON Pointer to a boolean health flag in stdout JSON. When present and evaluating to `false`, the sample is treated as a degraded fallback (not a fatal error) and lower-priority providers take over. |
-| `[map]` | table | `{}` | Mapping from `hwbox` metric keys to RFC 6901 JSON Pointers. |
+| `ok_pointer` | optional string | `null` | RFC 6901 JSON Pointer to a boolean health flag in stdout JSON. When present and evaluating to `false`, `execute_dropin` treats the sample as a degraded fallback (`DropinExecError::NotOk`) and `run_baseline_command_checked` rejects error envelopes from entering `baseline_snapshot`. |
+| `[map]` | table | `{}` | Mapping from `hwbox` metric keys to `StringOrList` JSON Pointer / wildcard aggregation expressions. |
+
+### Wildcard `*` Aggregation Prefixes, Nested Wildcards & 4096-Node Cap
+
+In addition to plain RFC 6901 JSON Pointers (`/a/b/c`, supporting `~1` -> `/` and `~0` -> `~` unescaping), `v0.1.2+` supports wildcard `*` segments (expanding every element of a JSON array in index order or every value of a JSON object in key order), including arbitrary **nested wildcards** such as `max:/data/sockets/*/vcore/*/v`:
+
+| Prefix | Evaluates | Return Semantics |
+| --- | --- | --- |
+| *(none)* `/path/to/key` | Direct RFC 6901 lookup | Value if present and non-`null`; otherwise `None`. |
+| `sum:/path/*/field` | Matched finite numeric values | Arithmetic sum; `None` if zero finite numbers matched. |
+| `max:/path/*/field` | Matched finite numeric values | Maximum value; `None` if zero finite numbers matched. |
+| `min:/path/*/field` | Matched finite numeric values | Minimum value; `None` if zero finite numbers matched. |
+| `avg:/path/*/field` | Matched finite numeric values | Arithmetic mean (`sum / count`); `None` if zero finite numbers matched. |
+| `any_true:/path/*/flag` | Matched booleans | `Some(true)` if any matched boolean is `true`; `Some(false)` if >=1 boolean matched and all are `false`; `None` if zero booleans matched. |
+| `any_eq:<literal>:/path/*/s` | Matched strings (case-insensitive) | `Some(true)` if any matched string equals `<literal>` case-insensitively; `Some(false)` if >=1 string matched and none equal `<literal>`; `None` if zero strings matched. |
+
+- **4096-Node Expansion Cap (`MAX_WILDCARD_NODES = 4096`)**: To protect against pathological or hostile deeply nested / oversized JSON arrays, wildcard traversal counts total visited nodes per expression. If visiting a wildcard branch would exceed `4096` nodes, evaluation aborts safely and returns `None` without panicking or excessive memory allocation.
+- **Ordered Fallback Lists (`StringOrList`)**: When a `[map]` key is configured as a list of expressions, expressions are evaluated left-to-right until the first one resolves to `Some(...)`. If all candidates return `None`, the field is skipped and its `presence_mask` bit remains `0`.
 
 ### Security & Execution Sandboxing
 
@@ -85,7 +114,7 @@ Before spawning `command[0]` or `baseline_command[0]`, `hwbox` calls `verify_tru
    - File mode MUST NOT have group-write or world-write bits set (`(mode & 0o022) == 0`).
 5. Child processes are spawned with a cleared environment (`env_clear()`), setting only minimal `PATH=/usr/sbin:/usr/bin:/sbin:/bin` and `LC_ALL=C`.
 
-### `[map]` RFC 6901 JSON Pointer Conversions
+### `[map]` Conversions (All 18 Physical Quantities / 23 Mapping Keys)
 
 | `[map]` Key | Input JSON Type & Unit | Target `IngestFrameV1` Field | `presence_mask` Bit |
 | --- | --- | --- | --- |
@@ -98,17 +127,32 @@ Before spawning `command[0]` or `baseline_command[0]`, `hwbox` calls `verify_tru
 | `vrm_temp_max_c` | number (deg C) | `vrm_temp_max_mc` (`* 1000`) | `bit 6` (`PRESENCE_VRM_TEMP`) |
 | `core_mhz_avg` | number (MHz) | `core_mhz_avg` | `bit 7` (`PRESENCE_CORE_MHZ_AVG`) |
 | `core_mhz_max` | number (MHz) | `core_mhz_max` | `bit 8` (`PRESENCE_CORE_MHZ_MAX`) |
-| `vcore_v` | number (Volts) | `vcore_mv` (`* 1000`) | `bit 9` (`PRESENCE_VCORE`) |
+| `vcore_v` / `vcore_mv` | Volts (`* 1000`) or direct mV (`* 1`, used when `vcore_v` yields `None`) | `vcore_mv` | `bit 9` (`PRESENCE_VCORE`) |
 | `uncore_mhz` | number (MHz) | `uncore_mhz` | `bit 10` (`PRESENCE_UNCORE_MHZ`) |
 | `mem_mts` | number (MT/s) | `mem_mts` | `bit 11` (`PRESENCE_MEM_MTS`) |
 | `cpu_busy_pct` | number (0..100%) | `cpu_busy_bp` (`* 100`, clamped `<= 10000`) | `bit 12` (`PRESENCE_CPU_BUSY`) |
 | `mem_used_pct` | number (0..100%) | `mem_used_bp` (`* 100`, clamped `<= 10000`) | `bit 13` (`PRESENCE_MEM_USED`) |
-| `prochot_bool` | boolean | sets `THROTTLE_PROCHOT` in `throttle_flags` | `bit 14` (`PRESENCE_THROTTLE`) |
-| `throttle_text` | string (case-insensitive substring match: `"prochot"`, `"thermal"`, `"power"`, `"vrm"`, `"fan"`) | ORs matching `THROTTLE_*` bits | `bit 14` (`PRESENCE_THROTTLE`) |
-| `psu_arrangement_kind` | string (substring match: `"lost"`, `"degraded"`, `"single_fault"`) | sets `THROTTLE_PSU_REDUNDANCY_LOST` | `bit 14` (`PRESENCE_THROTTLE`) |
+| `prochot_bool` | bool / `any_true:` / `any_eq:` | sets `THROTTLE_PROCHOT` (`bit 0`) | `bit 14` (`PRESENCE_THROTTLE`) |
+| `throttle_bool` | bool / `any_true:` / `any_eq:` | sets `THROTTLE_THERMAL` (`bit 1`) | `bit 14` (`PRESENCE_THROTTLE`) |
+| `throttle_text` | string (case-insensitive substring match: `"throttling"`, `"thermal"`, `"prochot"`, `"power"`, `"vrm"`, `"fan"`) or `any_eq:` | ORs matching `THROTTLE_*` bits | `bit 14` (`PRESENCE_THROTTLE`) |
+| `power_limit_bool` | bool / `any_true:` / `any_eq:` | sets `THROTTLE_POWER_LIMIT` (`bit 2`) | `bit 14` (`PRESENCE_THROTTLE`) |
+| `psu_arrangement_kind` | string / `any_eq:` (case-insensitive match: `"supplies_down"`, `"redundancy_lost"`, `"fault"`, `"lost"`, `"degraded"`, `"single_fault"`) | sets `THROTTLE_PSU_REDUNDANCY_LOST` (`bit 3`) | `bit 14` (`PRESENCE_THROTTLE`) |
+| `vrm_alert_bool` | bool / `any_true:` / `any_eq:` | sets `THROTTLE_VRM_ALERT` (`bit 4`) | `bit 14` (`PRESENCE_THROTTLE`) |
+| `fan_fault_bool` | bool / `any_true:` / `any_eq:` | sets `THROTTLE_FAN_FAULT` (`bit 5`) | `bit 14` (`PRESENCE_THROTTLE`) |
 | `ppt_limit_w` | number (Watts) | `ppt_limit_mw` (`* 1000`) | `bit 19` (`PRESENCE_PPT_LIMIT`) |
 
 Any pointer resolving to a missing path or JSON `null` leaves the corresponding `presence_mask` bit untouched (`0`).
+
+### Live Verification Workflow (`hwbox doctor --test-providers`)
+
+Ordinary `hwbox doctor` is strictly read-only and **never spawns external provider commands**. To validate drop-in `providers.d/*.toml` files interactively after installation or edits, pass `--test-providers`:
+
+```bash
+sudo hwbox doctor --test-providers
+sudo hwbox doctor --test-providers --json
+```
+
+`--test-providers` discovers every `*.toml` across `providers_dirs` (including disabled and malformed files), verifies `verify_trusted_executable` rules, runs each enabled trusted provider once under its configured `timeout_ms`, reports elapsed milliseconds, populated `presence_mask` field count, a compact summary of extracted physical values, and `baseline_command` health (`ok` or `degraded: <reason>`, without dumping full baseline payloads).
 
 ---
 
@@ -154,7 +198,7 @@ The authoritative C11 header is [`schemas/ingest-v1.h`](../schemas/ingest-v1.h).
 | `128` | `8` | `uint64_t` | `pcie_aer_total` | Cumulative PCIe AER error count, bit `17` |
 | `136` | `8` | `uint64_t` | `irq_per_sec` | Interrupt rate (IRQs/sec), bit `18` |
 | `144` | `4` | `uint32_t` | `ppt_limit_mw` | Package Power Tracking / TDP limit (milliwatts), bit `19` |
-| `148` | `2` | `uint16_t` | `marker_code` | Lifecycle/fault marker code (`0..6`) |
+| `148` | `2` | `uint16_t` | `marker_code` | Lifecycle/fault marker code (`0..7`) |
 | `150` | `2` | `uint8_t[2]` | `reserved1` | Must be `0` |
 | `152` | `32` | `uint8_t[32]` | `marker_detail` | Zero-padded UTF-8 marker text (C0/DEL sanitized on read/write) |
 | `184` | `68` | `uint8_t[68]` | `reserved2` | Must be `0` |
@@ -173,15 +217,18 @@ The authoritative C11 header is [`schemas/ingest-v1.h`](../schemas/ingest-v1.h).
 
 ### `marker_code` Enumeration (`uint16_t`)
 
+*(The 256-byte wire frame layout is unchanged in v0.1.2; `HWBOX_MARKER_SERVICE_STOP = 7` / `MarkerCode::ServiceStop` extends `marker_code` backward-compatibly.)*
+
 | Value | Constant | Meaning |
 | --- | --- | --- |
 | `0` | `HWBOX_MARKER_NONE` | Regular telemetry frame |
 | `1` | `HWBOX_MARKER_WATCH_START` | `hwbox watch` started |
-| `2` | `HWBOX_MARKER_SHUTDOWN_SIGNAL` | `SIGINT` / `SIGTERM` received by watcher |
+| `2` | `HWBOX_MARKER_SHUTDOWN_SIGNAL` | `SIGINT` / `SIGTERM` received during confirmed host shutdown (`is_host_shutting_down() == true`) |
 | `3` | `HWBOX_MARKER_PREPARE_FOR_SHUTDOWN` | Graceful OS shutdown preparation notification |
 | `4` | `HWBOX_MARKER_RUNTIME_FAULT` | Severe runtime hardware fault pulse (`FRAME_TYPE_FAULT_PULSE`) |
 | `5` | `HWBOX_MARKER_PROVIDER_SWITCH` | Active telemetry provider changed |
 | `6` | `HWBOX_MARKER_CUSTOM` | User/external marker |
+| `7` | `HWBOX_MARKER_SERVICE_STOP` | Routine watcher stop/restart (`systemctl restart`/`stop`, manual `Ctrl+C`) when host is NOT shutting down; never triggers P0 `graceful_shutdown` |
 
 ### `boot_id_hash` (FNV-1a 64-bit) & IEEE CRC-32
 

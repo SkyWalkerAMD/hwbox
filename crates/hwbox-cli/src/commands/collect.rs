@@ -40,6 +40,7 @@ use hwbox_os::sysfs::{read_pcie_parent_max_link_width, RealSysfs};
 use hwbox_os::{Clock, IpmiTransport, NvmeTransport, ReadOnlyIpmiCmd, SysfsAccess, SystemClock};
 use hwbox_proto::api::sanitize_control_chars;
 use hwbox_proto::fault::{CorrelationKey, FaultEvent, Severity, Subsystem};
+use hwbox_proto::ingest::{boot_id_hash, IngestFrameV1};
 use hwbox_proto::report::{
     BmcClockInfo, CollectorState, CollectorStatus, HostSummary, IncidentKind, IncidentReport,
     REPORT_SCHEMA_VERSION,
@@ -224,17 +225,27 @@ pub fn run_collect_with(
     // 13. Chipset reset (lockdown-aware PCI config space only)
     collect_chipset_reset(sysfs, &mut events, &mut collectors_status);
 
-    // 14. Blackbox ring frames
+    // 14. Blackbox ring frames (strictly filtered by boot_id to prevent cross-boot bleed)
     let ring_path = cfg.state_dir.join("blackbox.ring");
     let blackbox_frames = if ring_path.is_file() {
         match RingBuffer::read_valid_frames(&ring_path) {
             Ok(frames) => {
+                let total_valid = frames.len();
+                let matched = filter_blackbox_frames_for_collect(
+                    frames,
+                    prev_boot_id.as_deref(),
+                    &boot_id,
+                    boot_changed,
+                );
                 collectors_status.push(CollectorStatus {
                     name: "blackbox_ring".to_string(),
                     status: CollectorState::Ok,
-                    detail: Some(format!("{} valid frames", frames.len())),
+                    detail: Some(format!(
+                        "{total_valid} valid frames ({} matched boot)",
+                        matched.len()
+                    )),
                 });
-                frames
+                matched
             }
             Err(e) => {
                 collectors_status.push(CollectorStatus {
@@ -256,7 +267,20 @@ pub fn run_collect_with(
 
     // 15. Optional drop-in baseline snapshot (read-only: never touch live watch ingest socket)
     let tm = TelemetryManager::new_readonly(cfg, clock.clone());
-    let baseline_snapshot = tm.collect_baseline_snapshot();
+    let (baseline_snapshot, baseline_errors) = tm.collect_baseline_snapshot_with_status();
+    if baseline_snapshot.is_some() {
+        collectors_status.push(CollectorStatus {
+            name: "dropin_baseline".to_string(),
+            status: CollectorState::Ok,
+            detail: Some("drop-in baseline snapshot captured".to_string()),
+        });
+    } else if !baseline_errors.is_empty() {
+        collectors_status.push(CollectorStatus {
+            name: "dropin_baseline".to_string(),
+            status: CollectorState::Degraded,
+            detail: Some(baseline_errors.join("; ")),
+        });
+    }
 
     // Correlate, build timeline, classify P0-P4
     let correlations = build_correlations(&events, &dimms);
@@ -301,6 +325,53 @@ pub fn run_collect_with(
         report: Box::new(report),
         path,
     })
+}
+
+pub(crate) fn filter_blackbox_frames_for_collect(
+    frames: Vec<IngestFrameV1>,
+    prev_boot_id: Option<&str>,
+    current_boot_id: &str,
+    boot_changed: bool,
+) -> Vec<IngestFrameV1> {
+    if frames.is_empty() {
+        return frames;
+    }
+
+    if boot_changed {
+        if let Some(prev) = prev_boot_id.filter(|s| !s.trim().is_empty()) {
+            let prev_hash = boot_id_hash(prev);
+            return frames
+                .into_iter()
+                .filter(|f| f.boot_id_hash == prev_hash)
+                .collect();
+        }
+        let cur_hash = boot_id_hash(current_boot_id);
+        let non_current: Vec<IngestFrameV1> = frames
+            .iter()
+            .filter(|f| f.boot_id_hash != cur_hash)
+            .cloned()
+            .collect();
+        if let Some(target_hash) = non_current
+            .iter()
+            .max_by_key(|f| (f.seq, f.mono_ns))
+            .map(|f| f.boot_id_hash)
+        {
+            return non_current
+                .into_iter()
+                .filter(|f| f.boot_id_hash == target_hash)
+                .collect();
+        }
+        return frames
+            .into_iter()
+            .filter(|f| f.boot_id_hash == cur_hash)
+            .collect();
+    }
+
+    let cur_hash = boot_id_hash(current_boot_id);
+    frames
+        .into_iter()
+        .filter(|f| f.boot_id_hash == cur_hash)
+        .collect()
 }
 
 pub(crate) fn read_boot_id(sysfs: &dyn SysfsAccess, clock: &dyn Clock) -> String {
@@ -1702,6 +1773,144 @@ mod tests {
         assert_eq!(ep.max_link_width, Some(8));
         assert_eq!(ep.current_link_width, Some(4));
         assert_eq!(ep.parent_max_link_width, Some(4));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn filter_blackbox_frames_strict_boot_id_isolation() {
+        let f_a1 =
+            IngestFrameV1::new_telemetry(1, "boot-a", 10_000_000_000, 1_700_000_010_000_000_000);
+        let f_a2 =
+            IngestFrameV1::new_telemetry(2, "boot-a", 20_000_000_000, 1_700_000_020_000_000_000);
+        let f_b1 =
+            IngestFrameV1::new_telemetry(3, "boot-b", 5_000_000_000, 1_700_000_105_000_000_000);
+        let f_c1 =
+            IngestFrameV1::new_telemetry(4, "boot-c", 8_000_000_000, 1_700_000_208_000_000_000);
+
+        // 1. boot_changed=true with known prev_boot_id -> strictly keeps ONLY prev_boot_id
+        let matched_prev = filter_blackbox_frames_for_collect(
+            vec![f_a1.clone(), f_a2.clone(), f_b1.clone()],
+            Some("boot-a"),
+            "boot-b",
+            true,
+        );
+        assert_eq!(matched_prev.len(), 2);
+        assert!(matched_prev
+            .iter()
+            .all(|f| f.boot_id_hash == boot_id_hash("boot-a")));
+
+        // 2. boot_changed=true with prev_boot_id having 0 frames -> empty (ZERO bleed from current boot!)
+        let zero_bleed =
+            filter_blackbox_frames_for_collect(vec![f_b1.clone()], Some("boot-a"), "boot-b", true);
+        assert!(zero_bleed.is_empty());
+
+        // 3. boot_changed=true with prev_boot_id=None -> selects latest non-current boot group (boot-b)
+        let latest_non_curr = filter_blackbox_frames_for_collect(
+            vec![f_a1.clone(), f_b1.clone(), f_c1.clone()],
+            None,
+            "boot-c",
+            true,
+        );
+        assert_eq!(latest_non_curr.len(), 1);
+        assert_eq!(latest_non_curr[0].boot_id_hash, boot_id_hash("boot-b"));
+
+        // 4. boot_changed=false (same-boot --force) -> keeps ONLY current_boot_id
+        let same_boot =
+            filter_blackbox_frames_for_collect(vec![f_a1, f_b1], Some("boot-b"), "boot-b", false);
+        assert_eq!(same_boot.len(), 1);
+        assert_eq!(same_boot[0].boot_id_hash, boot_id_hash("boot-b"));
+    }
+
+    #[test]
+    fn collect_records_dropin_baseline_degraded_when_ok_pointer_false() {
+        let base = temp_dir("baseline-degraded");
+        let sysroot = base.join("sysroot");
+        let state_dir = base.join("state");
+        let providers_dir = base.join("providers.d");
+        fs::create_dir_all(&providers_dir).expect("mkdir providers.d");
+        write_fixture(
+            &sysroot,
+            "proc/sys/kernel/random/boot_id",
+            b"33333333-4444-5555-6666-777777777777\n",
+        );
+        write_fixture(&sysroot, "proc/sys/kernel/hostname", b"node-sim-01\n");
+
+        let bad_json = base.join("baseline_not_ok.json");
+        fs::write(&bad_json, r#"{"ok":false,"error":"sensor_unavailable"}"#)
+            .expect("write baseline json");
+
+        let cmd_args: Vec<String> = {
+            #[cfg(windows)]
+            {
+                let sys_root =
+                    std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+                let cmd = PathBuf::from(sys_root).join("System32").join("cmd.exe");
+                vec![
+                    cmd.to_string_lossy().into_owned(),
+                    "/C".to_string(),
+                    "type".to_string(),
+                    bad_json.to_string_lossy().into_owned(),
+                ]
+            }
+            #[cfg(not(windows))]
+            {
+                let cat = fs::canonicalize("/bin/cat")
+                    .or_else(|_| fs::canonicalize("/usr/bin/cat"))
+                    .expect("locate cat");
+                vec![
+                    cat.to_string_lossy().into_owned(),
+                    bad_json.to_string_lossy().into_owned(),
+                ]
+            }
+        };
+
+        let toml_cmd: Vec<String> = cmd_args
+            .iter()
+            .map(|s| serde_json::to_string(s).unwrap())
+            .collect();
+        let toml_body = format!(
+            "name = \"sim-baseline-notok\"\npriority = 10\nenabled = true\nrequire_root_owned = false\ntimeout_ms = 2000\nok_pointer = \"/ok\"\ncommand = [{}]\nbaseline_command = [{}]\n\n[map]\npkg_power_w = \"/pkg_w\"\n",
+            toml_cmd.join(", "),
+            toml_cmd.join(", ")
+        );
+        fs::write(providers_dir.join("10-sim.toml"), toml_body).expect("write provider toml");
+
+        let cfg = HwboxConfig {
+            state_dir,
+            run_dir: base.join("run"),
+            providers_dirs: vec![providers_dir],
+            enable_turbostat: false,
+            enable_sensors: false,
+            ..HwboxConfig::default()
+        };
+        let sysfs = RealSysfs::with_root(&sysroot);
+        let clock: Arc<dyn Clock> = Arc::new(MockClock::from_secs(1_700_000_000, 100));
+
+        let out = run_collect_with(&cfg, &sysfs, clock, false).expect("collect");
+        let CollectOutcome::Saved { report, .. } = out else {
+            panic!("expected Saved outcome");
+        };
+
+        assert!(
+            report.baseline_snapshot.is_none(),
+            "ok_pointer == false must not populate baseline_snapshot"
+        );
+        let status = report
+            .collectors_status
+            .iter()
+            .find(|c| c.name == "dropin_baseline")
+            .expect("expected dropin_baseline CollectorStatus");
+        assert_eq!(status.status, CollectorState::Degraded);
+        assert!(
+            status
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("sim-baseline-notok"),
+            "expected provider error detail, got {:?}",
+            status.detail
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

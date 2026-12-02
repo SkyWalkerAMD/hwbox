@@ -61,7 +61,7 @@ USAGE:
     {PRODUCT_NAME} <COMMAND> [OPTIONS]
 
 COMMANDS:
-    doctor   [--config PATH] [--json] [--state-dir DIR]
+    doctor   [--config PATH] [--json] [--state-dir DIR] [--test-providers]
              Check hardware telemetry & forensic readiness with remediation hints
     collect  [--config PATH] [--force] [--state-dir DIR]
              Early-boot oneshot forensic collector and P0-P4 root-cause classifier

@@ -953,7 +953,7 @@ mod tests {
         let (env, code) = handle_status_with_clock(&store_missing, &clock, Some("req-a".into()));
         assert_eq!(code, 0);
         assert!(env.ok);
-        assert_eq!(env.product_version, "0.1.1");
+        assert_eq!(env.product_version, hwbox_proto::PRODUCT_VERSION);
         assert!(!dir_missing.join("blackbox.ring").exists());
         let d = env.data.as_ref().unwrap();
         assert_eq!(d["ring_exists"], false);

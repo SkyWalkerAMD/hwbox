@@ -22,7 +22,7 @@ use serde_json::Value;
 
 use crate::config::{load_dropin_providers, DropinProviderConfig, HwboxConfig};
 use crate::telemetry::dropin_exec::{
-    apply_json_map_to_frame, execute_dropin, run_baseline_command,
+    apply_json_map_to_frame, execute_dropin, run_baseline_command_checked,
 };
 use crate::telemetry::ingest::{apply_ingest_metrics, IngestPollResult, IngestReceiver};
 use crate::telemetry::native_linux::NativeLinuxProvider;
@@ -370,16 +370,28 @@ impl TelemetryManager {
         winner
     }
 
-    /// Run the first enabled drop-in provider's `baseline_command` (if configured and trusted).
-    pub fn collect_baseline_snapshot(&self) -> Option<Value> {
+    /// Run the first enabled drop-in provider's `baseline_command` (if configured and trusted),
+    /// returning `(baseline_snapshot, optional_degraded_details)` so callers such as `collect`
+    /// can record degraded reasons (e.g. `ok_pointer == false` or security rejection) in
+    /// `collectors_status`.
+    pub fn collect_baseline_snapshot_with_status(&self) -> (Option<Value>, Vec<String>) {
+        let mut errors = Vec::new();
         for cfg in &self.dropins {
             if cfg.baseline_command.is_some() {
-                if let Some(val) = run_baseline_command(cfg, self.clock.as_ref()) {
-                    return Some(val);
+                match run_baseline_command_checked(cfg, self.clock.as_ref()) {
+                    Ok(Some(val)) => return (Some(val), errors),
+                    Ok(None) => {}
+                    Err(e) => errors.push(format!("{}: {e}", cfg.name)),
                 }
             }
         }
-        None
+        (None, errors)
+    }
+
+    /// Run the first enabled drop-in provider's `baseline_command` (if configured and trusted).
+    #[allow(dead_code)]
+    pub fn collect_baseline_snapshot(&self) -> Option<Value> {
+        self.collect_baseline_snapshot_with_status().0
     }
 }
 
@@ -718,6 +730,62 @@ mod tests {
             "TelemetryManager::new_readonly must never delete ingest.sock on drop"
         );
         assert_eq!(fs::read(&sock_file).unwrap(), b"sentinel");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn locked_mode_partial_wildcard_dropin_and_baseline_ok_pointer_status() {
+        let dir = temp_dir("tm-v012-locked");
+        let clock = Arc::new(MockClock::from_secs(1_700_000_000, 100));
+        let cfg = test_cfg(dir.join("run"));
+
+        let sample_file = dir.join("sample.json");
+        fs::write(
+            &sample_file,
+            r#"{"ok":true,"data":{"sockets":[{"pkg_w":190.0,"vcore":null,"vid_nominal_v":1.14},{"pkg_w":210.0,"vid_nominal_v":1.18}]}}"#,
+        )
+        .unwrap();
+
+        let locked_baseline_file = dir.join("baseline_locked.json");
+        fs::write(&locked_baseline_file, r#"{"ok":false,"error":"locked"}"#).unwrap();
+
+        let p = DropinProviderConfig {
+            name: "example-monitor".into(),
+            priority: 10,
+            enabled: true,
+            command: print_file_cmd(&sample_file),
+            baseline_command: Some(print_file_cmd(&locked_baseline_file)),
+            require_root_owned: false,
+            ok_pointer: Some("/ok".into()),
+            map: DropinFieldMap {
+                pkg_power_w: Some("sum:/data/sockets/*/pkg_w".into()),
+                vcore_v: Some(crate::config::StringOrList::List(vec![
+                    "max:/data/sockets/*/vcore/*/v".into(),
+                    "max:/data/sockets/*/vid_v".into(),
+                    "max:/data/sockets/*/vid_nominal_v".into(),
+                ])),
+                uncore_mhz: Some("avg:/data/sockets/*/uncore_mhz".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut tm = TelemetryManager::with_dropins(&cfg, vec![p], clock.clone());
+        let mut frame = IngestFrameV1::new_telemetry(1, "boot-v012", clock.now_monotonic_ns(), 0);
+        let winner = tm.sample_into_frame(&mut frame, &TestSysfs::default());
+        assert_eq!(winner, PROVIDER_EXEC_JSON);
+        assert_eq!(frame.provider_state, PROVIDER_STATE_OK);
+        assert_eq!(frame.pkg_power_mw_opt(), Some(400_000));
+        assert_eq!(frame.vcore_mv_opt(), Some(1180));
+        assert_eq!(frame.uncore_mhz_opt(), None);
+
+        // baseline_command returning {"ok":false,"error":"locked"} must NOT leak into snapshot
+        let (baseline, errs) = tm.collect_baseline_snapshot_with_status();
+        assert!(baseline.is_none());
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].contains("example-monitor"));
+        assert!(errs[0].contains("ok_pointer"));
 
         let _ = fs::remove_dir_all(&dir);
     }

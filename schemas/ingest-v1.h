@@ -81,6 +81,7 @@ extern "C" {
 #define HWBOX_MARKER_RUNTIME_FAULT        4u
 #define HWBOX_MARKER_PROVIDER_SWITCH      5u
 #define HWBOX_MARKER_CUSTOM               6u
+#define HWBOX_MARKER_SERVICE_STOP         7u
 
 /* FNV-1a 64-bit parameters for boot_id_hash */
 #define HWBOX_FNV1A_64_OFFSET_BASIS UINT64_C(0xcbf29ce484222325)

@@ -89,6 +89,16 @@ int main(void) {
     CHECK_EQ(offsetof(hwbox_ingest_frame_v1_t, reserved2), 184u);
     CHECK_EQ(offsetof(hwbox_ingest_frame_v1_t, crc32), 252u);
 
+    /* Marker code constants parity (0..=7, preserving existing 0..=6 values). */
+    CHECK_EQ(HWBOX_MARKER_NONE, 0u);
+    CHECK_EQ(HWBOX_MARKER_WATCH_START, 1u);
+    CHECK_EQ(HWBOX_MARKER_SHUTDOWN_SIGNAL, 2u);
+    CHECK_EQ(HWBOX_MARKER_PREPARE_FOR_SHUTDOWN, 3u);
+    CHECK_EQ(HWBOX_MARKER_RUNTIME_FAULT, 4u);
+    CHECK_EQ(HWBOX_MARKER_PROVIDER_SWITCH, 5u);
+    CHECK_EQ(HWBOX_MARKER_CUSTOM, 6u);
+    CHECK_EQ(HWBOX_MARKER_SERVICE_STOP, 7u);
+
     /* Construct deterministic canonical test frame matching Rust IngestFrameV1::encode(). */
     const char *boot_id = "11111111-2222-3333-4444-555555555555";
     hwbox_ingest_frame_v1_t frame;

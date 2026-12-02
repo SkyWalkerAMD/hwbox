@@ -3,6 +3,28 @@
 All notable changes to `hwbox` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [0.1.2] - 2026-12-02
+
+Three-layer `systemctl restart` P0 false-positive defense, wildcard/fallback drop-in provider engine, and `hwbox doctor --test-providers` live debugging release.
+
+### Fixed
+- **Three-Layer Defense Against `systemctl restart` P0 False Positives (`hwbox-proto`, `hwbox-os`, `hwbox-decode`, `hwbox-cli`)**:
+  - Extended `hwbox-ingest-v1` `marker_code` backward-compatibly with `HWBOX_MARKER_SERVICE_STOP = 7` (`MarkerCode::ServiceStop`, 256-byte wire layout unchanged).
+  - Added `pstore_kdump::is_host_shutting_down()` probing `HWBOX_HOST_SHUTTING_DOWN`, `/run/systemd/shutdown/scheduled`, `/run/nologin` shutdown keywords, and live `systemctl is-system-running == "stopping"` (300 ms bounded timeout). `hwbox watch` now emits `MARKER_SHUTDOWN_SIGNAL` (`"host-shutdown"`) only during genuine host shutdown and `MARKER_SERVICE_STOP` (`"service-stop"`) on routine service restarts or manual stops.
+  - Enforced strict cross-`boot_id` blackbox ring isolation in both `collect` (`filter_blackbox_frames_for_collect`) and `classifier` (`select_relevant_frames`) so `current_boot_id` frames never bleed into `prev_boot_id` boot analysis.
+  - Added terminal shutdown validation in `classifier`: `MARKER_SERVICE_STOP` never triggers P0, and historical `MARKER_SHUTDOWN_SIGNAL` / `MARKER_PREPARE_FOR_SHUTDOWN` markers followed by same-boot `MARKER_WATCH_START` or `> 1s` telemetry are flagged in `verdict.conflicts` as `"stale_shutdown_marker_superseded_by_subsequent_activity"` rather than masking P1–P4 incidents.
+
+### Added
+- **Wildcard Aggregation & Fallback Pointer Drop-in Engine (`hwbox-cli`, `deploy/`)**:
+  - Upgraded `DropinFieldMap` to accept `StringOrList` (single expression or left-to-right fallback pointer list) across all 18 physical quantities (23 keys including `vcore_mv`, `throttle_bool`, `power_limit_bool`, `vrm_alert_bool`, `fan_fault_bool`).
+  - Added 6 wildcard `*` aggregation prefixes (`sum:`, `max:`, `min:`, `avg:`, `any_true:`, `any_eq:<literal>:`), nested wildcard paths (e.g. `max:/data/sockets/*/vcore/*/v`), and a `MAX_WILDCARD_NODES = 4096` expansion cap preventing OOM/DoS on oversized JSON arrays.
+  - Enforced `ok_pointer` checking on `baseline_command` (`run_baseline_command_checked` / `collect_baseline_snapshot_with_status`), reporting degraded `dropin_baseline` status in `collectors_status` instead of storing error envelopes in `baseline_snapshot`.
+- **Live Drop-in Provider Testing (`hwbox doctor --test-providers`)**:
+  - Added opt-in `--test-providers` flag to `hwbox doctor` (default off so ordinary `hwbox doctor` spawns zero subprocesses) to audit all `providers.d/*.toml` files, check executable ownership/mode trust, measure execution latency, summarize populated physical fields, and verify `baseline_command` health.
+- **Packaging & Systemd Hardening Audit (`deploy/`)**:
+  - Updated `deploy/providers.d.example/90-custom-json.toml.example` showcasing wildcard aggregations, fallback lists, and all 18 physical quantities.
+  - Audited RPM (`hwbox.spec`), DEB (`debian/rules`, `debian/postinst`), and `install.sh` to guarantee `0755 root:root` `/etc/hwbox/providers.d` and noreplace-safe `0644` `90-custom-json.toml.example`, and documented intentional omission of `PrivateDevices=true` in both systemd service units.
+
 ## [0.1.1] - 2026-12-02
 
 Real-hardware noise-reduction, block-device filtering, `api status` observability, and diagnostic polish release.

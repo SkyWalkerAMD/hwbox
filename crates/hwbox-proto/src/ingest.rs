@@ -81,6 +81,41 @@ pub const MARKER_PREPARE_FOR_SHUTDOWN: u16 = 3;
 pub const MARKER_RUNTIME_FAULT: u16 = 4;
 pub const MARKER_PROVIDER_SWITCH: u16 = 5;
 pub const MARKER_CUSTOM: u16 = 6;
+pub const MARKER_SERVICE_STOP: u16 = 7;
+
+/// Typed wire marker codes carried in `IngestFrameV1.marker_code` (`offset 148..150`).
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkerCode {
+    None = MARKER_NONE,
+    WatchStart = MARKER_WATCH_START,
+    ShutdownSignal = MARKER_SHUTDOWN_SIGNAL,
+    PrepareForShutdown = MARKER_PREPARE_FOR_SHUTDOWN,
+    RuntimeFault = MARKER_RUNTIME_FAULT,
+    ProviderSwitch = MARKER_PROVIDER_SWITCH,
+    Custom = MARKER_CUSTOM,
+    ServiceStop = MARKER_SERVICE_STOP,
+}
+
+impl MarkerCode {
+    pub const fn as_u16(self) -> u16 {
+        self as u16
+    }
+
+    pub const fn from_u16(code: u16) -> Option<Self> {
+        match code {
+            MARKER_NONE => Some(Self::None),
+            MARKER_WATCH_START => Some(Self::WatchStart),
+            MARKER_SHUTDOWN_SIGNAL => Some(Self::ShutdownSignal),
+            MARKER_PREPARE_FOR_SHUTDOWN => Some(Self::PrepareForShutdown),
+            MARKER_RUNTIME_FAULT => Some(Self::RuntimeFault),
+            MARKER_PROVIDER_SWITCH => Some(Self::ProviderSwitch),
+            MARKER_CUSTOM => Some(Self::Custom),
+            MARKER_SERVICE_STOP => Some(Self::ServiceStop),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FrameError {
@@ -943,6 +978,61 @@ mod tests {
             assert!(
                 header.contains(&needle),
                 "ingest-v1.h missing static offset assertion: {needle}"
+            );
+        }
+
+        // Verify marker code enum & C header parity (0..=7, including MARKER_SERVICE_STOP = 7).
+        assert_eq!(MarkerCode::ServiceStop.as_u16(), 7);
+        assert_eq!(MARKER_SERVICE_STOP, 7);
+        assert_eq!(MarkerCode::from_u16(7), Some(MarkerCode::ServiceStop));
+        assert_eq!(MarkerCode::from_u16(8), None);
+        let expected_markers: &[(&str, u16, MarkerCode)] = &[
+            ("HWBOX_MARKER_NONE", MARKER_NONE, MarkerCode::None),
+            (
+                "HWBOX_MARKER_WATCH_START",
+                MARKER_WATCH_START,
+                MarkerCode::WatchStart,
+            ),
+            (
+                "HWBOX_MARKER_SHUTDOWN_SIGNAL",
+                MARKER_SHUTDOWN_SIGNAL,
+                MarkerCode::ShutdownSignal,
+            ),
+            (
+                "HWBOX_MARKER_PREPARE_FOR_SHUTDOWN",
+                MARKER_PREPARE_FOR_SHUTDOWN,
+                MarkerCode::PrepareForShutdown,
+            ),
+            (
+                "HWBOX_MARKER_RUNTIME_FAULT",
+                MARKER_RUNTIME_FAULT,
+                MarkerCode::RuntimeFault,
+            ),
+            (
+                "HWBOX_MARKER_PROVIDER_SWITCH",
+                MARKER_PROVIDER_SWITCH,
+                MarkerCode::ProviderSwitch,
+            ),
+            ("HWBOX_MARKER_CUSTOM", MARKER_CUSTOM, MarkerCode::Custom),
+            (
+                "HWBOX_MARKER_SERVICE_STOP",
+                MARKER_SERVICE_STOP,
+                MarkerCode::ServiceStop,
+            ),
+        ];
+        for &(macro_name, val, variant) in expected_markers {
+            assert_eq!(variant.as_u16(), val);
+            assert_eq!(MarkerCode::from_u16(val), Some(variant));
+            let found = header.lines().any(|line| {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                parts.len() >= 3
+                    && parts[0] == "#define"
+                    && parts[1] == macro_name
+                    && parts[2] == format!("{val}u")
+            });
+            assert!(
+                found,
+                "ingest-v1.h missing or mismatched #define {macro_name} {val}u"
             );
         }
     }

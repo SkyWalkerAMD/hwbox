@@ -12,6 +12,7 @@ ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 NoNewPrivileges=true
+# PrivateDevices and closed device policies are intentionally omitted for read-only /dev/ipmi0, /dev/nvme*, /dev/cpu/*/msr, /dev/hsmp, and drop-in baseline access.
 StateDirectory=hwbox
 ReadWritePaths=/var/lib/hwbox
 StandardOutput=journal

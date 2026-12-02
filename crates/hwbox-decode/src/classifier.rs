@@ -6,8 +6,8 @@ use std::collections::BTreeSet;
 use hwbox_proto::fault::{FaultEvent, Severity, Subsystem};
 use hwbox_proto::hash::boot_id_hash;
 use hwbox_proto::ingest::{
-    IngestFrameV1, MARKER_PREPARE_FOR_SHUTDOWN, MARKER_SHUTDOWN_SIGNAL, THROTTLE_PROCHOT,
-    THROTTLE_PSU_REDUNDANCY_LOST, THROTTLE_VRM_ALERT,
+    IngestFrameV1, FRAME_TYPE_TELEMETRY, MARKER_PREPARE_FOR_SHUTDOWN, MARKER_SHUTDOWN_SIGNAL,
+    MARKER_WATCH_START, THROTTLE_PROCHOT, THROTTLE_PSU_REDUNDANCY_LOST, THROTTLE_VRM_ALERT,
 };
 use hwbox_proto::report::{
     Confidence, IncidentKind, RebootCategory, SilentResetSummary, Verdict, VerdictPriority,
@@ -16,7 +16,9 @@ use hwbox_proto::report::{
 const WINDOW_10S_NS: u64 = 10 * 1_000_000_000;
 const WINDOW_3S_NS: u64 = 3 * 1_000_000_000;
 const WINDOW_5M_NS: u64 = 300 * 1_000_000_000;
+const SHUTDOWN_SUPERSEDED_TELEMETRY_NS: u64 = 1_000_000_000;
 const TJMAX_MARGIN_MC: i32 = 2_000; // 2.0 C in milli-Celsius
+const STALE_SHUTDOWN_CONFLICT: &str = "stale_shutdown_marker_superseded_by_subsequent_activity";
 
 /// Inputs required for deterministic incident classification.
 #[derive(Debug, Clone)]
@@ -133,8 +135,36 @@ pub fn classify_incident(input: &ClassificationInput<'_>) -> ClassificationOutpu
         }
     }
 
-    // 2. Evaluate blackbox tail frames for P0 shutdown markers and P1 thermal/power trips.
+    // 2. Evaluate blackbox frames for terminal P0 shutdown markers (rejecting superseded/stale
+    //    markers and ignoring MARKER_SERVICE_STOP) and last-10s P1 thermal/power trips.
+    let mut stale_shutdown_marker_seen = false;
     if let Some(last_mono) = selected_frames.last().map(|f| f.mono_ns) {
+        for (idx, &f) in selected_frames.iter().enumerate() {
+            let is_shutdown_marker = f.marker_code == MARKER_SHUTDOWN_SIGNAL
+                || f.marker_code == MARKER_PREPARE_FOR_SHUTDOWN;
+            if is_shutdown_marker {
+                if is_shutdown_marker_superseded(&selected_frames, idx, f) {
+                    stale_shutdown_marker_seen = true;
+                } else if last_mono.saturating_sub(f.mono_ns) <= WINDOW_10S_NS {
+                    if f.marker_code == MARKER_SHUTDOWN_SIGNAL {
+                        p0.push(
+                            RebootCategory::GracefulShutdown,
+                            "blackbox:marker_shutdown_signal".to_string(),
+                            "blackbox_marker".to_string(),
+                            "Blackbox ring recorded SHUTDOWN_SIGNAL marker".to_string(),
+                        );
+                    } else {
+                        p0.push(
+                            RebootCategory::GracefulShutdown,
+                            "blackbox:marker_prepare_for_shutdown".to_string(),
+                            "blackbox_marker".to_string(),
+                            "Blackbox ring recorded PREPARE_FOR_SHUTDOWN marker".to_string(),
+                        );
+                    }
+                }
+            }
+        }
+
         let tail_10s: Vec<&IngestFrameV1> = selected_frames
             .iter()
             .copied()
@@ -142,22 +172,6 @@ pub fn classify_incident(input: &ClassificationInput<'_>) -> ClassificationOutpu
             .collect();
 
         for f in &tail_10s {
-            if f.marker_code == MARKER_SHUTDOWN_SIGNAL {
-                p0.push(
-                    RebootCategory::GracefulShutdown,
-                    "blackbox:marker_shutdown_signal".to_string(),
-                    "blackbox_marker".to_string(),
-                    "Blackbox ring recorded SHUTDOWN_SIGNAL marker".to_string(),
-                );
-            } else if f.marker_code == MARKER_PREPARE_FOR_SHUTDOWN {
-                p0.push(
-                    RebootCategory::GracefulShutdown,
-                    "blackbox:marker_prepare_for_shutdown".to_string(),
-                    "blackbox_marker".to_string(),
-                    "Blackbox ring recorded PREPARE_FOR_SHUTDOWN marker".to_string(),
-                );
-            }
-
             let tflags = f.throttle_flags_opt().unwrap_or(0);
             if (tflags & THROTTLE_PROCHOT) != 0 {
                 p1.push(
@@ -242,6 +256,10 @@ pub fn classify_incident(input: &ClassificationInput<'_>) -> ClassificationOutpu
             }
         }
 
+        if stale_shutdown_marker_seen && !conflicts.iter().any(|c| c == STALE_SHUTDOWN_CONFLICT) {
+            conflicts.push(STALE_SHUTDOWN_CONFLICT.to_string());
+        }
+
         // Attach remaining non-primary, non-informational-baseline events as secondary evidence.
         for ev in input.events {
             if !is_informational_static_baseline(ev)
@@ -317,6 +335,11 @@ pub fn classify_incident(input: &ClassificationInput<'_>) -> ClassificationOutpu
         None
     };
 
+    let mut p4_conflicts = Vec::new();
+    if stale_shutdown_marker_seen {
+        p4_conflicts.push(STALE_SHUTDOWN_CONFLICT.to_string());
+    }
+
     ClassificationOutput {
         verdict: Verdict {
             priority: VerdictPriority::P4,
@@ -325,7 +348,7 @@ pub fn classify_incident(input: &ClassificationInput<'_>) -> ClassificationOutpu
             summary,
             primary_evidence_ids: Vec::new(),
             secondary_evidence_ids,
-            conflicts: Vec::new(),
+            conflicts: p4_conflicts,
         },
         silent_reset_summary,
     }
@@ -586,21 +609,50 @@ fn canonical_event_source(ev: &FaultEvent, upper_code: &str) -> String {
     ev.subsystem.as_str().to_string()
 }
 
+fn is_shutdown_marker_superseded(
+    selected_frames: &[&IngestFrameV1],
+    marker_idx: usize,
+    marker: &IngestFrameV1,
+) -> bool {
+    for (later_idx, &later) in selected_frames.iter().enumerate() {
+        if later_idx == marker_idx || later.boot_id_hash != marker.boot_id_hash {
+            continue;
+        }
+        let is_subsequent = if marker.seq == 0 && later.seq == 0 {
+            later_idx > marker_idx
+        } else {
+            later.seq > marker.seq
+        };
+        if !is_subsequent {
+            continue;
+        }
+        if later.marker_code == MARKER_WATCH_START {
+            return true;
+        }
+        if later.frame_type == FRAME_TYPE_TELEMETRY
+            && later.mono_ns.saturating_sub(marker.mono_ns) > SHUTDOWN_SUPERSEDED_TELEMETRY_NS
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn select_relevant_frames<'a>(input: &ClassificationInput<'a>) -> Vec<&'a IngestFrameV1> {
     if input.blackbox_frames.is_empty() {
         return Vec::new();
     }
 
-    let mut chosen: Vec<&'a IngestFrameV1> = Vec::new();
-
-    if input.boot_changed {
+    let mut chosen: Vec<&'a IngestFrameV1> = if input.boot_changed {
         if let Some(prev) = input.prev_boot_id.filter(|s| !s.trim().is_empty()) {
+            // Strict boot_id isolation: when prev_boot_id is known, NEVER fall back to
+            // current_boot_id or unrelated boots if prev_boot_id has zero frames.
             let prev_hash = boot_id_hash(prev);
-            chosen = input
+            input
                 .blackbox_frames
                 .iter()
                 .filter(|f| f.boot_id_hash == prev_hash)
-                .collect();
+                .collect()
         } else if !input.current_boot_id.trim().is_empty() {
             let cur_hash = boot_id_hash(input.current_boot_id);
             let non_current: Vec<&'a IngestFrameV1> = input
@@ -613,17 +665,32 @@ fn select_relevant_frames<'a>(input: &ClassificationInput<'a>) -> Vec<&'a Ingest
                 .max_by_key(|f| (f.seq, f.mono_ns))
                 .map(|f| f.boot_id_hash)
             {
-                chosen = non_current
+                non_current
                     .into_iter()
                     .filter(|f| f.boot_id_hash == target_hash)
-                    .collect();
+                    .collect()
+            } else {
+                input
+                    .blackbox_frames
+                    .iter()
+                    .filter(|f| f.boot_id_hash == cur_hash)
+                    .collect()
             }
+        } else {
+            input.blackbox_frames.iter().collect()
         }
-    }
-
-    if chosen.is_empty() {
-        chosen = input.blackbox_frames.iter().collect();
-    }
+    } else if !input.current_boot_id.trim().is_empty()
+        && input.blackbox_frames.iter().any(|f| f.boot_id_hash != 0)
+    {
+        let cur_hash = boot_id_hash(input.current_boot_id);
+        input
+            .blackbox_frames
+            .iter()
+            .filter(|f| f.boot_id_hash == cur_hash)
+            .collect()
+    } else {
+        input.blackbox_frames.iter().collect()
+    };
 
     chosen.sort_by_key(|f| (f.mono_ns, f.seq));
     chosen
@@ -1443,5 +1510,229 @@ mod tests {
         assert_eq!(out_rt.verdict.priority, VerdictPriority::P2);
         assert_eq!(out_rt.verdict.primary_evidence_ids, vec!["blk-inc-1"]);
         assert_eq!(out_rt.verdict.secondary_evidence_ids, vec!["pcie-drop-1"]);
+    }
+
+    #[test]
+    fn service_stop_marker_never_triggers_p0_or_conflicts() {
+        use hwbox_proto::ingest::MARKER_SERVICE_STOP;
+
+        let f1 = make_frame(1, "boot-old", 10);
+        let stop = IngestFrameV1::new_marker(
+            2,
+            "boot-old",
+            11 * 1_000_000_000,
+            1_700_000_011_000_000_000,
+            MARKER_SERVICE_STOP,
+            "service-stop",
+        );
+        let restart = IngestFrameV1::new_marker(
+            3,
+            "boot-old",
+            12 * 1_000_000_000,
+            1_700_000_012_000_000_000,
+            MARKER_WATCH_START,
+            "watch_start",
+        );
+        let f2 = make_frame(4, "boot-old", 15);
+
+        let out = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[],
+            blackbox_frames: &[f1, stop, restart, f2],
+            prev_boot_id: Some("boot-old"),
+            current_boot_id: "boot-new",
+            boot_changed: true,
+        });
+
+        assert_eq!(out.verdict.priority, VerdictPriority::P4);
+        assert_eq!(out.verdict.category, RebootCategory::SilentHardReset);
+        assert!(out.verdict.conflicts.is_empty());
+    }
+
+    #[test]
+    fn superseded_shutdown_marker_records_conflict_and_falls_through() {
+        // Case 1: legacy ShutdownSignal followed by WatchStart -> stale, falls through to P4
+        let stale_sig = IngestFrameV1::new_marker(
+            1,
+            "boot-old",
+            50 * 1_000_000_000,
+            1_700_000_050_000_000_000,
+            MARKER_SHUTDOWN_SIGNAL,
+            "shutdown_signal",
+        );
+        let watch_start = IngestFrameV1::new_marker(
+            2,
+            "boot-old",
+            51 * 1_000_000_000,
+            1_700_000_051_000_000_000,
+            MARKER_WATCH_START,
+            "watch_start",
+        );
+        let tel = make_frame(3, "boot-old", 52);
+
+        let out_p4 = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[],
+            blackbox_frames: &[stale_sig.clone(), watch_start, tel],
+            prev_boot_id: Some("boot-old"),
+            current_boot_id: "boot-new",
+            boot_changed: true,
+        });
+        assert_eq!(out_p4.verdict.priority, VerdictPriority::P4);
+        assert_eq!(out_p4.verdict.category, RebootCategory::SilentHardReset);
+        assert!(out_p4
+            .verdict
+            .conflicts
+            .iter()
+            .any(|c| c == STALE_SHUTDOWN_CONFLICT));
+
+        // Case 2: legacy ShutdownSignal followed by >1s telemetry -> stale, P2 wins with conflict
+        let later_tel = make_frame(2, "boot-old", 53); // +3s > 1s
+        let mce = FaultEvent::new(
+            "cper-mce-1",
+            Subsystem::AcpiCper,
+            Severity::Fatal,
+            "CPER_IA32_MCA_FATAL",
+            "Fatal CPU MCA",
+        );
+        let out_p2 = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[mce],
+            blackbox_frames: &[stale_sig, later_tel],
+            prev_boot_id: Some("boot-old"),
+            current_boot_id: "boot-new",
+            boot_changed: true,
+        });
+        assert_eq!(out_p2.verdict.priority, VerdictPriority::P2);
+        assert_eq!(out_p2.verdict.category, RebootCategory::HwMceFatal);
+        assert!(out_p2
+            .verdict
+            .conflicts
+            .iter()
+            .any(|c| c == STALE_SHUTDOWN_CONFLICT));
+    }
+
+    #[test]
+    fn genuine_terminal_shutdown_marker_and_earlier_stale_plus_terminal() {
+        let tel1 = make_frame(1, "boot-old", 10);
+        let terminal_sig = IngestFrameV1::new_marker(
+            2,
+            "boot-old",
+            12 * 1_000_000_000,
+            1_700_000_012_000_000_000,
+            MARKER_SHUTDOWN_SIGNAL,
+            "host-shutdown",
+        );
+
+        let out_clean = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[],
+            blackbox_frames: &[tel1.clone(), terminal_sig],
+            prev_boot_id: Some("boot-old"),
+            current_boot_id: "boot-new",
+            boot_changed: true,
+        });
+        assert_eq!(out_clean.verdict.priority, VerdictPriority::P0);
+        assert_eq!(out_clean.verdict.category, RebootCategory::GracefulShutdown);
+        assert!(out_clean.verdict.conflicts.is_empty());
+
+        // Earlier stale ShutdownSignal + later genuine terminal ShutdownSignal -> P0 GracefulShutdown
+        let stale_sig = IngestFrameV1::new_marker(
+            2,
+            "boot-old",
+            11 * 1_000_000_000,
+            1_700_000_011_000_000_000,
+            MARKER_SHUTDOWN_SIGNAL,
+            "old-signal",
+        );
+        let restart = IngestFrameV1::new_marker(
+            3,
+            "boot-old",
+            12 * 1_000_000_000,
+            1_700_000_012_000_000_000,
+            MARKER_WATCH_START,
+            "watch_start",
+        );
+        let tel2 = make_frame(4, "boot-old", 20);
+        let final_sig = IngestFrameV1::new_marker(
+            5,
+            "boot-old",
+            21 * 1_000_000_000,
+            1_700_000_021_000_000_000,
+            MARKER_SHUTDOWN_SIGNAL,
+            "host-shutdown",
+        );
+
+        let out_mixed = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[],
+            blackbox_frames: &[tel1, stale_sig, restart, tel2, final_sig],
+            prev_boot_id: Some("boot-old"),
+            current_boot_id: "boot-new",
+            boot_changed: true,
+        });
+        assert_eq!(out_mixed.verdict.priority, VerdictPriority::P0);
+        assert_eq!(out_mixed.verdict.category, RebootCategory::GracefulShutdown);
+        assert!(out_mixed
+            .verdict
+            .conflicts
+            .iter()
+            .any(|c| c == STALE_SHUTDOWN_CONFLICT));
+    }
+
+    #[test]
+    fn strict_boot_id_isolation_prevents_cross_boot_shutdown_bleed() {
+        // boot_changed=true with prev_boot_id=Some("boot-a") while ring only holds "boot-b" ShutdownSignal
+        let boot_b_sig = IngestFrameV1::new_marker(
+            1,
+            "boot-b",
+            50 * 1_000_000_000,
+            1_700_000_050_000_000_000,
+            MARKER_SHUTDOWN_SIGNAL,
+            "host-shutdown",
+        );
+        let out = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[],
+            blackbox_frames: &[boot_b_sig],
+            prev_boot_id: Some("boot-a"),
+            current_boot_id: "boot-b",
+            boot_changed: true,
+        });
+        assert_eq!(out.verdict.priority, VerdictPriority::P4);
+        assert_eq!(out.verdict.category, RebootCategory::SilentHardReset);
+        assert_eq!(
+            out.silent_reset_summary
+                .expect("P4 summary")
+                .window_frames_10s,
+            0
+        );
+
+        // Same-boot --force (boot_changed=false) isolates current_boot_id from older boot frames
+        let old_sig = IngestFrameV1::new_marker(
+            1,
+            "boot-old",
+            10 * 1_000_000_000,
+            1_700_000_010_000_000_000,
+            MARKER_SHUTDOWN_SIGNAL,
+            "host-shutdown",
+        );
+        let curr_tel = make_frame(2, "boot-curr", 30);
+        let out_same = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[],
+            blackbox_frames: &[old_sig, curr_tel],
+            prev_boot_id: Some("boot-curr"),
+            current_boot_id: "boot-curr",
+            boot_changed: false,
+        });
+        assert_eq!(out_same.verdict.priority, VerdictPriority::P4);
+        assert_eq!(
+            out_same
+                .silent_reset_summary
+                .expect("P4 summary")
+                .window_frames_10s,
+            1
+        );
     }
 }

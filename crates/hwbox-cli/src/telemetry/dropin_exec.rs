@@ -17,10 +17,14 @@ use hwbox_proto::ingest::{
 };
 use serde_json::Value;
 
-use crate::config::{DropinFieldMap, DropinProviderConfig};
+use crate::config::{DropinFieldMap, DropinProviderConfig, StringOrList};
 
 const MAX_PROVIDER_STDOUT_BYTES: usize = 1024 * 1024;
 const POLL_SLEEP_MS: u64 = 5;
+
+/// Hard upper bound on total nodes expanded across wildcard (`*`) segments in a single
+/// JSON Pointer expression, preventing DoS/OOM on hostile or pathological payloads.
+pub const MAX_WILDCARD_NODES: usize = 4096;
 
 /// Structured non-fatal outcome errors for drop-in `exec-json` execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,16 +79,32 @@ pub fn execute_dropin(
     Ok(val)
 }
 
+/// Validate security, execute a drop-in provider's optional `baseline_command`,
+/// enforce `ok_pointer` (when configured), and return sanitized JSON or a structured error.
+pub fn run_baseline_command_checked(
+    cfg: &DropinProviderConfig,
+    clock: &dyn Clock,
+) -> Result<Option<Value>, DropinExecError> {
+    let Some(cmd) = cfg.baseline_command.as_ref() else {
+        return Ok(None);
+    };
+    if cmd.is_empty() {
+        return Ok(None);
+    }
+    let val = run_trusted_json_command(cmd, cfg.require_root_owned, cfg.timeout_ms, clock)?;
+    if let Some(ptr) = &cfg.ok_pointer {
+        if !ptr.is_empty() && matches!(val.pointer(ptr), Some(Value::Bool(false))) {
+            return Err(DropinExecError::NotOk);
+        }
+    }
+    Ok(Some(sanitize_json_value(val)))
+}
+
 /// Validate security and execute a drop-in provider's optional `baseline_command`,
 /// returning sanitized JSON on success or `None` on any failure.
+#[allow(dead_code)]
 pub fn run_baseline_command(cfg: &DropinProviderConfig, clock: &dyn Clock) -> Option<Value> {
-    let cmd = cfg.baseline_command.as_ref()?;
-    if cmd.is_empty() {
-        return None;
-    }
-    run_trusted_json_command(cmd, cfg.require_root_owned, cfg.timeout_ms, clock)
-        .ok()
-        .map(sanitize_json_value)
+    run_baseline_command_checked(cfg, clock).ok().flatten()
 }
 
 /// Execute an already-validated command with a scrubbed environment and hard timeout,
@@ -196,10 +216,13 @@ pub(crate) fn run_scrubbed_command_bytes(
     Ok(stdout)
 }
 
-/// Apply RFC 6901 JSON Pointer field mappings from `root` onto `frame`.
+/// Apply RFC 6901 JSON Pointer, wildcard (`*`) aggregation (`sum:`, `max:`, `min:`, `avg:`,
+/// `any_true:`, `any_eq:<literal>:`), and ordered fallback list (`StringOrList`) mappings
+/// from `root` onto `frame`.
 ///
-/// Any missing pointer or `Value::Null` leaves the corresponding `presence_mask` bit
-/// unchanged (0) — NEVER fabricates zero readings. Returns the count of fields populated.
+/// Any missing pointer, `Value::Null`, empty wildcard match, or node-cap overflow leaves
+/// the corresponding `presence_mask` bit unchanged (0) — NEVER fabricates zero readings.
+/// Returns the count of distinct `IngestFrameV1` metric groups populated.
 pub fn apply_json_map_to_frame(
     root: &Value,
     map: &DropinFieldMap,
@@ -207,6 +230,7 @@ pub fn apply_json_map_to_frame(
 ) -> usize {
     let mut populated = 0usize;
 
+    // Power (W -> mW)
     if let Some(mw) = extract_scaled_u32(root, &map.pkg_power_w, 1000.0) {
         frame.set_pkg_power_mw(Some(mw));
         populated += 1;
@@ -219,6 +243,12 @@ pub fn apply_json_map_to_frame(
         frame.set_psu_input_mw(Some(mw));
         populated += 1;
     }
+    if let Some(mw) = extract_scaled_u32(root, &map.ppt_limit_w, 1000.0) {
+        frame.set_ppt_limit_mw(Some(mw));
+        populated += 1;
+    }
+
+    // Thermal (C -> mC)
     if let Some(mc) = extract_scaled_i32(root, &map.cpu_temp_max_c, 1000.0) {
         frame.set_cpu_temp_max_mc(Some(mc));
         populated += 1;
@@ -235,16 +265,14 @@ pub fn apply_json_map_to_frame(
         frame.set_vrm_temp_max_mc(Some(mc));
         populated += 1;
     }
+
+    // Clocks (MHz / MT/s)
     if let Some(mhz) = extract_scaled_u32(root, &map.core_mhz_avg, 1.0) {
         frame.set_core_mhz_avg(Some(mhz));
         populated += 1;
     }
     if let Some(mhz) = extract_scaled_u32(root, &map.core_mhz_max, 1.0) {
         frame.set_core_mhz_max(Some(mhz));
-        populated += 1;
-    }
-    if let Some(mv) = extract_scaled_u32(root, &map.vcore_v, 1000.0) {
-        frame.set_vcore_mv(Some(mv));
         populated += 1;
     }
     if let Some(mhz) = extract_scaled_u32(root, &map.uncore_mhz, 1.0) {
@@ -255,6 +283,16 @@ pub fn apply_json_map_to_frame(
         frame.set_mem_mts(Some(mts));
         populated += 1;
     }
+
+    // Voltage: prefer `vcore_v` (V -> mV), falling back to direct `vcore_mv` (mV).
+    let vcore_mv = extract_scaled_u32(root, &map.vcore_v, 1000.0)
+        .or_else(|| extract_scaled_u32(root, &map.vcore_mv, 1.0));
+    if let Some(mv) = vcore_mv {
+        frame.set_vcore_mv(Some(mv));
+        populated += 1;
+    }
+
+    // Utilization (0..100 % -> 0..10000 bp)
     if let Some(bp) = extract_pct_bp(root, &map.cpu_busy_pct) {
         frame.set_cpu_busy_bp(Some(bp));
         populated += 1;
@@ -263,11 +301,8 @@ pub fn apply_json_map_to_frame(
         frame.set_mem_used_bp(Some(bp));
         populated += 1;
     }
-    if let Some(mw) = extract_scaled_u32(root, &map.ppt_limit_w, 1000.0) {
-        frame.set_ppt_limit_mw(Some(mw));
-        populated += 1;
-    }
 
+    // Throttle / fault flags (all 7 sources merge into PRESENCE_THROTTLE).
     let mut throttle_observed = false;
     let mut throttle_bits = frame.throttle_flags_opt().unwrap_or(0);
 
@@ -278,31 +313,43 @@ pub fn apply_json_map_to_frame(
         }
     }
 
-    if let Some(text) = extract_str(root, &map.throttle_text) {
+    if let Some(b) = extract_bool(root, &map.throttle_bool) {
         throttle_observed = true;
-        let lower = text.to_ascii_lowercase();
-        if lower.contains("prochot") {
-            throttle_bits |= THROTTLE_PROCHOT;
-        }
-        if lower.contains("thermal") {
+        if b {
             throttle_bits |= THROTTLE_THERMAL;
-        }
-        if lower.contains("power") {
-            throttle_bits |= THROTTLE_POWER_LIMIT;
-        }
-        if lower.contains("vrm") {
-            throttle_bits |= THROTTLE_VRM_ALERT;
-        }
-        if lower.contains("fan") {
-            throttle_bits |= THROTTLE_FAN_FAULT;
         }
     }
 
-    if let Some(psu_kind) = extract_str(root, &map.psu_arrangement_kind) {
+    if let Some(bits) = extract_throttle_text_bits(root, &map.throttle_text) {
         throttle_observed = true;
-        let lower = psu_kind.to_ascii_lowercase();
-        if lower.contains("lost") || lower.contains("degraded") || lower.contains("single_fault") {
+        throttle_bits |= bits;
+    }
+
+    if let Some(b) = extract_bool(root, &map.power_limit_bool) {
+        throttle_observed = true;
+        if b {
+            throttle_bits |= THROTTLE_POWER_LIMIT;
+        }
+    }
+
+    if let Some(lost) = extract_psu_redundancy_lost(root, &map.psu_arrangement_kind) {
+        throttle_observed = true;
+        if lost {
             throttle_bits |= THROTTLE_PSU_REDUNDANCY_LOST;
+        }
+    }
+
+    if let Some(b) = extract_bool(root, &map.vrm_alert_bool) {
+        throttle_observed = true;
+        if b {
+            throttle_bits |= THROTTLE_VRM_ALERT;
+        }
+    }
+
+    if let Some(b) = extract_bool(root, &map.fan_fault_bool) {
+        throttle_observed = true;
+        if b {
+            throttle_bits |= THROTTLE_FAN_FAULT;
         }
     }
 
@@ -314,53 +361,413 @@ pub fn apply_json_map_to_frame(
     populated
 }
 
-fn pointer_value<'a>(root: &'a Value, ptr: &Option<String>) -> Option<&'a Value> {
-    let p = ptr.as_deref()?;
-    if p.is_empty() {
-        return None;
-    }
-    let v = root.pointer(p)?;
-    if v.is_null() {
-        return None;
-    }
-    Some(v)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PointerExpr<'a> {
+    Plain(&'a str),
+    Sum(&'a str),
+    Max(&'a str),
+    Min(&'a str),
+    Avg(&'a str),
+    AnyTrue(&'a str),
+    AnyEq { literal: &'a str, pointer: &'a str },
 }
 
-fn extract_f64(root: &Value, ptr: &Option<String>) -> Option<f64> {
-    let v = pointer_value(root, ptr)?.as_f64()?;
-    v.is_finite().then_some(v)
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PathSegment {
+    Wildcard,
+    Literal(String),
 }
 
-fn extract_scaled_u32(root: &Value, ptr: &Option<String>, scale: f64) -> Option<u32> {
-    let scaled = (extract_f64(root, ptr)? * scale).round();
+fn parse_pointer_expr(raw: &str) -> Option<PointerExpr<'_>> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.starts_with('/') {
+        return Some(PointerExpr::Plain(s));
+    }
+    if let Some(ptr) = s.strip_prefix("sum:") {
+        return ptr.starts_with('/').then_some(PointerExpr::Sum(ptr));
+    }
+    if let Some(ptr) = s.strip_prefix("max:") {
+        return ptr.starts_with('/').then_some(PointerExpr::Max(ptr));
+    }
+    if let Some(ptr) = s.strip_prefix("min:") {
+        return ptr.starts_with('/').then_some(PointerExpr::Min(ptr));
+    }
+    if let Some(ptr) = s.strip_prefix("avg:") {
+        return ptr.starts_with('/').then_some(PointerExpr::Avg(ptr));
+    }
+    if let Some(ptr) = s.strip_prefix("any_true:") {
+        return ptr.starts_with('/').then_some(PointerExpr::AnyTrue(ptr));
+    }
+    if let Some(rest) = s.strip_prefix("any_eq:") {
+        let sep = rest.find(":/")?;
+        let literal = &rest[..sep];
+        let pointer = &rest[sep + 1..];
+        if literal.is_empty() || !pointer.starts_with('/') {
+            return None;
+        }
+        return Some(PointerExpr::AnyEq { literal, pointer });
+    }
+    None
+}
+
+fn unescape_rfc6901(segment: &str) -> String {
+    segment.replace("~1", "/").replace("~0", "~")
+}
+
+fn parse_rfc6901_array_index(segment: &str) -> Option<usize> {
+    if segment == "0" {
+        return Some(0);
+    }
+    if segment.is_empty()
+        || segment.starts_with('0')
+        || !segment.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    segment.parse::<usize>().ok()
+}
+
+fn parse_wildcard_segments(pointer: &str) -> Option<Vec<PathSegment>> {
+    let rest = pointer.strip_prefix('/')?;
+    let mut segments = Vec::new();
+    for raw in rest.split('/') {
+        if raw == "*" {
+            segments.push(PathSegment::Wildcard);
+        } else {
+            segments.push(PathSegment::Literal(unescape_rfc6901(raw)));
+        }
+    }
+    Some(segments)
+}
+
+/// Traverse `pointer` (supporting RFC 6901 unescaping and nested `*` wildcard segments)
+/// while enforcing `MAX_WILDCARD_NODES` on total wildcard-expanded nodes.
+///
+/// Returns `Ok(matches)` on success, or `Err(())` if the pointer is malformed or
+/// wildcard expansion exceeds `MAX_WILDCARD_NODES` (4096).
+fn collect_pointer_matches<'a>(root: &'a Value, pointer: &str) -> Result<Vec<&'a Value>, ()> {
+    let segments = parse_wildcard_segments(pointer).ok_or(())?;
+    let mut current: Vec<&'a Value> = vec![root];
+    let mut expanded_nodes: usize = 0;
+
+    for seg in &segments {
+        let mut next: Vec<&'a Value> = Vec::new();
+        for node in current {
+            match seg {
+                PathSegment::Literal(key) => match node {
+                    Value::Object(map) => {
+                        if let Some(child) = map.get(key) {
+                            next.push(child);
+                        }
+                    }
+                    Value::Array(arr) => {
+                        if let Some(idx) = parse_rfc6901_array_index(key) {
+                            if let Some(child) = arr.get(idx) {
+                                next.push(child);
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                PathSegment::Wildcard => match node {
+                    Value::Array(arr) => {
+                        expanded_nodes = expanded_nodes.saturating_add(arr.len());
+                        if expanded_nodes > MAX_WILDCARD_NODES {
+                            return Err(());
+                        }
+                        next.extend(arr.iter());
+                    }
+                    Value::Object(map) => {
+                        expanded_nodes = expanded_nodes.saturating_add(map.len());
+                        if expanded_nodes > MAX_WILDCARD_NODES {
+                            return Err(());
+                        }
+                        next.extend(map.values());
+                    }
+                    _ => {}
+                },
+            }
+        }
+        if next.is_empty() {
+            return Ok(Vec::new());
+        }
+        current = next;
+    }
+
+    Ok(current)
+}
+
+fn eval_numeric_expr(root: &Value, raw_expr: &str) -> Option<f64> {
+    match parse_pointer_expr(raw_expr)? {
+        PointerExpr::Plain(ptr) => {
+            let v = root.pointer(ptr)?;
+            if v.is_null() {
+                return None;
+            }
+            let num = v.as_f64()?;
+            num.is_finite().then_some(num)
+        }
+        PointerExpr::Sum(ptr) => {
+            let matches = collect_pointer_matches(root, ptr).ok()?;
+            let mut sum = 0.0f64;
+            let mut count = 0usize;
+            for v in matches {
+                if let Some(n) = v.as_f64().filter(|x| x.is_finite()) {
+                    sum += n;
+                    count += 1;
+                }
+            }
+            (count > 0 && sum.is_finite()).then_some(sum)
+        }
+        PointerExpr::Max(ptr) => {
+            let matches = collect_pointer_matches(root, ptr).ok()?;
+            let mut best: Option<f64> = None;
+            for v in matches {
+                if let Some(n) = v.as_f64().filter(|x| x.is_finite()) {
+                    best = Some(match best {
+                        Some(cur) => cur.max(n),
+                        None => n,
+                    });
+                }
+            }
+            best
+        }
+        PointerExpr::Min(ptr) => {
+            let matches = collect_pointer_matches(root, ptr).ok()?;
+            let mut best: Option<f64> = None;
+            for v in matches {
+                if let Some(n) = v.as_f64().filter(|x| x.is_finite()) {
+                    best = Some(match best {
+                        Some(cur) => cur.min(n),
+                        None => n,
+                    });
+                }
+            }
+            best
+        }
+        PointerExpr::Avg(ptr) => {
+            let matches = collect_pointer_matches(root, ptr).ok()?;
+            let mut sum = 0.0f64;
+            let mut count = 0usize;
+            for v in matches {
+                if let Some(n) = v.as_f64().filter(|x| x.is_finite()) {
+                    sum += n;
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                return None;
+            }
+            let avg = sum / (count as f64);
+            avg.is_finite().then_some(avg)
+        }
+        PointerExpr::AnyTrue(_) | PointerExpr::AnyEq { .. } => None,
+    }
+}
+
+fn eval_bool_expr(root: &Value, raw_expr: &str) -> Option<bool> {
+    match parse_pointer_expr(raw_expr)? {
+        PointerExpr::Plain(ptr) => {
+            let v = root.pointer(ptr)?;
+            if v.is_null() {
+                return None;
+            }
+            v.as_bool()
+        }
+        PointerExpr::AnyTrue(ptr) => {
+            let matches = collect_pointer_matches(root, ptr).ok()?;
+            let mut count = 0usize;
+            let mut any = false;
+            for v in matches {
+                if let Some(b) = v.as_bool() {
+                    count += 1;
+                    if b {
+                        any = true;
+                    }
+                }
+            }
+            (count > 0).then_some(any)
+        }
+        PointerExpr::AnyEq { literal, pointer } => {
+            let matches = collect_pointer_matches(root, pointer).ok()?;
+            let mut count = 0usize;
+            let mut matched = false;
+            for v in matches {
+                if let Some(s) = v.as_str() {
+                    count += 1;
+                    if s.eq_ignore_ascii_case(literal) {
+                        matched = true;
+                    }
+                }
+            }
+            (count > 0).then_some(matched)
+        }
+        PointerExpr::Sum(_) | PointerExpr::Max(_) | PointerExpr::Min(_) | PointerExpr::Avg(_) => {
+            None
+        }
+    }
+}
+
+fn collect_plain_strings<'a>(root: &'a Value, ptr: &str) -> Option<Vec<&'a str>> {
+    let has_wildcard = ptr.strip_prefix('/')?.split('/').any(|seg| seg == "*");
+    let values = if has_wildcard {
+        collect_pointer_matches(root, ptr).ok()?
+    } else {
+        match root.pointer(ptr) {
+            Some(Value::Null) | None => return None,
+            Some(Value::Array(arr)) => {
+                if arr.len() > MAX_WILDCARD_NODES {
+                    return None;
+                }
+                arr.iter().collect()
+            }
+            Some(v) => vec![v],
+        }
+    };
+
+    let strings: Vec<&str> = values.into_iter().filter_map(Value::as_str).collect();
+    if strings.is_empty() {
+        None
+    } else {
+        Some(strings)
+    }
+}
+
+fn scale_f64_to_u32(val: f64, scale: f64) -> Option<u32> {
+    let scaled = (val * scale).round();
     if !scaled.is_finite() || scaled < 0.0 || scaled > u32::MAX as f64 {
         return None;
     }
     Some(scaled as u32)
 }
 
-fn extract_scaled_i32(root: &Value, ptr: &Option<String>, scale: f64) -> Option<i32> {
-    let scaled = (extract_f64(root, ptr)? * scale).round();
+fn scale_f64_to_i32(val: f64, scale: f64) -> Option<i32> {
+    let scaled = (val * scale).round();
     if !scaled.is_finite() || scaled < i32::MIN as f64 || scaled > i32::MAX as f64 {
         return None;
     }
     Some(scaled as i32)
 }
 
-fn extract_pct_bp(root: &Value, ptr: &Option<String>) -> Option<u16> {
-    let scaled = (extract_f64(root, ptr)? * 100.0).round();
+fn scale_pct_to_bp(val: f64) -> Option<u16> {
+    let scaled = (val * 100.0).round();
     if !scaled.is_finite() || scaled < 0.0 {
         return None;
     }
     Some((scaled as u64).min(10_000) as u16)
 }
 
-fn extract_bool(root: &Value, ptr: &Option<String>) -> Option<bool> {
-    pointer_value(root, ptr)?.as_bool()
+fn extract_scaled_u32(root: &Value, ptr: &Option<StringOrList>, scale: f64) -> Option<u32> {
+    for expr in ptr.as_ref()?.iter_non_empty() {
+        if let Some(val) = eval_numeric_expr(root, expr).and_then(|v| scale_f64_to_u32(v, scale)) {
+            return Some(val);
+        }
+    }
+    None
 }
 
-fn extract_str<'a>(root: &'a Value, ptr: &Option<String>) -> Option<&'a str> {
-    pointer_value(root, ptr)?.as_str()
+fn extract_scaled_i32(root: &Value, ptr: &Option<StringOrList>, scale: f64) -> Option<i32> {
+    for expr in ptr.as_ref()?.iter_non_empty() {
+        if let Some(val) = eval_numeric_expr(root, expr).and_then(|v| scale_f64_to_i32(v, scale)) {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn extract_pct_bp(root: &Value, ptr: &Option<StringOrList>) -> Option<u16> {
+    for expr in ptr.as_ref()?.iter_non_empty() {
+        if let Some(bp) = eval_numeric_expr(root, expr).and_then(scale_pct_to_bp) {
+            return Some(bp);
+        }
+    }
+    None
+}
+
+fn extract_bool(root: &Value, ptr: &Option<StringOrList>) -> Option<bool> {
+    for expr in ptr.as_ref()?.iter_non_empty() {
+        if let Some(b) = eval_bool_expr(root, expr) {
+            return Some(b);
+        }
+    }
+    None
+}
+
+fn throttle_bits_from_text(text: &str) -> u32 {
+    let lower = text.to_ascii_lowercase();
+    let mut bits = 0u32;
+    if lower.contains("prochot") {
+        bits |= THROTTLE_PROCHOT;
+    }
+    if lower.contains("thermal") || lower.contains("throttling") {
+        bits |= THROTTLE_THERMAL;
+    }
+    if lower.contains("power") {
+        bits |= THROTTLE_POWER_LIMIT;
+    }
+    if lower.contains("vrm") {
+        bits |= THROTTLE_VRM_ALERT;
+    }
+    if lower.contains("fan") {
+        bits |= THROTTLE_FAN_FAULT;
+    }
+    bits
+}
+
+fn extract_throttle_text_bits(root: &Value, ptr: &Option<StringOrList>) -> Option<u32> {
+    for expr in ptr.as_ref()?.iter_non_empty() {
+        match parse_pointer_expr(expr) {
+            Some(PointerExpr::Plain(p)) => {
+                if let Some(strings) = collect_plain_strings(root, p) {
+                    let mut bits = 0u32;
+                    for s in strings {
+                        bits |= throttle_bits_from_text(s);
+                    }
+                    return Some(bits);
+                }
+            }
+            Some(PointerExpr::AnyEq { .. }) | Some(PointerExpr::AnyTrue(_)) => {
+                if let Some(b) = eval_bool_expr(root, expr) {
+                    return Some(if b { THROTTLE_THERMAL } else { 0 });
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_psu_redundancy_fault_str(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("supplies_down")
+        || lower.contains("redundancy_lost")
+        || lower.contains("single_fault")
+        || lower.contains("degraded")
+        || lower.contains("fault")
+        || lower.contains("lost")
+}
+
+fn extract_psu_redundancy_lost(root: &Value, ptr: &Option<StringOrList>) -> Option<bool> {
+    for expr in ptr.as_ref()?.iter_non_empty() {
+        match parse_pointer_expr(expr) {
+            Some(PointerExpr::Plain(p)) => {
+                if let Some(strings) = collect_plain_strings(root, p) {
+                    let fault = strings.into_iter().any(is_psu_redundancy_fault_str);
+                    return Some(fault);
+                }
+            }
+            Some(PointerExpr::AnyEq { .. }) | Some(PointerExpr::AnyTrue(_)) => {
+                if let Some(b) = eval_bool_expr(root, expr) {
+                    return Some(b);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -492,6 +899,7 @@ mod tests {
             prochot_bool: Some("/thermal/prochot".into()),
             psu_arrangement_kind: Some("/psu/arrangement".into()),
             ppt_limit_w: Some("/power/ppt_w".into()),
+            ..Default::default()
         };
 
         let mut frame = IngestFrameV1::new_telemetry(1, "boot-1", 100, 200);
@@ -627,5 +1035,316 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir_ok);
         let _ = fs::remove_dir_all(&dir_no);
+    }
+
+    #[test]
+    fn wildcard_dual_socket_intel_aggregation_and_flags() {
+        let payload = serde_json::json!({
+            "ok": true,
+            "data": {
+                "sockets": [
+                    {
+                        "pkg_w": 240.25,
+                        "dram_w": 32.5,
+                        "temp_c": 78.0,
+                        "tjmax_c": 100.0,
+                        "core_mhz_avg": 4200.0,
+                        "core_mhz_max": 4800.0,
+                        "uncore_mhz": 2600.0,
+                        "busy_pct": 80.0,
+                        "prochot": false,
+                        "thermal_state": "normal",
+                        "power_limited": false,
+                        "vcore": [
+                            { "v": 1.12 },
+                            { "v": 1.185 }
+                        ]
+                    },
+                    {
+                        "pkg_w": 259.75,
+                        "dram_w": 35.5,
+                        "temp_c": 86.5,
+                        "tjmax_c": 95.0,
+                        "core_mhz_avg": 4400.0,
+                        "core_mhz_max": 5100.0,
+                        "uncore_mhz": 2800.0,
+                        "busy_pct": 90.0,
+                        "prochot": true,
+                        "thermal_state": "THROTTLING",
+                        "power_limited": true,
+                        "vcore": [
+                            { "v": null },
+                            { "v": 1.245 }
+                        ]
+                    }
+                ],
+                "dimms": {
+                    "A1": { "temp_c": 46.0, "speed_mts": 4800 },
+                    "B1": { "temp_c": 52.5, "speed_mts": 5600 }
+                },
+                "vrm": {
+                    "cpu0/phase~0": { "temp_c": 74.0, "alert": false },
+                    "cpu1/phase~0": { "temp_c": 83.25, "alert": true }
+                },
+                "fans": [
+                    { "fault": false },
+                    { "fault": true }
+                ],
+                "psu": {
+                    "input_w": [410.0, 425.5],
+                    "arrangement": "supplies_down"
+                },
+                "mem": {
+                    "used_pct": 72.5
+                }
+            }
+        });
+
+        // Also verify RFC 6901 ~1 and ~0 unescaping on literal keys
+        assert_eq!(
+            eval_numeric_expr(&payload, "/data/vrm/cpu0~1phase~00/temp_c"),
+            Some(74.0)
+        );
+        assert_eq!(
+            eval_numeric_expr(&payload, "min:/data/sockets/*/tjmax_c"),
+            Some(95.0)
+        );
+
+        let map = DropinFieldMap {
+            pkg_power_w: Some("sum:/data/sockets/*/pkg_w".into()),
+            dram_power_w: Some("sum:/data/sockets/*/dram_w".into()),
+            psu_input_w: Some("sum:/data/psu/input_w/*".into()),
+            cpu_temp_max_c: Some("max:/data/sockets/*/temp_c".into()),
+            tjmax_c: Some("min:/data/sockets/*/tjmax_c".into()),
+            dimm_temp_max_c: Some("max:/data/dimms/*/temp_c".into()),
+            vrm_temp_max_c: Some("max:/data/vrm/*/temp_c".into()),
+            core_mhz_avg: Some("avg:/data/sockets/*/core_mhz_avg".into()),
+            core_mhz_max: Some("max:/data/sockets/*/core_mhz_max".into()),
+            uncore_mhz: Some("avg:/data/sockets/*/uncore_mhz".into()),
+            mem_mts: Some("max:/data/dimms/*/speed_mts".into()),
+            vcore_v: Some(StringOrList::List(vec![
+                "max:/data/sockets/*/vcore/*/v".into(),
+                "max:/data/sockets/*/vid_v".into(),
+            ])),
+            cpu_busy_pct: Some("avg:/data/sockets/*/busy_pct".into()),
+            mem_used_pct: Some("/data/mem/used_pct".into()),
+            prochot_bool: Some("any_true:/data/sockets/*/prochot".into()),
+            throttle_bool: Some("any_eq:throttling:/data/sockets/*/thermal_state".into()),
+            power_limit_bool: Some("any_true:/data/sockets/*/power_limited".into()),
+            psu_arrangement_kind: Some("/data/psu/arrangement".into()),
+            vrm_alert_bool: Some("any_true:/data/vrm/*/alert".into()),
+            fan_fault_bool: Some("any_true:/data/fans/*/fault".into()),
+            ..Default::default()
+        };
+
+        let mut frame = IngestFrameV1::new_telemetry(1, "boot-intel", 100, 200);
+        let n = apply_json_map_to_frame(&payload, &map, &mut frame);
+        assert_eq!(n, 15);
+
+        assert_eq!(frame.pkg_power_mw_opt(), Some(500_000));
+        assert_eq!(frame.dram_power_mw_opt(), Some(68_000));
+        assert_eq!(frame.psu_input_mw_opt(), Some(835_500));
+        assert_eq!(frame.cpu_temp_max_mc_opt(), Some(86_500));
+        assert_eq!(frame.tjmax_mc_opt(), Some(95_000));
+        assert_eq!(frame.dimm_temp_max_mc_opt(), Some(52_500));
+        assert_eq!(frame.vrm_temp_max_mc_opt(), Some(83_250));
+        assert_eq!(frame.core_mhz_avg_opt(), Some(4300));
+        assert_eq!(frame.core_mhz_max_opt(), Some(5100));
+        assert_eq!(frame.uncore_mhz_opt(), Some(2700));
+        assert_eq!(frame.mem_mts_opt(), Some(5600));
+        assert_eq!(frame.vcore_mv_opt(), Some(1245));
+        assert_eq!(frame.cpu_busy_bp_opt(), Some(8500));
+        assert_eq!(frame.mem_used_bp_opt(), Some(7250));
+
+        let expected = THROTTLE_PROCHOT
+            | THROTTLE_THERMAL
+            | THROTTLE_POWER_LIMIT
+            | THROTTLE_PSU_REDUNDANCY_LOST
+            | THROTTLE_VRM_ALERT
+            | THROTTLE_FAN_FAULT;
+        assert_eq!(frame.throttle_flags_opt(), Some(expected));
+    }
+
+    #[test]
+    fn wildcard_dual_socket_amd_ppt_and_vcore_mv_fallback() {
+        let payload = serde_json::json!({
+            "ok": true,
+            "data": {
+                "sockets": [
+                    { "pkg_w": 290.0, "ppt_limit_w": 350.0, "vcore_mv": 1175, "state": "ok" },
+                    { "pkg_w": 310.0, "ppt_limit_w": 350.0, "vcore_mv": 1220, "state": "ok" }
+                ],
+                "psu": { "arrangement": "redundant" }
+            }
+        });
+
+        let map = DropinFieldMap {
+            pkg_power_w: Some("sum:/data/sockets/*/pkg_w".into()),
+            ppt_limit_w: Some("sum:/data/sockets/*/ppt_limit_w".into()),
+            vcore_v: Some("max:/data/sockets/*/vcore/*/v".into()),
+            vcore_mv: Some("max:/data/sockets/*/vcore_mv".into()),
+            throttle_text: Some("any_eq:throttling:/data/sockets/*/state".into()),
+            psu_arrangement_kind: Some("/data/psu/arrangement".into()),
+            ..Default::default()
+        };
+
+        let mut frame = IngestFrameV1::new_telemetry(2, "boot-amd", 100, 200);
+        let n = apply_json_map_to_frame(&payload, &map, &mut frame);
+        assert_eq!(n, 4);
+        assert_eq!(frame.pkg_power_mw_opt(), Some(600_000));
+        assert_eq!(frame.ppt_limit_mw_opt(), Some(700_000));
+        // vcore_v absent -> falls back cleanly to direct vcore_mv!
+        assert_eq!(frame.vcore_mv_opt(), Some(1220));
+        // Observed healthy state -> PRESENCE_THROTTLE set with flags == 0
+        assert_eq!(frame.throttle_flags_opt(), Some(0));
+    }
+
+    #[test]
+    fn locked_mode_partial_json_fallback_list_and_zero_fabrication() {
+        let payload = serde_json::json!({
+            "ok": true,
+            "data": {
+                "sockets": [
+                    { "pkg_w": 180.0, "vcore": null, "vid_v": null, "vid_nominal_v": 1.15 },
+                    { "pkg_w": 195.0, "vid_nominal_v": 1.19 }
+                ],
+                "psus": [
+                    { "status": "ok" },
+                    { "status": "redundancy_lost" }
+                ]
+            }
+        });
+
+        let map = DropinFieldMap {
+            pkg_power_w: Some("sum:/data/sockets/*/pkg_w".into()),
+            vcore_v: Some(StringOrList::List(vec![
+                "max:/data/sockets/*/vcore/*/v".into(),
+                "max:/data/sockets/*/vid_v".into(),
+                "max:/data/sockets/*/vid_nominal_v".into(),
+            ])),
+            uncore_mhz: Some(StringOrList::List(vec![
+                "avg:/data/sockets/*/uncore_mhz".into(),
+                "/data/uncore_mhz".into(),
+            ])),
+            dimm_temp_max_c: Some("max:/data/dimms/*/temp_c".into()),
+            psu_arrangement_kind: Some("/data/psus/*/status".into()),
+            ..Default::default()
+        };
+
+        let mut frame = IngestFrameV1::new_telemetry(3, "boot-locked", 100, 200);
+        let n = apply_json_map_to_frame(&payload, &map, &mut frame);
+        assert_eq!(n, 3);
+        assert_eq!(frame.pkg_power_mw_opt(), Some(375_000));
+        // 1st and 2nd pointers missing/null -> 3rd fallback pointer succeeds!
+        assert_eq!(frame.vcore_mv_opt(), Some(1190));
+        assert_eq!(
+            frame.throttle_flags_opt(),
+            Some(THROTTLE_PSU_REDUNDANCY_LOST)
+        );
+        // Unmapped/missing keys strictly stay absent (presence bit 0)
+        assert_eq!(frame.uncore_mhz_opt(), None);
+        assert_eq!(frame.dimm_temp_max_mc_opt(), None);
+        assert_eq!(frame.dram_power_mw_opt(), None);
+    }
+
+    #[test]
+    fn edge_cases_oob_malformed_empty_and_wildcard_node_cap() {
+        let small = serde_json::json!({
+            "sockets": [{ "temp_c": 65.0 }],
+            "empty": [],
+            "nulls": [null, null],
+            "mixed_bools": [null, false, false]
+        });
+
+        // Out-of-bounds index & malformed pointers never panic and return None
+        assert_eq!(eval_numeric_expr(&small, "/sockets/99/temp_c"), None);
+        assert_eq!(eval_numeric_expr(&small, "no-leading-slash"), None);
+        assert_eq!(eval_numeric_expr(&small, "unknown:/sockets/0/temp_c"), None);
+        assert_eq!(eval_bool_expr(&small, "any_eq::/sockets/0/temp_c"), None);
+        assert_eq!(eval_bool_expr(&small, "any_eq:foo"), None);
+
+        // Empty and all-null arrays return None across all 6 aggregation prefixes
+        for expr in [
+            "sum:/empty/*",
+            "max:/empty/*",
+            "min:/empty/*",
+            "avg:/empty/*",
+            "sum:/nulls/*",
+            "max:/nulls/*",
+            "min:/nulls/*",
+            "avg:/nulls/*",
+        ] {
+            assert_eq!(eval_numeric_expr(&small, expr), None, "expr={expr}");
+        }
+        for expr in [
+            "any_true:/empty/*",
+            "any_eq:ok:/empty/*",
+            "any_true:/nulls/*",
+            "any_eq:ok:/nulls/*",
+        ] {
+            assert_eq!(eval_bool_expr(&small, expr), None, "expr={expr}");
+        }
+        assert_eq!(
+            eval_bool_expr(&small, "any_true:/mixed_bools/*"),
+            Some(false)
+        );
+
+        // Exact MAX_WILDCARD_NODES (4096) boundary passes cleanly
+        let exact_items: Vec<Value> = (0..MAX_WILDCARD_NODES)
+            .map(|_| serde_json::json!({ "v": 1.0 }))
+            .collect();
+        let exact_doc = serde_json::json!({ "items": exact_items });
+        assert_eq!(
+            eval_numeric_expr(&exact_doc, "sum:/items/*/v"),
+            Some(MAX_WILDCARD_NODES as f64)
+        );
+
+        // Hostile >4096 flat array (5000 items) cleanly returns None without panic/OOM
+        let huge_items: Vec<Value> = (0..5000).map(|_| serde_json::json!({ "v": 1.0 })).collect();
+        let huge_doc = serde_json::json!({ "items": huge_items });
+        assert_eq!(eval_numeric_expr(&huge_doc, "sum:/items/*/v"), None);
+
+        // Hostile nested 100x100 = 10000 items cleanly returns None without panic/OOM
+        let inner: Vec<Value> = (0..100).map(|_| serde_json::json!({ "v": 2.0 })).collect();
+        let outer: Vec<Value> = (0..100)
+            .map(|_| serde_json::json!({ "inner": inner.clone() }))
+            .collect();
+        let nested_doc = serde_json::json!({ "outer": outer });
+        assert_eq!(
+            eval_numeric_expr(&nested_doc, "max:/outer/*/inner/*/v"),
+            None
+        );
+
+        // Applying hostile payload to frame leaves presence_mask == 0
+        let map = DropinFieldMap {
+            pkg_power_w: Some("sum:/items/*/v".into()),
+            ..Default::default()
+        };
+        let mut frame = IngestFrameV1::new_telemetry(4, "boot-cap", 10, 20);
+        assert_eq!(apply_json_map_to_frame(&huge_doc, &map, &mut frame), 0);
+        assert_eq!(frame.presence_mask, 0);
+    }
+
+    #[test]
+    fn baseline_command_ok_pointer_false_rejected_by_checked_helper() {
+        let clock = SystemClock;
+        let (dir, locked_file) =
+            temp_json_file("baseline-locked", r#"{"ok":false,"error":"locked"}"#);
+        let cfg = DropinProviderConfig {
+            name: "locked-baseline".into(),
+            enabled: true,
+            command: print_file_command(&locked_file),
+            baseline_command: Some(print_file_command(&locked_file)),
+            timeout_ms: 2000,
+            require_root_owned: false,
+            ok_pointer: Some("/ok".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            run_baseline_command_checked(&cfg, &clock),
+            Err(DropinExecError::NotOk)
+        );
+        assert_eq!(run_baseline_command(&cfg, &clock), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

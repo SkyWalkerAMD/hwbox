@@ -91,17 +91,17 @@ if [ ! -f "${BIN_PATH}" ] || [ ! -x "${BIN_PATH}" ]; then
 fi
 
 install -D -m 0755 "${BIN_PATH}" "${PREFIX}/bin/hwbox"
-install -d -m 0755 "${SYSCONFDIR}" "${SYSCONFDIR}/providers.d" "${STATEDIR}" "${RUNDIR}"
+install -d -m 0755 -o root -g root "${SYSCONFDIR}" "${SYSCONFDIR}/providers.d" "${STATEDIR}" "${RUNDIR}"
 
 if [ -f "${DEPLOY_DIR}/hwbox.toml.example" ]; then
-    install -m 0644 "${DEPLOY_DIR}/hwbox.toml.example" "${SYSCONFDIR}/hwbox.toml.example"
+    install -m 0644 -o root -g root "${DEPLOY_DIR}/hwbox.toml.example" "${SYSCONFDIR}/hwbox.toml.example"
     if [ ! -f "${SYSCONFDIR}/hwbox.toml" ]; then
-        install -m 0644 "${DEPLOY_DIR}/hwbox.toml.example" "${SYSCONFDIR}/hwbox.toml"
+        install -m 0644 -o root -g root "${DEPLOY_DIR}/hwbox.toml.example" "${SYSCONFDIR}/hwbox.toml"
     fi
 fi
 
-if [ -f "${DEPLOY_DIR}/providers.d.example/90-custom-json.toml.example" ]; then
-    install -m 0644 "${DEPLOY_DIR}/providers.d.example/90-custom-json.toml.example" \
+if [ -f "${DEPLOY_DIR}/providers.d.example/90-custom-json.toml.example" ] && [ ! -f "${SYSCONFDIR}/providers.d/90-custom-json.toml.example" ]; then
+    install -m 0644 -o root -g root "${DEPLOY_DIR}/providers.d.example/90-custom-json.toml.example" \
         "${SYSCONFDIR}/providers.d/90-custom-json.toml.example"
 fi
 

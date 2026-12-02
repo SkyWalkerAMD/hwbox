@@ -380,7 +380,14 @@ fn hwbox_collect_real_binary_recovers_only_intact_ring_frames_across_seeded_case
         assert_eq!(ring_status.status, CollectorState::Ok);
         assert_eq!(
             ring_status.detail.as_deref(),
-            Some(format!("{} valid frames", expected_seqs.len()).as_str()),
+            Some(
+                format!(
+                    "{} valid frames ({} matched boot)",
+                    expected_seqs.len(),
+                    expected_seqs.len()
+                )
+                .as_str()
+            ),
             "iter {iter}: hwbox collect valid frame count mismatch"
         );
 
@@ -441,7 +448,7 @@ fn hwbox_collect_real_binary_handles_degenerate_and_multichunk_ring_files() {
         assert_eq!(ring_status.status, CollectorState::Ok, "case {label}");
         assert_eq!(
             ring_status.detail.as_deref(),
-            Some("0 valid frames"),
+            Some("0 valid frames (0 matched boot)"),
             "case {label} should recover 0 valid frames"
         );
     }
@@ -460,6 +467,8 @@ fn hwbox_collect_real_binary_handles_degenerate_and_multichunk_ring_files() {
     // 3. Multi-chunk (> 64 KiB read buffer = 256 slots) ring with 270 slots + 129B tail.
     let (large_ring, expected_seqs, _, _) = build_adversarial_ring(&mut rng, prev_boot, 270, true);
     assert!(large_ring.len() > FRAME_SIZE * 256);
+    fs::write(state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+        .expect("reset last_boot_id");
     fs::write(state_dir.join("blackbox.ring"), &large_ring).expect("write multichunk ring");
     let large_report = run_hwbox_collect(&sysroot, &state_dir, &cfg_path);
     let ring_status = large_report
@@ -470,6 +479,13 @@ fn hwbox_collect_real_binary_handles_degenerate_and_multichunk_ring_files() {
     assert_eq!(ring_status.status, CollectorState::Ok);
     assert_eq!(
         ring_status.detail.as_deref(),
-        Some(format!("{} valid frames", expected_seqs.len()).as_str())
+        Some(
+            format!(
+                "{} valid frames ({} matched boot)",
+                expected_seqs.len(),
+                expected_seqs.len()
+            )
+            .as_str()
+        )
     );
 }

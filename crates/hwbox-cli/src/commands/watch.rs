@@ -21,13 +21,13 @@ use hwbox_decode::smbios::SmbiosDimm;
 use hwbox_decode::timeline::{build_correlations, build_timeline};
 use hwbox_os::ipmi_ioctl::{LinuxIpmiDevice, IPMI_SESSION_DEADLINE_MS};
 use hwbox_os::kmsg_reader::KmsgReader;
-use hwbox_os::pstore_kdump::probe_thermal_throttle;
+use hwbox_os::pstore_kdump::{is_host_shutting_down, probe_thermal_throttle};
 use hwbox_os::sysfs::RealSysfs;
 use hwbox_os::{Clock, IpmiTransport, ReadOnlyIpmiCmd, SysfsAccess, SystemClock};
 use hwbox_proto::fault::{CorrelationKey, FaultEvent, Severity, Subsystem};
 use hwbox_proto::ingest::{
-    IngestFrameV1, FRAME_TYPE_FAULT_PULSE, MARKER_RUNTIME_FAULT, MARKER_SHUTDOWN_SIGNAL,
-    MARKER_WATCH_START,
+    IngestFrameV1, FRAME_TYPE_FAULT_PULSE, MARKER_RUNTIME_FAULT, MARKER_SERVICE_STOP,
+    MARKER_SHUTDOWN_SIGNAL, MARKER_WATCH_START,
 };
 use hwbox_proto::report::{
     BmcClockInfo, CollectorState, CollectorStatus, HostSummary, IncidentKind, IncidentReport,
@@ -393,14 +393,23 @@ impl WatchSession {
         Ok(tick_events)
     }
 
-    fn emit_shutdown_signal(&mut self, clock: &dyn Clock) -> Result<(), String> {
+    fn emit_stop_marker(
+        &mut self,
+        sysfs: &dyn SysfsAccess,
+        clock: &dyn Clock,
+    ) -> Result<(), String> {
+        let (marker_code, detail) = if is_host_shutting_down(sysfs) {
+            (MARKER_SHUTDOWN_SIGNAL, "host-shutdown")
+        } else {
+            (MARKER_SERVICE_STOP, "service-stop")
+        };
         let stop_frame = IngestFrameV1::new_marker(
             self.ring.next_seq(),
             &self.boot_id,
             clock.now_monotonic_ns(),
             clock.now_realtime_ns(),
-            MARKER_SHUTDOWN_SIGNAL,
-            "shutdown_signal",
+            marker_code,
+            detail,
         );
         emit_frame(&mut self.ring, self.mirror.as_ref(), &stop_frame)
     }
@@ -429,9 +438,10 @@ pub fn run_watch_with(
         sleep_interruptible(cfg.watch_interval_ms, &stop_flag);
     }
 
-    // Write MARKER_SHUTDOWN_SIGNAL strictly when a shutdown signal triggered termination.
+    // Write MARKER_SHUTDOWN_SIGNAL only when the host OS is actually shutting down;
+    // routine systemctl restart / stop / Ctrl+C emits MARKER_SERVICE_STOP instead.
     if is_stopped(&stop_flag) {
-        session.emit_shutdown_signal(clock.as_ref())?;
+        session.emit_stop_marker(sysfs, clock.as_ref())?;
     }
 
     Ok(())
@@ -631,8 +641,8 @@ mod tests {
     }
 
     #[test]
-    fn watch_writes_shutdown_signal_marker_when_stopped() {
-        let base = temp_dir("shutdown");
+    fn watch_writes_service_stop_marker_on_routine_stop() {
+        let base = temp_dir("service-stop");
         let sysroot = base.join("sysroot");
         let state_dir = base.join("state");
         fs::create_dir_all(&sysroot).expect("mkdir");
@@ -649,7 +659,46 @@ mod tests {
         let clock: Arc<dyn Clock> = Arc::new(MockClock::from_secs(1_700_000_000, 10));
         let stop_flag = Arc::new(AtomicBool::new(true));
 
-        run_watch_with(&cfg, &sysfs, clock, stop_flag, false).expect("watch shutdown");
+        run_watch_with(&cfg, &sysfs, clock, stop_flag, false).expect("watch routine stop");
+
+        let frames = RingBuffer::read_valid_frames(&state_dir.join("blackbox.ring"))
+            .expect("read ring frames");
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].marker_code, MARKER_WATCH_START);
+        assert_eq!(frames[1].frame_type, FRAME_TYPE_MARKER);
+        assert_eq!(frames[1].marker_code, MARKER_SERVICE_STOP);
+        assert_eq!(frames[1].marker_detail_str(), "service-stop");
+        assert!(!frames
+            .iter()
+            .any(|f| f.marker_code == MARKER_SHUTDOWN_SIGNAL));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn watch_writes_shutdown_signal_marker_when_host_shutting_down() {
+        let base = temp_dir("host-shutdown");
+        let sysroot = base.join("sysroot");
+        let state_dir = base.join("state");
+        write_fixture(
+            &sysroot,
+            "run/systemd/shutdown/scheduled",
+            b"USEC=1700000000000000\nMODE=poweroff\n",
+        );
+
+        let cfg = HwboxConfig {
+            state_dir: state_dir.clone(),
+            providers_dirs: Vec::new(),
+            ring_size_bytes: 4096,
+            enable_turbostat: false,
+            enable_sensors: false,
+            ..HwboxConfig::default()
+        };
+        let sysfs = RealSysfs::with_root(&sysroot);
+        let clock: Arc<dyn Clock> = Arc::new(MockClock::from_secs(1_700_000_000, 10));
+        let stop_flag = Arc::new(AtomicBool::new(true));
+
+        run_watch_with(&cfg, &sysfs, clock, stop_flag, false).expect("watch host shutdown");
 
         let frames = RingBuffer::read_valid_frames(&state_dir.join("blackbox.ring"))
             .expect("read ring frames");
@@ -657,6 +706,8 @@ mod tests {
         assert_eq!(frames[0].marker_code, MARKER_WATCH_START);
         assert_eq!(frames[1].frame_type, FRAME_TYPE_MARKER);
         assert_eq!(frames[1].marker_code, MARKER_SHUTDOWN_SIGNAL);
+        assert_eq!(frames[1].marker_detail_str(), "host-shutdown");
+        assert!(!frames.iter().any(|f| f.marker_code == MARKER_SERVICE_STOP));
 
         let _ = fs::remove_dir_all(&base);
     }

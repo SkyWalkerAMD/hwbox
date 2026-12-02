@@ -1,15 +1,23 @@
-//! `hwbox doctor` subcommand: readiness checks and actionable remediation hints.
+//! `hwbox doctor` subcommand: readiness checks, remediation hints, and optional `--test-providers`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hwbox_os::chipset_reset::{detect_lockdown_mode, is_lockdown_enforced};
+use hwbox_os::fs_atomic::verify_trusted_executable;
 use hwbox_os::pstore_kdump::{probe_kdump_dir, probe_rasdaemon_status, probe_watchdog_bootstatus};
 use hwbox_os::sysfs::RealSysfs;
-use hwbox_os::{SysfsAccess, SystemClock};
+use hwbox_os::{Clock, SysfsAccess, SystemClock};
+use hwbox_proto::ingest::{
+    IngestFrameV1, THROTTLE_FAN_FAULT, THROTTLE_POWER_LIMIT, THROTTLE_PROCHOT,
+    THROTTLE_PSU_REDUNDANCY_LOST, THROTTLE_THERMAL, THROTTLE_VRM_ALERT,
+};
 use serde::{Deserialize, Serialize};
 
-use crate::config::HwboxConfig;
+use crate::config::{discover_all_dropin_providers, DiscoveredDropin, HwboxConfig};
+use crate::telemetry::dropin_exec::{
+    apply_json_map_to_frame, execute_dropin, run_baseline_command_checked, DropinExecError,
+};
 use crate::telemetry::{ProviderStatusInfo, TelemetryManager};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -20,28 +28,92 @@ pub struct DoctorCheck {
     pub hint: Option<String>,
 }
 
+/// Concise extracted physical metrics summary returned by `hwbox doctor --test-providers`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProviderMetricsSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pkg_power_w: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dram_power_w: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub psu_input_w: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ppt_limit_w: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_temp_max_c: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tjmax_c: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dimm_temp_max_c: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vrm_temp_max_c: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub core_mhz_avg: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub core_mhz_max: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uncore_mhz: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mem_mts: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vcore_mv: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_busy_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mem_used_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub throttle_flags: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub psu_redundancy_lost: Option<bool>,
+}
+
+/// Live probe diagnostic for a single discovered `providers.d/*.toml` file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderTestResult {
+    pub path: String,
+    pub filename: String,
+    pub name: String,
+    pub priority: Option<i32>,
+    pub enabled: bool,
+    pub security_ok: bool,
+    pub security_detail: String,
+    pub status: String,
+    pub elapsed_ms: Option<u64>,
+    pub fields_populated: usize,
+    pub metrics_summary: Option<ProviderMetricsSummary>,
+    pub baseline_status: Option<String>,
+    pub detail: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DoctorReport {
     pub sysfs_root: String,
     pub state_dir: String,
     pub checks: Vec<DoctorCheck>,
     pub providers: Vec<ProviderStatusInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_tests: Option<Vec<ProviderTestResult>>,
 }
 
 pub fn run(args: &[String]) -> i32 {
     let mut config_path: Option<PathBuf> = None;
     let mut state_dir: Option<PathBuf> = None;
     let mut as_json = false;
+    let mut test_providers = false;
 
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
         if arg == "-h" || arg == "--help" {
-            println!("Usage: hwbox doctor [--config PATH] [--json] [--state-dir DIR]");
+            println!(
+                "Usage: hwbox doctor [--config PATH] [--json] [--state-dir DIR] [--test-providers]"
+            );
             return 0;
         }
         if arg == "--json" {
             as_json = true;
+        } else if arg == "--test-providers" {
+            test_providers = true;
         } else if let Some(val) = arg.strip_prefix("--config=") {
             config_path = Some(PathBuf::from(val));
         } else if arg == "--config" {
@@ -79,7 +151,11 @@ pub fn run(args: &[String]) -> i32 {
     }
 
     let sysfs = RealSysfs::from_env();
-    let report = run_doctor(&cfg, &sysfs);
+    let report = if test_providers {
+        run_doctor_with_options(&cfg, &sysfs, true, &SystemClock)
+    } else {
+        run_doctor(&cfg, &sysfs)
+    };
 
     if as_json {
         match serde_json::to_string_pretty(&report) {
@@ -95,7 +171,21 @@ pub fn run(args: &[String]) -> i32 {
     0
 }
 
+/// Fast, zero-subprocess read-only readiness check (`test_providers = false`).
 pub fn run_doctor(cfg: &HwboxConfig, sysfs: &RealSysfs) -> DoctorReport {
+    run_doctor_with_options(cfg, sysfs, false, &SystemClock)
+}
+
+/// Full readiness check with optional live drop-in provider verification (`test_providers`).
+///
+/// When `test_providers` is `false`, NO external drop-in command or `baseline_command` is
+/// spawned and `DoctorReport::provider_tests` remains `None` (omitted from JSON).
+pub fn run_doctor_with_options(
+    cfg: &HwboxConfig,
+    sysfs: &RealSysfs,
+    test_providers: bool,
+    clock: &dyn Clock,
+) -> DoctorReport {
     let mut checks = Vec::new();
 
     // 1. IPMI (/dev/ipmi0 or fixture)
@@ -382,16 +472,286 @@ pub fn run_doctor(cfg: &HwboxConfig, sysfs: &RealSysfs) -> DoctorReport {
     }
 
     // 11. Telemetry provider discovery chain (read-only: never touch live watch ingest socket)
-    let clock = Arc::new(SystemClock);
-    let tm = TelemetryManager::new_readonly(cfg, clock);
+    let tm_clock = Arc::new(SystemClock);
+    let tm = TelemetryManager::new_readonly(cfg, tm_clock);
     let providers = tm.discover_status();
+
+    // 12. Optional live drop-in provider verification (`--test-providers` only)
+    let provider_tests = if test_providers {
+        Some(run_provider_tests(&cfg.providers_dirs, clock))
+    } else {
+        None
+    };
 
     DoctorReport {
         sysfs_root: sysfs.root().to_string_lossy().to_string(),
         state_dir: cfg.state_dir.to_string_lossy().to_string(),
         checks,
         providers,
+        provider_tests,
     }
+}
+
+fn run_provider_tests(dirs: &[PathBuf], clock: &dyn Clock) -> Vec<ProviderTestResult> {
+    let discovered = discover_all_dropin_providers(dirs);
+    discovered
+        .into_iter()
+        .map(|item| test_single_dropin(item, clock))
+        .collect()
+}
+
+fn test_single_dropin(item: DiscoveredDropin, clock: &dyn Clock) -> ProviderTestResult {
+    let path_str = item.path.to_string_lossy().to_string();
+    let fallback_name = item
+        .path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| item.filename.clone());
+
+    let Some(pcfg) = item.config else {
+        let err_msg = item
+            .parse_error
+            .unwrap_or_else(|| "invalid drop-in provider TOML".to_string());
+        return ProviderTestResult {
+            path: path_str,
+            filename: item.filename,
+            name: fallback_name,
+            priority: None,
+            enabled: false,
+            security_ok: false,
+            security_detail: err_msg.clone(),
+            status: "FAILED".to_string(),
+            elapsed_ms: None,
+            fields_populated: 0,
+            metrics_summary: None,
+            baseline_status: None,
+            detail: err_msg,
+        };
+    };
+
+    let (security_ok, security_detail) = if pcfg.command.is_empty() {
+        (
+            false,
+            "security check failed: command must not be empty".to_string(),
+        )
+    } else {
+        match verify_trusted_executable(Path::new(&pcfg.command[0]), pcfg.require_root_owned) {
+            Ok(()) => (true, format!("trusted executable {}", pcfg.command[0])),
+            Err(e) => (false, format!("security check failed: {e}")),
+        }
+    };
+
+    if !pcfg.enabled {
+        return ProviderTestResult {
+            path: path_str,
+            filename: item.filename,
+            name: pcfg.name,
+            priority: Some(pcfg.priority),
+            enabled: false,
+            security_ok,
+            security_detail,
+            status: "DISABLED".to_string(),
+            elapsed_ms: None,
+            fields_populated: 0,
+            metrics_summary: None,
+            baseline_status: None,
+            detail: "provider disabled (enabled = false)".to_string(),
+        };
+    }
+
+    if !security_ok {
+        return ProviderTestResult {
+            path: path_str,
+            filename: item.filename,
+            name: pcfg.name,
+            priority: Some(pcfg.priority),
+            enabled: true,
+            security_ok: false,
+            security_detail: security_detail.clone(),
+            status: "FAILED".to_string(),
+            elapsed_ms: None,
+            fields_populated: 0,
+            metrics_summary: None,
+            baseline_status: None,
+            detail: security_detail,
+        };
+    }
+
+    let start_ms = clock.now_monotonic_ms();
+    let probe_res = execute_dropin(&pcfg, clock);
+    let elapsed_ms = Some(clock.now_monotonic_ms().saturating_sub(start_ms));
+
+    let (status, fields_populated, metrics_summary, detail) = match probe_res {
+        Ok(val) => {
+            let mut frame = IngestFrameV1::default();
+            let _ = apply_json_map_to_frame(&val, &pcfg.map, &mut frame);
+            let populated = frame.presence_mask.count_ones() as usize;
+            if populated > 0 {
+                (
+                    "OK".to_string(),
+                    populated,
+                    Some(summarize_frame_metrics(&frame)),
+                    format!("populated {populated} mapped field(s)"),
+                )
+            } else {
+                (
+                    "DEGRADED".to_string(),
+                    0,
+                    None,
+                    "JSON payload populated 0 mapped fields".to_string(),
+                )
+            }
+        }
+        Err(DropinExecError::NotOk) => (
+            "DEGRADED".to_string(),
+            0,
+            None,
+            DropinExecError::NotOk.to_string(),
+        ),
+        Err(err) => ("FAILED".to_string(), 0, None, err.to_string()),
+    };
+
+    let baseline_status = if pcfg
+        .baseline_command
+        .as_ref()
+        .is_some_and(|cmd| !cmd.is_empty())
+    {
+        match run_baseline_command_checked(&pcfg, clock) {
+            Ok(Some(_)) => Some("ok".to_string()),
+            Ok(None) => None,
+            Err(e) => Some(format!("degraded: {e}")),
+        }
+    } else {
+        None
+    };
+
+    ProviderTestResult {
+        path: path_str,
+        filename: item.filename,
+        name: pcfg.name,
+        priority: Some(pcfg.priority),
+        enabled: true,
+        security_ok: true,
+        security_detail,
+        status,
+        elapsed_ms,
+        fields_populated,
+        metrics_summary,
+        baseline_status,
+        detail,
+    }
+}
+
+fn summarize_frame_metrics(frame: &IngestFrameV1) -> ProviderMetricsSummary {
+    let (throttle_flags, psu_redundancy_lost) = match frame.throttle_flags_opt() {
+        Some(bits) => {
+            let mut names = Vec::new();
+            if (bits & THROTTLE_PROCHOT) != 0 {
+                names.push("PROCHOT".to_string());
+            }
+            if (bits & THROTTLE_THERMAL) != 0 {
+                names.push("THERMAL".to_string());
+            }
+            if (bits & THROTTLE_POWER_LIMIT) != 0 {
+                names.push("POWER_LIMIT".to_string());
+            }
+            if (bits & THROTTLE_PSU_REDUNDANCY_LOST) != 0 {
+                names.push("PSU_REDUNDANCY_LOST".to_string());
+            }
+            if (bits & THROTTLE_VRM_ALERT) != 0 {
+                names.push("VRM_ALERT".to_string());
+            }
+            if (bits & THROTTLE_FAN_FAULT) != 0 {
+                names.push("FAN_FAULT".to_string());
+            }
+            (
+                Some(names),
+                Some((bits & THROTTLE_PSU_REDUNDANCY_LOST) != 0),
+            )
+        }
+        None => (None, None),
+    };
+
+    ProviderMetricsSummary {
+        pkg_power_w: frame.pkg_power_mw_opt().map(|v| f64::from(v) / 1000.0),
+        dram_power_w: frame.dram_power_mw_opt().map(|v| f64::from(v) / 1000.0),
+        psu_input_w: frame.psu_input_mw_opt().map(|v| f64::from(v) / 1000.0),
+        ppt_limit_w: frame.ppt_limit_mw_opt().map(|v| f64::from(v) / 1000.0),
+        cpu_temp_max_c: frame.cpu_temp_max_mc_opt().map(|v| f64::from(v) / 1000.0),
+        tjmax_c: frame.tjmax_mc_opt().map(|v| f64::from(v) / 1000.0),
+        dimm_temp_max_c: frame.dimm_temp_max_mc_opt().map(|v| f64::from(v) / 1000.0),
+        vrm_temp_max_c: frame.vrm_temp_max_mc_opt().map(|v| f64::from(v) / 1000.0),
+        core_mhz_avg: frame.core_mhz_avg_opt(),
+        core_mhz_max: frame.core_mhz_max_opt(),
+        uncore_mhz: frame.uncore_mhz_opt(),
+        mem_mts: frame.mem_mts_opt(),
+        vcore_mv: frame.vcore_mv_opt(),
+        cpu_busy_pct: frame.cpu_busy_bp_opt().map(|v| f64::from(v) / 100.0),
+        mem_used_pct: frame.mem_used_bp_opt().map(|v| f64::from(v) / 100.0),
+        throttle_flags,
+        psu_redundancy_lost,
+    }
+}
+
+fn format_metrics_compact(m: &ProviderMetricsSummary) -> String {
+    let mut parts = Vec::new();
+    if let Some(v) = m.pkg_power_w {
+        parts.push(format!("pkg={v:.1}W"));
+    }
+    if let Some(v) = m.dram_power_w {
+        parts.push(format!("dram={v:.1}W"));
+    }
+    if let Some(v) = m.psu_input_w {
+        parts.push(format!("psu={v:.1}W"));
+    }
+    if let Some(v) = m.ppt_limit_w {
+        parts.push(format!("ppt={v:.1}W"));
+    }
+    if let Some(v) = m.cpu_temp_max_c {
+        parts.push(format!("cpu={v:.1}C"));
+    }
+    if let Some(v) = m.tjmax_c {
+        parts.push(format!("tjmax={v:.1}C"));
+    }
+    if let Some(v) = m.dimm_temp_max_c {
+        parts.push(format!("dimm={v:.1}C"));
+    }
+    if let Some(v) = m.vrm_temp_max_c {
+        parts.push(format!("vrm={v:.1}C"));
+    }
+    if let Some(v) = m.core_mhz_avg {
+        parts.push(format!("core_avg={v}MHz"));
+    }
+    if let Some(v) = m.core_mhz_max {
+        parts.push(format!("core_max={v}MHz"));
+    }
+    if let Some(v) = m.uncore_mhz {
+        parts.push(format!("uncore={v}MHz"));
+    }
+    if let Some(v) = m.mem_mts {
+        parts.push(format!("mem={v}MT/s"));
+    }
+    if let Some(v) = m.vcore_mv {
+        parts.push(format!("vcore={v}mV"));
+    }
+    if let Some(v) = m.cpu_busy_pct {
+        parts.push(format!("busy={v:.1}%"));
+    }
+    if let Some(v) = m.mem_used_pct {
+        parts.push(format!("mem_used={v:.1}%"));
+    }
+    if let Some(ref flags) = m.throttle_flags {
+        if flags.is_empty() {
+            parts.push("throttle=none".to_string());
+        } else {
+            parts.push(format!("throttle={}", flags.join("|")));
+        }
+    }
+    if let Some(lost) = m.psu_redundancy_lost {
+        parts.push(format!("psu_redundancy_lost={lost}"));
+    }
+    parts.join(" ")
 }
 
 fn print_human_report(report: &DoctorReport) {
@@ -421,6 +781,43 @@ fn print_human_report(report: &DoctorReport) {
         };
         println!("  [{state}] kind={} {:<20} {}", p.kind, p.name, p.detail);
     }
+    if let Some(ref tests) = report.provider_tests {
+        println!("\n=== Drop-in Provider Tests (providers.d) ===");
+        if tests.is_empty() {
+            println!("  no *.toml drop-in files discovered");
+        } else {
+            for t in tests {
+                let prio = t
+                    .priority
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "-".to_string());
+                let sec = if t.security_ok { "PASS" } else { "FAIL" };
+                let elapsed = t
+                    .elapsed_ms
+                    .map(|ms| format!("{ms}ms"))
+                    .unwrap_or_else(|| "-".to_string());
+                println!(
+                    "  [{:<8}] {} (prio={}, enabled={}, file={})",
+                    t.status, t.name, prio, t.enabled, t.filename
+                );
+                println!("             path:     {}", t.path);
+                println!("             security: [{sec}] {}", t.security_detail);
+                println!(
+                    "             probe:    {} (elapsed={}, fields={})",
+                    t.detail, elapsed, t.fields_populated
+                );
+                if let Some(ref metrics) = t.metrics_summary {
+                    let compact = format_metrics_compact(metrics);
+                    if !compact.is_empty() {
+                        println!("             metrics:  {compact}");
+                    }
+                }
+                if let Some(ref baseline) = t.baseline_status {
+                    println!("             baseline: {baseline}");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -431,12 +828,79 @@ mod tests {
 
     static DOC_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+    fn temp_dir(tag: &str) -> PathBuf {
+        let n = DOC_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "hwbox-doctor-test-{}-{tag}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn toml_quote(s: &str) -> String {
+        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+
+    fn toml_cmd_array(args: &[String]) -> String {
+        let items: Vec<String> = args.iter().map(|s| toml_quote(s)).collect();
+        format!("[{}]", items.join(", "))
+    }
+
+    fn print_file_command(file: &Path) -> Vec<String> {
+        #[cfg(windows)]
+        {
+            let sys_root =
+                std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+            let cmd_exe = PathBuf::from(sys_root).join("System32").join("cmd.exe");
+            vec![
+                cmd_exe.to_string_lossy().into_owned(),
+                "/C".to_string(),
+                "type".to_string(),
+                file.to_string_lossy().into_owned(),
+            ]
+        }
+        #[cfg(not(windows))]
+        {
+            let cat = fs::canonicalize("/bin/cat")
+                .or_else(|_| fs::canonicalize("/usr/bin/cat"))
+                .expect("locate cat binary");
+            vec![
+                cat.to_string_lossy().into_owned(),
+                file.to_string_lossy().into_owned(),
+            ]
+        }
+    }
+
+    fn touch_sentinel_command(sentinel: &Path) -> Vec<String> {
+        #[cfg(windows)]
+        {
+            let sys_root =
+                std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+            let cmd_exe = PathBuf::from(sys_root).join("System32").join("cmd.exe");
+            vec![
+                cmd_exe.to_string_lossy().into_owned(),
+                "/C".to_string(),
+                format!("echo ran > \"{}\"", sentinel.display()),
+            ]
+        }
+        #[cfg(not(windows))]
+        {
+            let sh = fs::canonicalize("/bin/sh")
+                .or_else(|_| fs::canonicalize("/usr/bin/sh"))
+                .expect("locate sh binary");
+            vec![
+                sh.to_string_lossy().into_owned(),
+                "-c".to_string(),
+                format!("touch '{}'", sentinel.display()),
+            ]
+        }
+    }
+
     #[test]
     fn doctor_checks_all_subsystems_and_providers_on_fixture() {
-        let n = DOC_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let base =
-            std::env::temp_dir().join(format!("hwbox-doctor-test-{}-{n}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
+        let base = temp_dir("subsystems");
         let sysroot = base.join("sysroot");
         fs::create_dir_all(sysroot.join("sys/firmware/acpi/tables")).expect("mkdir");
         fs::create_dir_all(sysroot.join("sys/kernel/security")).expect("mkdir");
@@ -466,6 +930,12 @@ mod tests {
         assert!(
             sentinel_sock.is_file(),
             "hwbox doctor must never unlink or delete an existing ingest.sock"
+        );
+        assert!(report.provider_tests.is_none());
+        let json_val = serde_json::to_value(&report).expect("serialize doctor report");
+        assert!(
+            json_val.get("provider_tests").is_none(),
+            "provider_tests must be omitted from JSON when --test-providers is false"
         );
         assert!(report.checks.iter().any(|c| c.name == "ipmi"));
         assert!(report.checks.iter().any(|c| {
@@ -519,6 +989,270 @@ mod tests {
                 assert_no_bare_linux_paths(hint);
             }
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn doctor_default_off_never_executes_enabled_provider_command() {
+        let base = temp_dir("default-off");
+        let sysroot = base.join("sysroot");
+        let providers_dir = base.join("providers.d");
+        fs::create_dir_all(&sysroot).expect("mkdir sysroot");
+        fs::create_dir_all(&providers_dir).expect("mkdir providers.d");
+
+        let sentinel = base.join("should-not-run.marker");
+        let cmd = toml_cmd_array(&touch_sentinel_command(&sentinel));
+        let toml_body = format!(
+            "name = \"sentinel-enabled\"\n\
+             priority = 10\n\
+             enabled = true\n\
+             require_root_owned = false\n\
+             command = {cmd}\n\
+             baseline_command = {cmd}\n"
+        );
+        fs::write(providers_dir.join("10-sentinel.toml"), toml_body).expect("write toml");
+
+        let cfg = HwboxConfig {
+            state_dir: base.join("state"),
+            run_dir: base.join("run"),
+            providers_dirs: vec![providers_dir],
+            enable_turbostat: false,
+            enable_sensors: false,
+            ..HwboxConfig::default()
+        };
+        let sysfs = RealSysfs::with_root(&sysroot);
+        let report = run_doctor(&cfg, &sysfs);
+
+        assert!(report.provider_tests.is_none());
+        assert!(
+            !sentinel.exists(),
+            "ordinary `hwbox doctor` must NEVER execute enabled drop-in commands"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn doctor_test_providers_covers_disabled_malformed_security_ok_degraded_and_json() {
+        let base = temp_dir("test-providers");
+        let sysroot = base.join("sysroot");
+        let providers_dir = base.join("providers.d");
+        fs::create_dir_all(&sysroot).expect("mkdir sysroot");
+        fs::create_dir_all(&providers_dir).expect("mkdir providers.d");
+
+        // 1. Disabled provider (trusted command touching sentinel -> MUST NOT spawn!)
+        let disabled_sentinel = base.join("disabled-should-not-run.marker");
+        let disabled_cmd = toml_cmd_array(&touch_sentinel_command(&disabled_sentinel));
+        fs::write(
+            providers_dir.join("10-disabled.toml"),
+            format!(
+                "name = \"sim-disabled\"\n\
+                 priority = 10\n\
+                 enabled = false\n\
+                 require_root_owned = false\n\
+                 command = {disabled_cmd}\n"
+            ),
+        )
+        .expect("write disabled toml");
+
+        // 2. Valid working drop-in with metrics + valid baseline_command
+        let ok_json = base.join("ok.json");
+        fs::write(
+            &ok_json,
+            r#"{"ok":true,"metrics":{"pkg_w":285.5,"cpu_c":84.25,"vcore_v":1.185,"prochot":true,"psu":"redundancy_lost"}}"#,
+        )
+        .expect("write ok.json");
+        let baseline_ok_json = base.join("baseline_ok.json");
+        fs::write(
+            &baseline_ok_json,
+            r#"{"ok":true,"host":"node-sim-01","bios":"1.0-sim"}"#,
+        )
+        .expect("write baseline_ok.json");
+        let ok_cmd = toml_cmd_array(&print_file_command(&ok_json));
+        let baseline_ok_cmd = toml_cmd_array(&print_file_command(&baseline_ok_json));
+        fs::write(
+            providers_dir.join("20-working.toml"),
+            format!(
+                "name = \"sim-working\"\n\
+                 priority = 20\n\
+                 enabled = true\n\
+                 require_root_owned = false\n\
+                 timeout_ms = 2000\n\
+                 ok_pointer = \"/ok\"\n\
+                 command = {ok_cmd}\n\
+                 baseline_command = {baseline_ok_cmd}\n\
+                 [map]\n\
+                 pkg_power_w = \"/metrics/pkg_w\"\n\
+                 cpu_temp_max_c = \"/metrics/cpu_c\"\n\
+                 vcore_v = \"/metrics/vcore_v\"\n\
+                 prochot_bool = \"/metrics/prochot\"\n\
+                 psu_arrangement_kind = \"/metrics/psu\"\n"
+            ),
+        )
+        .expect("write working toml");
+
+        // 3. ok_pointer == false drop-in + ok_pointer == false baseline -> DEGRADED
+        let not_ok_json = base.join("not_ok.json");
+        fs::write(&not_ok_json, r#"{"ok":false,"error":"locked"}"#).expect("write not_ok.json");
+        let not_ok_cmd = toml_cmd_array(&print_file_command(&not_ok_json));
+        fs::write(
+            providers_dir.join("30-not-ok.toml"),
+            format!(
+                "name = \"sim-not-ok\"\n\
+                 priority = 30\n\
+                 enabled = true\n\
+                 require_root_owned = false\n\
+                 timeout_ms = 2000\n\
+                 ok_pointer = \"/ok\"\n\
+                 command = {not_ok_cmd}\n\
+                 baseline_command = {not_ok_cmd}\n\
+                 [map]\n\
+                 pkg_power_w = \"/metrics/pkg_w\"\n"
+            ),
+        )
+        .expect("write not-ok toml");
+
+        // 4. Security-rejected relative executable path -> FAILED (security_ok == false)
+        fs::write(
+            providers_dir.join("40-relative.toml"),
+            "name = \"sim-relative\"\n\
+             priority = 40\n\
+             enabled = true\n\
+             require_root_owned = false\n\
+             command = [\"relative/example-monitor\"]\n",
+        )
+        .expect("write relative toml");
+
+        // 5. Malformed TOML -> FAILED (security_ok == false, parse error)
+        fs::write(
+            providers_dir.join("50-broken.toml"),
+            "name = \"broken\nthis is not valid toml [[[\n",
+        )
+        .expect("write broken toml");
+
+        // 6. Valid JSON with ok:true but 0 mapped fields populated -> DEGRADED
+        let empty_json = base.join("empty_fields.json");
+        fs::write(&empty_json, r#"{"ok":true,"metrics":{"pkg_w":null}}"#)
+            .expect("write empty_fields.json");
+        let empty_cmd = toml_cmd_array(&print_file_command(&empty_json));
+        fs::write(
+            providers_dir.join("60-empty-fields.toml"),
+            format!(
+                "name = \"sim-empty-fields\"\n\
+                 priority = 60\n\
+                 enabled = true\n\
+                 require_root_owned = false\n\
+                 timeout_ms = 2000\n\
+                 ok_pointer = \"/ok\"\n\
+                 command = {empty_cmd}\n\
+                 [map]\n\
+                 pkg_power_w = \"/metrics/pkg_w\"\n"
+            ),
+        )
+        .expect("write empty-fields toml");
+
+        let cfg = HwboxConfig {
+            state_dir: base.join("state"),
+            run_dir: base.join("run"),
+            providers_dirs: vec![providers_dir],
+            enable_turbostat: false,
+            enable_sensors: false,
+            ..HwboxConfig::default()
+        };
+        let sysfs = RealSysfs::with_root(&sysroot);
+        let report = run_doctor_with_options(&cfg, &sysfs, true, &SystemClock);
+
+        let tests = report
+            .provider_tests
+            .as_ref()
+            .expect("provider_tests must be Some when test_providers=true");
+        assert_eq!(tests.len(), 6);
+
+        // Verify JSON serialization includes provider_tests when enabled
+        let json_val = serde_json::to_value(&report).expect("serialize doctor report");
+        assert_eq!(json_val["provider_tests"].as_array().map(Vec::len), Some(6));
+
+        // 1. Disabled
+        let t_dis = tests
+            .iter()
+            .find(|t| t.filename == "10-disabled.toml")
+            .expect("disabled result");
+        assert_eq!(t_dis.status, "DISABLED");
+        assert!(!t_dis.enabled);
+        assert!(t_dis.security_ok);
+        assert!(t_dis.elapsed_ms.is_none());
+        assert!(
+            !disabled_sentinel.exists(),
+            "disabled drop-in must never be spawned"
+        );
+
+        // 2. Working OK
+        let t_ok = tests
+            .iter()
+            .find(|t| t.filename == "20-working.toml")
+            .expect("working result");
+        assert_eq!(t_ok.status, "OK");
+        assert!(t_ok.enabled);
+        assert!(t_ok.security_ok);
+        assert!(t_ok.elapsed_ms.is_some());
+        assert_eq!(t_ok.fields_populated, 4);
+        assert_eq!(t_ok.baseline_status.as_deref(), Some("ok"));
+        let summary = t_ok.metrics_summary.as_ref().expect("metrics_summary");
+        assert_eq!(summary.pkg_power_w, Some(285.5));
+        assert_eq!(summary.cpu_temp_max_c, Some(84.25));
+        assert_eq!(summary.vcore_mv, Some(1185));
+        assert_eq!(summary.psu_redundancy_lost, Some(true));
+        let flags = summary.throttle_flags.as_ref().expect("throttle_flags");
+        assert!(flags.contains(&"PROCHOT".to_string()));
+        assert!(flags.contains(&"PSU_REDUNDANCY_LOST".to_string()));
+
+        // 3. NotOk DEGRADED
+        let t_deg = tests
+            .iter()
+            .find(|t| t.filename == "30-not-ok.toml")
+            .expect("not-ok result");
+        assert_eq!(t_deg.status, "DEGRADED");
+        assert!(t_deg.security_ok);
+        assert_eq!(t_deg.fields_populated, 0);
+        assert!(t_deg.metrics_summary.is_none());
+        assert!(t_deg
+            .baseline_status
+            .as_deref()
+            .is_some_and(|s| s.starts_with("degraded:")));
+
+        // 4. Security-rejected relative path
+        let t_rel = tests
+            .iter()
+            .find(|t| t.filename == "40-relative.toml")
+            .expect("relative result");
+        assert_eq!(t_rel.status, "FAILED");
+        assert!(!t_rel.security_ok);
+        assert!(t_rel.elapsed_ms.is_none());
+
+        // 5. Malformed TOML
+        let t_bad = tests
+            .iter()
+            .find(|t| t.filename == "50-broken.toml")
+            .expect("broken result");
+        assert_eq!(t_bad.status, "FAILED");
+        assert!(!t_bad.security_ok);
+        assert!(t_bad.priority.is_none());
+        assert!(t_bad.detail.contains("TOML parse error"));
+
+        // 6. Valid JSON populating 0 mapped fields -> DEGRADED
+        let t_empty = tests
+            .iter()
+            .find(|t| t.filename == "60-empty-fields.toml")
+            .expect("empty-fields result");
+        assert_eq!(t_empty.status, "DEGRADED");
+        assert!(t_empty.security_ok);
+        assert_eq!(t_empty.fields_populated, 0);
+        assert!(t_empty.metrics_summary.is_none());
+        assert_eq!(t_empty.detail, "JSON payload populated 0 mapped fields");
+
+        // Exercise human renderer cleanly
+        print_human_report(&report);
 
         let _ = fs::remove_dir_all(&base);
     }

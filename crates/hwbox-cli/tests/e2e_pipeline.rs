@@ -19,8 +19,10 @@ use hwbox_decode::wtmp::{UTMP_RECORD_SIZE, UT_BOOT_TIME, UT_RUN_LVL};
 use hwbox_os::fs_atomic::write_file_atomic;
 use hwbox_proto::ingest::{
     IngestFrameV1, FRAME_MAGIC, FRAME_SIZE, FRAME_TYPE_FAULT_PULSE, FRAME_TYPE_MARKER,
-    FRAME_TYPE_TELEMETRY, MARKER_RUNTIME_FAULT, MARKER_SHUTDOWN_SIGNAL, MARKER_WATCH_START,
-    PRESENCE_CPU_TEMP, PRESENCE_DRAM_POWER, PRESENCE_PKG_POWER, PRESENCE_VRM_TEMP,
+    FRAME_TYPE_TELEMETRY, MARKER_RUNTIME_FAULT, MARKER_SERVICE_STOP, MARKER_SHUTDOWN_SIGNAL,
+    MARKER_WATCH_START, PRESENCE_CORE_MHZ_AVG, PRESENCE_CORE_MHZ_MAX, PRESENCE_CPU_TEMP,
+    PRESENCE_DRAM_POWER, PRESENCE_MEM_MTS, PRESENCE_PKG_POWER, PRESENCE_PSU_INPUT,
+    PRESENCE_THROTTLE, PRESENCE_TJMAX, PRESENCE_UNCORE_MHZ, PRESENCE_VCORE, PRESENCE_VRM_TEMP,
     PROVIDER_EXEC_JSON, PROVIDER_NATIVE, PROVIDER_STATE_FALLBACK, PROVIDER_STATE_OK,
     PROVIDER_TURBOSTAT, THROTTLE_PROCHOT, THROTTLE_PSU_REDUNDANCY_LOST, THROTTLE_THERMAL,
 };
@@ -137,6 +139,20 @@ impl TestEnv {
             .env("HWBOX_SYSFS_ROOT", &self.sysroot)
             .output()
             .expect("spawn hwbox binary")
+    }
+
+    fn run_collect(&self) -> Output {
+        let cfg = self.config_path.to_string_lossy().into_owned();
+        let state = self.state_dir.to_string_lossy().into_owned();
+        let out = self.run_hwbox(&["collect", "--config", &cfg, "--state-dir", &state]);
+        assert!(
+            out.status.success(),
+            "hwbox collect failed: status={:?}\nstdout={}\nstderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
     }
 
     fn run_collect_force(&self) -> Output {
@@ -2570,7 +2586,7 @@ fn e2e_13_v011_api_status_tail_observability_and_schema() {
         assert_json_stdin_matches_draft7_schema("schemas/hwbox-api-v1.schema.json", line);
         let val: Value = serde_json::from_str(line).expect("parse status json");
         assert_eq!(val["ok"], true);
-        assert_eq!(val["product_version"], "0.1.1");
+        assert_eq!(val["product_version"], hwbox_proto::PRODUCT_VERSION);
         assert_eq!(val["request_id"], req_id);
         (line.to_string(), val)
     };
@@ -2741,5 +2757,890 @@ fn e2e_14_v011_doctor_leading_slash_paths() {
             .expect("pstore check");
         assert_eq!(pstore_chk["status"], "warn");
         assert_eq!(pstore_chk["detail"], "/sys/fs/pstore not accessible");
+    }
+}
+
+fn json_print_command(file: &Path) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let cmd_exe = PathBuf::from(sys_root).join("System32").join("cmd.exe");
+        vec![
+            cmd_exe.to_string_lossy().into_owned(),
+            "/C".to_string(),
+            "type".to_string(),
+            file.to_string_lossy().into_owned(),
+        ]
+    }
+    #[cfg(not(windows))]
+    {
+        let cat = fs::canonicalize("/bin/cat")
+            .or_else(|_| fs::canonicalize("/usr/bin/cat"))
+            .expect("locate cat binary");
+        vec![
+            cat.to_string_lossy().into_owned(),
+            file.to_string_lossy().into_owned(),
+        ]
+    }
+}
+
+fn toml_string_array(items: &[String]) -> String {
+    let quoted: Vec<String> = items
+        .iter()
+        .map(|s| serde_json::to_string(s).expect("quote toml string"))
+        .collect();
+    format!("[{}]", quoted.join(", "))
+}
+
+#[test]
+fn e2e_15_v012_service_restart_never_misclassified_as_p0() {
+    let env = TestEnv::new("15-v012-service-restart");
+    let boot_a = "b1555555-0000-0000-0000-000000000001";
+    let boot_b = "b1555555-0000-0000-0000-000000000002";
+    env.write_base_host(boot_b, "node-sim-01");
+    fs::write(env.state_dir.join("last_boot_id"), format!("{boot_a}\n"))
+        .expect("write last_boot_id");
+
+    // Simulate a prior `systemctl restart hwbox-watch` during boot_A:
+    // MARKER_SERVICE_STOP followed by MARKER_WATCH_START and 10 high-load telemetry frames,
+    // then an abrupt hard reset into boot_B with no shutdown marker at the tail.
+    let base_wall = 1_700_150_000_i64;
+    let mut frames = Vec::new();
+    frames.push(IngestFrameV1::new_marker(
+        1,
+        boot_a,
+        10_000_000_000,
+        base_wall * 1_000_000_000,
+        MARKER_SERVICE_STOP,
+        "service-stop",
+    ));
+    frames.push(IngestFrameV1::new_marker(
+        2,
+        boot_a,
+        11_000_000_000,
+        (base_wall + 1) * 1_000_000_000,
+        MARKER_WATCH_START,
+        "watch-start",
+    ));
+    for i in 0..10u64 {
+        let mut f = IngestFrameV1::new_telemetry(
+            3 + i,
+            boot_a,
+            (12 + i) * 1_000_000_000,
+            (base_wall + 2 + i as i64) * 1_000_000_000,
+        );
+        f.set_pkg_power_mw(Some(320_000));
+        f.set_cpu_temp_max_mc(Some(82_000));
+        f.set_tjmax_mc(Some(100_000));
+        f.set_cpu_busy_bp(Some(8_500));
+        frames.push(f);
+    }
+    env.write_ring(&frames, 64);
+
+    // Run `hwbox collect` without `--force` (must auto-trigger on boot_id change).
+    env.run_collect();
+
+    let (_inc_dir, report) = env.load_latest_report();
+    assert_eq!(report["verdict"]["priority"], "P4");
+    assert_eq!(report["verdict"]["category"], "silent_hard_reset");
+
+    let primary_ids: Vec<&str> = report["verdict"]["primary_evidence_ids"]
+        .as_array()
+        .expect("primary_evidence_ids array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        !primary_ids.contains(&"blackbox:marker_shutdown_signal"),
+        "MARKER_SERVICE_STOP must never produce blackbox:marker_shutdown_signal evidence: {primary_ids:?}"
+    );
+
+    let conflicts: Vec<&str> = report["verdict"]["conflicts"]
+        .as_array()
+        .expect("conflicts array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        !conflicts.contains(&"stale_shutdown_marker_superseded_by_subsequent_activity"),
+        "MARKER_SERVICE_STOP must not be mislabeled as a stale shutdown marker: {conflicts:?}"
+    );
+
+    let peak_w = report["silent_reset_summary"]["peak_pkg_power_w"]
+        .as_f64()
+        .expect("silent_reset_summary.peak_pkg_power_w");
+    assert!(
+        (peak_w - 320.0).abs() < 1e-3,
+        "expected peak_pkg_power_w == 320.0, got {peak_w}"
+    );
+}
+
+#[test]
+fn e2e_16_v012_legacy_shutdown_signal_superseded_by_subsequent_activity() {
+    let env = TestEnv::new("16-v012-legacy-shutdown-superseded");
+    let boot_a = "b1666666-0000-0000-0000-000000000001";
+    let boot_b = "b1666666-0000-0000-0000-000000000002";
+    env.write_base_host(boot_b, "node-sim-01");
+    fs::write(env.state_dir.join("last_boot_id"), format!("{boot_a}\n"))
+        .expect("write last_boot_id");
+
+    // Pre-v0.1.2 ring layout: legacy MARKER_SHUTDOWN_SIGNAL written during a mid-boot service
+    // restart (seq=50), superseded by MARKER_WATCH_START (seq=51) and 10 telemetry frames
+    // (seq=52..=61) on the same boot before an abrupt reset.
+    let base_wall = 1_700_160_000_i64;
+    let mut frames = Vec::new();
+    frames.push(IngestFrameV1::new_marker(
+        50,
+        boot_a,
+        50_000_000_000,
+        base_wall * 1_000_000_000,
+        MARKER_SHUTDOWN_SIGNAL,
+        "legacy-sigterm",
+    ));
+    frames.push(IngestFrameV1::new_marker(
+        51,
+        boot_a,
+        51_000_000_000,
+        (base_wall + 1) * 1_000_000_000,
+        MARKER_WATCH_START,
+        "watch-start",
+    ));
+    for i in 0..10u64 {
+        let mut f = IngestFrameV1::new_telemetry(
+            52 + i,
+            boot_a,
+            (52 + i) * 1_000_000_000,
+            (base_wall + 2 + i as i64) * 1_000_000_000,
+        );
+        f.set_pkg_power_mw(Some(310_000));
+        f.set_cpu_temp_max_mc(Some(78_000));
+        f.set_tjmax_mc(Some(100_000));
+        f.set_cpu_busy_bp(Some(7_200));
+        frames.push(f);
+    }
+    env.write_ring(&frames, 128);
+
+    env.run_collect();
+
+    let (_inc_dir, report) = env.load_latest_report();
+    assert_eq!(report["verdict"]["priority"], "P4");
+    assert_eq!(report["verdict"]["category"], "silent_hard_reset");
+
+    let conflicts: Vec<&str> = report["verdict"]["conflicts"]
+        .as_array()
+        .expect("conflicts array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        conflicts.contains(&"stale_shutdown_marker_superseded_by_subsequent_activity"),
+        "expected superseded shutdown conflict, got {conflicts:?}"
+    );
+
+    let peak_w = report["silent_reset_summary"]["peak_pkg_power_w"]
+        .as_f64()
+        .expect("silent_reset_summary.peak_pkg_power_w");
+    assert!(
+        (peak_w - 310.0).abs() < 1e-3,
+        "expected peak_pkg_power_w == 310.0, got {peak_w}"
+    );
+}
+
+#[test]
+fn e2e_17_v012_real_host_shutdown_signal_triggers_p0() {
+    // Part A: Terminal MARKER_SHUTDOWN_SIGNAL at end of boot_A -> P0 graceful_shutdown with no conflict.
+    {
+        let env = TestEnv::new("17a-v012-real-host-shutdown");
+        let boot_a = "b1777777-0000-0000-0000-000000000001";
+        let boot_b = "b1777777-0000-0000-0000-000000000002";
+        env.write_base_host(boot_b, "node-sim-01");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{boot_a}\n"))
+            .expect("write last_boot_id");
+
+        let base_wall = 1_700_170_000_i64;
+        let mut frames = Vec::new();
+        for i in 0..5u64 {
+            let mut f = IngestFrameV1::new_telemetry(
+                1 + i,
+                boot_a,
+                (10 + i) * 1_000_000_000,
+                (base_wall + i as i64) * 1_000_000_000,
+            );
+            f.set_pkg_power_mw(Some(200_000));
+            f.set_cpu_temp_max_mc(Some(62_000));
+            frames.push(f);
+        }
+        frames.push(IngestFrameV1::new_marker(
+            6,
+            boot_a,
+            15_000_000_000,
+            (base_wall + 5) * 1_000_000_000,
+            MARKER_SHUTDOWN_SIGNAL,
+            "host-shutdown",
+        ));
+        env.write_ring(&frames, 32);
+
+        env.run_collect();
+
+        let (_inc_dir, report) = env.load_latest_report();
+        assert_eq!(report["verdict"]["priority"], "P0");
+        assert_eq!(report["verdict"]["category"], "graceful_shutdown");
+
+        let primary_ids: Vec<&str> = report["verdict"]["primary_evidence_ids"]
+            .as_array()
+            .expect("primary_evidence_ids array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            primary_ids.contains(&"blackbox:marker_shutdown_signal"),
+            "expected blackbox:marker_shutdown_signal in primary_evidence_ids: {primary_ids:?}"
+        );
+
+        let conflicts: Vec<&str> = report["verdict"]["conflicts"]
+            .as_array()
+            .expect("conflicts array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            !conflicts.contains(&"stale_shutdown_marker_superseded_by_subsequent_activity"),
+            "terminal host shutdown must not trigger stale conflict: {conflicts:?}"
+        );
+    }
+
+    // Part B: Real `hwbox watch --once` exits cleanly without writing MARKER_SHUTDOWN_SIGNAL
+    // or MARKER_SERVICE_STOP to `blackbox.ring`.
+    {
+        let env = TestEnv::new("17b-v012-watch-once-no-shutdown-marker");
+        env.write_base_host("b1777777-0000-0000-0000-000000000003", "node-sim-01");
+
+        let cfg = env.config_path.to_string_lossy().into_owned();
+        let state = env.state_dir.to_string_lossy().into_owned();
+        let out = env.run_hwbox(&["watch", "--once", "--config", &cfg, "--state-dir", &state]);
+        assert!(
+            out.status.success(),
+            "hwbox watch --once failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let frames = read_ring_frames(&env.state_dir.join("blackbox.ring"));
+        assert!(
+            frames
+                .iter()
+                .any(|f| f.frame_type == FRAME_TYPE_MARKER && f.marker_code == MARKER_WATCH_START),
+            "expected MARKER_WATCH_START frame in blackbox.ring"
+        );
+        assert!(
+            frames.iter().any(|f| f.frame_type == FRAME_TYPE_TELEMETRY),
+            "expected FRAME_TYPE_TELEMETRY frame in blackbox.ring"
+        );
+        assert!(
+            !frames.iter().any(|f| {
+                f.frame_type == FRAME_TYPE_MARKER
+                    && (f.marker_code == MARKER_SHUTDOWN_SIGNAL
+                        || f.marker_code == MARKER_SERVICE_STOP)
+            }),
+            "watch --once must never emit MARKER_SHUTDOWN_SIGNAL or MARKER_SERVICE_STOP"
+        );
+    }
+}
+
+#[test]
+fn e2e_18_v012_cross_boot_id_ring_isolation() {
+    let env = TestEnv::new("18-v012-cross-boot-ring-isolation");
+    let boot_a = "b1888888-0000-0000-0000-000000000001";
+    let boot_b = "b1888888-0000-0000-0000-000000000002";
+    env.write_base_host(boot_b, "node-sim-01");
+    fs::write(env.state_dir.join("last_boot_id"), format!("{boot_a}\n"))
+        .expect("write last_boot_id");
+
+    // Combined ring with 4 high-power boot_A frames (no shutdown marker) and
+    // 4 boot_B frames (low-power telemetry + terminal MARKER_SHUTDOWN_SIGNAL).
+    let base_wall = 1_700_180_000_i64;
+    let mut frames = Vec::new();
+    for i in 0..4u64 {
+        let mut fa = IngestFrameV1::new_telemetry(
+            1 + i,
+            boot_a,
+            (10 + i) * 1_000_000_000,
+            (base_wall + i as i64) * 1_000_000_000,
+        );
+        fa.set_pkg_power_mw(Some(345_000));
+        fa.set_cpu_temp_max_mc(Some(84_000));
+        fa.set_tjmax_mc(Some(100_000));
+        frames.push(fa);
+    }
+    for i in 0..3u64 {
+        let mut fb = IngestFrameV1::new_telemetry(
+            5 + i,
+            boot_b,
+            (10 + i) * 1_000_000_000,
+            (base_wall + 100 + i as i64) * 1_000_000_000,
+        );
+        fb.set_pkg_power_mw(Some(90_000));
+        fb.set_cpu_temp_max_mc(Some(45_000));
+        fb.set_tjmax_mc(Some(100_000));
+        frames.push(fb);
+    }
+    frames.push(IngestFrameV1::new_marker(
+        8,
+        boot_b,
+        13_000_000_000,
+        (base_wall + 103) * 1_000_000_000,
+        MARKER_SHUTDOWN_SIGNAL,
+        "host-shutdown",
+    ));
+    env.write_ring(&frames, 64);
+
+    // Step 1: Post-reboot `hwbox collect` (boot_A -> boot_B) must isolate ONLY boot_A frames.
+    env.run_collect();
+    assert_eq!(env.list_incident_dirs().len(), 1);
+    let (_inc_a, report_a) = env.load_latest_report();
+    assert_eq!(report_a["verdict"]["priority"], "P4");
+    assert_eq!(report_a["verdict"]["category"], "silent_hard_reset");
+    let peak_a = report_a["silent_reset_summary"]["peak_pkg_power_w"]
+        .as_f64()
+        .expect("boot_A peak_pkg_power_w");
+    assert!(
+        (peak_a - 345.0).abs() < 1e-3,
+        "expected boot_A peak_pkg_power_w == 345.0, got {peak_a}"
+    );
+    let ring_status_a = report_a["collectors_status"]
+        .as_array()
+        .expect("collectors_status array")
+        .iter()
+        .find(|c| c["name"] == "blackbox_ring")
+        .expect("blackbox_ring status");
+    assert_eq!(ring_status_a["status"], "ok");
+    assert_eq!(
+        ring_status_a["detail"], "8 valid frames (4 matched boot)",
+        "unexpected boot_A blackbox_ring detail"
+    );
+
+    // Step 2: Subsequent `hwbox collect --force` on same boot_B must isolate ONLY boot_B frames.
+    env.run_collect_force();
+    assert_eq!(env.list_incident_dirs().len(), 2);
+    let (_inc_b, report_b) = env.load_latest_report();
+    assert_eq!(report_b["verdict"]["priority"], "P0");
+    assert_eq!(report_b["verdict"]["category"], "graceful_shutdown");
+    let primary_ids_b: Vec<&str> = report_b["verdict"]["primary_evidence_ids"]
+        .as_array()
+        .expect("primary_evidence_ids array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(primary_ids_b.contains(&"blackbox:marker_shutdown_signal"));
+    let ring_status_b = report_b["collectors_status"]
+        .as_array()
+        .expect("collectors_status array")
+        .iter()
+        .find(|c| c["name"] == "blackbox_ring")
+        .expect("blackbox_ring status");
+    assert_eq!(ring_status_b["status"], "ok");
+    assert_eq!(
+        ring_status_b["detail"], "8 valid frames (4 matched boot)",
+        "unexpected boot_B blackbox_ring detail"
+    );
+}
+
+#[test]
+fn e2e_19_v012_multisocket_dropin_wildcard_fallback_and_doctor_test_providers() {
+    let multisocket_json = r#"{
+  "ok": true,
+  "data": {
+    "sockets": [
+      {
+        "pkg_w": 180.5,
+        "dram_w": 25.0,
+        "cpu_c": 79.5,
+        "tjmax_c": 100.0,
+        "core_mhz_avg": 4400,
+        "core_mhz_max": 4800,
+        "uncore_mhz": 2400,
+        "prochot": false,
+        "vcore": [{"v": 1.12}, {"v": 1.24}]
+      },
+      {
+        "pkg_w": 174.5,
+        "dram_w": 27.0,
+        "cpu_c": 84.25,
+        "tjmax_c": 100.0,
+        "core_mhz_avg": 4600,
+        "core_mhz_max": 4950,
+        "uncore_mhz": 2500,
+        "prochot": true,
+        "vcore": [{"v": 1.18}]
+      }
+    ],
+    "psu_w": 430.0,
+    "psu_arrangement": { "kind": "supplies_down" },
+    "mem": { "mts": 5600 }
+  }
+}"#;
+
+    // Sub-case (a): Dual-socket wildcard aggregations + nested wildcard fallback list + PSU redundancy.
+    {
+        let env = TestEnv::new("19a-v012-multisocket-wildcard");
+        env.write_base_host("b1999999-0000-0000-0000-000000000001", "node-sim-01");
+        let payload_path = env.root.join("multisocket.json");
+        fs::write(&payload_path, multisocket_json).expect("write multisocket.json");
+        let cmd = json_print_command(&payload_path);
+
+        let dropin_toml = format!(
+            "name = \"multisocket-sim\"\n\
+             priority = 10\n\
+             enabled = true\n\
+             command = {}\n\
+             timeout_ms = 2000\n\
+             ok_pointer = \"/ok\"\n\
+             require_root_owned = false\n\
+             \n\
+             [map]\n\
+             pkg_power_w = [\"sum:/data/sockets/*/pkg_w\", \"/data/pkg_w\"]\n\
+             dram_power_w = \"sum:/data/sockets/*/dram_w\"\n\
+             psu_input_w = \"/data/psu_w\"\n\
+             cpu_temp_max_c = \"max:/data/sockets/*/cpu_c\"\n\
+             tjmax_c = \"min:/data/sockets/*/tjmax_c\"\n\
+             core_mhz_avg = \"avg:/data/sockets/*/core_mhz_avg\"\n\
+             core_mhz_max = \"max:/data/sockets/*/core_mhz_max\"\n\
+             uncore_mhz = \"max:/data/sockets/*/uncore_mhz\"\n\
+             mem_mts = \"/data/mem/mts\"\n\
+             vcore_v = [\"/data/missing_vcore_v\", \"max:/data/sockets/*/vcore/*/v\"]\n\
+             prochot_bool = \"any_true:/data/sockets/*/prochot\"\n\
+             psu_arrangement_kind = \"/data/psu_arrangement/kind\"\n",
+            toml_string_array(&cmd),
+        );
+        fs::write(
+            env.providers_dir.join("10-multisocket-sim.toml"),
+            dropin_toml,
+        )
+        .expect("write multisocket drop-in");
+        env.write_config(&[&env.providers_dir], None, 50);
+
+        let cfg = env.config_path.to_string_lossy().into_owned();
+        let state = env.state_dir.to_string_lossy().into_owned();
+        let out = env.run_hwbox(&["watch", "--once", "--config", &cfg, "--state-dir", &state]);
+        assert!(
+            out.status.success(),
+            "watch --once (19a) failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let frames = read_ring_frames(&env.state_dir.join("blackbox.ring"));
+        let tel = frames
+            .iter()
+            .find(|f| f.frame_type == FRAME_TYPE_TELEMETRY)
+            .expect("telemetry frame in 19a");
+        assert_eq!(tel.provider_kind, PROVIDER_EXEC_JSON);
+        assert_eq!(tel.provider_state, PROVIDER_STATE_OK);
+        assert_eq!(tel.pkg_power_mw, 355_000);
+        assert_eq!(tel.dram_power_mw, 52_000);
+        assert_eq!(tel.psu_input_mw, 430_000);
+        assert_eq!(tel.cpu_temp_max_mc, 84_250);
+        assert_eq!(tel.tjmax_mc, 100_000);
+        assert_eq!(tel.core_mhz_avg, 4500);
+        assert_eq!(tel.core_mhz_max, 4950);
+        assert_eq!(tel.uncore_mhz, 2500);
+        assert_eq!(tel.mem_mts, 5600);
+        assert_eq!(tel.vcore_mv, 1240);
+        assert_ne!(tel.throttle_flags & THROTTLE_PROCHOT, 0);
+        assert_ne!(tel.throttle_flags & THROTTLE_PSU_REDUNDANCY_LOST, 0);
+        for bit in [
+            PRESENCE_PKG_POWER,
+            PRESENCE_DRAM_POWER,
+            PRESENCE_PSU_INPUT,
+            PRESENCE_CPU_TEMP,
+            PRESENCE_TJMAX,
+            PRESENCE_CORE_MHZ_AVG,
+            PRESENCE_CORE_MHZ_MAX,
+            PRESENCE_UNCORE_MHZ,
+            PRESENCE_MEM_MTS,
+            PRESENCE_VCORE,
+            PRESENCE_THROTTLE,
+        ] {
+            assert_ne!(
+                tel.presence_mask & bit,
+                0,
+                "expected presence bit {bit:#x} to be set"
+            );
+        }
+    }
+
+    // Sub-case (b): Locked-mode partial JSON (omits vcore/uncore, sets dram_w: null, fallback pkg_w).
+    {
+        let env = TestEnv::new("19b-v012-locked-partial");
+        env.write_base_host("b1999999-0000-0000-0000-000000000002", "node-sim-01");
+        let payload_path = env.root.join("locked.json");
+        fs::write(
+            &payload_path,
+            r#"{"ok": true, "data": {"fallback_pkg_w": 215.0, "dram_w": null, "cpu_c": 68.5}}"#,
+        )
+        .expect("write locked.json");
+        let cmd = json_print_command(&payload_path);
+
+        let dropin_toml = format!(
+            "name = \"locked-sim\"\n\
+             priority = 10\n\
+             enabled = true\n\
+             command = {}\n\
+             timeout_ms = 2000\n\
+             ok_pointer = \"/ok\"\n\
+             require_root_owned = false\n\
+             \n\
+             [map]\n\
+             pkg_power_w = [\"sum:/data/sockets/*/pkg_w\", \"/data/fallback_pkg_w\"]\n\
+             dram_power_w = \"/data/dram_w\"\n\
+             cpu_temp_max_c = \"/data/cpu_c\"\n\
+             vcore_v = \"max:/data/sockets/*/vcore/*/v\"\n\
+             uncore_mhz = \"max:/data/sockets/*/uncore_mhz\"\n",
+            toml_string_array(&cmd),
+        );
+        fs::write(env.providers_dir.join("10-locked-sim.toml"), dropin_toml)
+            .expect("write locked drop-in");
+        env.write_config(&[&env.providers_dir], None, 50);
+
+        let cfg = env.config_path.to_string_lossy().into_owned();
+        let state = env.state_dir.to_string_lossy().into_owned();
+        let out = env.run_hwbox(&["watch", "--once", "--config", &cfg, "--state-dir", &state]);
+        assert!(
+            out.status.success(),
+            "watch --once (19b) failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let frames = read_ring_frames(&env.state_dir.join("blackbox.ring"));
+        let tel = frames
+            .iter()
+            .find(|f| f.frame_type == FRAME_TYPE_TELEMETRY)
+            .expect("telemetry frame in 19b");
+        assert_eq!(tel.provider_kind, PROVIDER_EXEC_JSON);
+        assert_eq!(tel.provider_state, PROVIDER_STATE_OK);
+        assert_eq!(tel.pkg_power_mw, 215_000);
+        assert_eq!(tel.cpu_temp_max_mc, 68_500);
+        assert_ne!(tel.presence_mask & PRESENCE_PKG_POWER, 0);
+        assert_ne!(tel.presence_mask & PRESENCE_CPU_TEMP, 0);
+        assert_eq!(
+            tel.presence_mask & PRESENCE_DRAM_POWER,
+            0,
+            "null dram_w must keep PRESENCE_DRAM_POWER bit 0"
+        );
+        assert_eq!(
+            tel.presence_mask & PRESENCE_VCORE,
+            0,
+            "missing vcore must keep PRESENCE_VCORE bit 0"
+        );
+        assert_eq!(
+            tel.presence_mask & PRESENCE_UNCORE_MHZ,
+            0,
+            "missing uncore_mhz must keep PRESENCE_UNCORE_MHZ bit 0"
+        );
+    }
+
+    // Sub-case (c): Priority cascade (high-prio ok:false -> lower-prio valid drop-in) AND
+    // `hwbox collect --force` with `ok:false` baseline_command -> baseline_snapshot: null + degraded status.
+    {
+        let env = TestEnv::new("19c-v012-cascade-and-degraded-baseline");
+        env.write_base_host("b1999999-0000-0000-0000-000000000003", "node-sim-01");
+        let not_ok_path = env.root.join("not_ok.json");
+        let base_not_ok_path = env.root.join("baseline_not_ok.json");
+        let fallback_ok_path = env.root.join("fallback_ok.json");
+        fs::write(&not_ok_path, r#"{"ok": false, "error": "sensor busy"}"#)
+            .expect("write not_ok.json");
+        fs::write(
+            &base_not_ok_path,
+            r#"{"ok": false, "error": "baseline unavailable"}"#,
+        )
+        .expect("write baseline_not_ok.json");
+        fs::write(
+            &fallback_ok_path,
+            r#"{"ok": true, "data": {"pkg_w": 195.0, "cpu_c": 64.0}}"#,
+        )
+        .expect("write fallback_ok.json");
+
+        let primary_toml = format!(
+            "name = \"primary-degraded\"\n\
+             priority = 10\n\
+             enabled = true\n\
+             command = {}\n\
+             baseline_command = {}\n\
+             timeout_ms = 2000\n\
+             ok_pointer = \"/ok\"\n\
+             require_root_owned = false\n\
+             \n\
+             [map]\n\
+             pkg_power_w = \"/data/pkg_w\"\n",
+            toml_string_array(&json_print_command(&not_ok_path)),
+            toml_string_array(&json_print_command(&base_not_ok_path)),
+        );
+        let secondary_toml = format!(
+            "name = \"secondary-valid\"\n\
+             priority = 20\n\
+             enabled = true\n\
+             command = {}\n\
+             timeout_ms = 2000\n\
+             ok_pointer = \"/ok\"\n\
+             require_root_owned = false\n\
+             \n\
+             [map]\n\
+             pkg_power_w = \"/data/pkg_w\"\n\
+             cpu_temp_max_c = \"/data/cpu_c\"\n",
+            toml_string_array(&json_print_command(&fallback_ok_path)),
+        );
+        fs::write(env.providers_dir.join("10-primary.toml"), primary_toml)
+            .expect("write primary drop-in");
+        fs::write(env.providers_dir.join("20-secondary.toml"), secondary_toml)
+            .expect("write secondary drop-in");
+        env.write_config(&[&env.providers_dir], None, 50);
+
+        let cfg = env.config_path.to_string_lossy().into_owned();
+        let state = env.state_dir.to_string_lossy().into_owned();
+        let watch_out =
+            env.run_hwbox(&["watch", "--once", "--config", &cfg, "--state-dir", &state]);
+        assert!(
+            watch_out.status.success(),
+            "watch --once (19c) failed: {}",
+            String::from_utf8_lossy(&watch_out.stderr)
+        );
+
+        let frames = read_ring_frames(&env.state_dir.join("blackbox.ring"));
+        let tel = frames
+            .iter()
+            .find(|f| f.frame_type == FRAME_TYPE_TELEMETRY)
+            .expect("telemetry frame in 19c");
+        assert_eq!(tel.provider_kind, PROVIDER_EXEC_JSON);
+        assert_eq!(tel.provider_state, PROVIDER_STATE_FALLBACK);
+        assert_eq!(tel.pkg_power_mw, 195_000);
+        assert_eq!(tel.cpu_temp_max_mc, 64_000);
+
+        env.run_collect_force();
+        let (_inc_dir, report) = env.load_latest_report();
+        assert_eq!(
+            report["baseline_snapshot"],
+            Value::Null,
+            "ok:false baseline must leave baseline_snapshot null"
+        );
+        let baseline_status = report["collectors_status"]
+            .as_array()
+            .expect("collectors_status array")
+            .iter()
+            .find(|c| c["name"] == "dropin_baseline")
+            .expect("dropin_baseline collector status");
+        assert_eq!(baseline_status["status"], "degraded");
+    }
+
+    // Sub-case (d): `hwbox doctor` vs `hwbox doctor --test-providers` (human & JSON).
+    {
+        let env = TestEnv::new("19d-v012-doctor-test-providers");
+        env.write_base_host("b1999999-0000-0000-0000-000000000004", "node-sim-01");
+
+        let ok_probe_path = env.root.join("ok_probe.json");
+        let ok_base_path = env.root.join("ok_baseline.json");
+        let deg_probe_path = env.root.join("deg_probe.json");
+        let deg_base_path = env.root.join("deg_baseline.json");
+
+        fs::write(&ok_probe_path, multisocket_json).expect("write ok_probe.json");
+        fs::write(
+            &ok_base_path,
+            r#"{"ok": true, "sku": "SIM-2S", "secret_baseline_token": "DO_NOT_DUMP_RAW_BASELINE"}"#,
+        )
+        .expect("write ok_baseline.json");
+        fs::write(&deg_probe_path, r#"{"ok": false, "error": "sensor busy"}"#)
+            .expect("write deg_probe.json");
+        fs::write(
+            &deg_base_path,
+            r#"{"ok": false, "error": "baseline unavailable"}"#,
+        )
+        .expect("write deg_baseline.json");
+
+        let p1_ok = format!(
+            "name = \"ok-multisocket\"\n\
+             priority = 10\n\
+             enabled = true\n\
+             command = {}\n\
+             baseline_command = {}\n\
+             timeout_ms = 2000\n\
+             ok_pointer = \"/ok\"\n\
+             require_root_owned = false\n\
+             \n\
+             [map]\n\
+             pkg_power_w = \"sum:/data/sockets/*/pkg_w\"\n\
+             cpu_temp_max_c = \"max:/data/sockets/*/cpu_c\"\n\
+             vcore_v = \"max:/data/sockets/*/vcore/*/v\"\n\
+             psu_arrangement_kind = \"/data/psu_arrangement/kind\"\n",
+            toml_string_array(&json_print_command(&ok_probe_path)),
+            toml_string_array(&json_print_command(&ok_base_path)),
+        );
+        let p2_deg = format!(
+            "name = \"degraded-not-ok\"\n\
+             priority = 20\n\
+             enabled = true\n\
+             command = {}\n\
+             baseline_command = {}\n\
+             timeout_ms = 2000\n\
+             ok_pointer = \"/ok\"\n\
+             require_root_owned = false\n\
+             \n\
+             [map]\n\
+             pkg_power_w = \"/data/pkg_w\"\n",
+            toml_string_array(&json_print_command(&deg_probe_path)),
+            toml_string_array(&json_print_command(&deg_base_path)),
+        );
+        let p3_disabled = "name = \"disabled-sim\"\n\
+             priority = 30\n\
+             enabled = false\n\
+             command = [\"/usr/local/bin/example-monitor\", \"--json\"]\n\
+             timeout_ms = 2000\n\
+             require_root_owned = false\n\
+             \n\
+             [map]\n\
+             pkg_power_w = \"/data/pkg_w\"\n";
+        let p4_failed = "name = \"insecure-rel\"\n\
+             priority = 40\n\
+             enabled = true\n\
+             command = [\"relative/example-monitor\", \"--json\"]\n\
+             timeout_ms = 2000\n\
+             require_root_owned = false\n\
+             \n\
+             [map]\n\
+             pkg_power_w = \"/data/pkg_w\"\n";
+
+        fs::write(env.providers_dir.join("10-ok-multisocket.toml"), p1_ok)
+            .expect("write 10-ok-multisocket.toml");
+        fs::write(env.providers_dir.join("20-degraded-not-ok.toml"), p2_deg)
+            .expect("write 20-degraded-not-ok.toml");
+        fs::write(env.providers_dir.join("30-disabled-sim.toml"), p3_disabled)
+            .expect("write 30-disabled-sim.toml");
+        fs::write(env.providers_dir.join("40-insecure-rel.toml"), p4_failed)
+            .expect("write 40-insecure-rel.toml");
+        env.write_config(&[&env.providers_dir], None, 50);
+
+        let cfg = env.config_path.to_string_lossy().into_owned();
+        let state = env.state_dir.to_string_lossy().into_owned();
+
+        // Default `hwbox doctor --json` (WITHOUT `--test-providers`) omits `provider_tests`.
+        let default_json =
+            env.run_hwbox(&["doctor", "--json", "--config", &cfg, "--state-dir", &state]);
+        assert!(
+            default_json.status.success(),
+            "hwbox doctor --json failed: {}",
+            String::from_utf8_lossy(&default_json.stderr)
+        );
+        let default_text = String::from_utf8(default_json.stdout).expect("utf8 doctor json");
+        let default_doc: Value = serde_json::from_str(&default_text).expect("parse default json");
+        assert!(
+            default_doc.get("provider_tests").is_none(),
+            "default doctor --json must omit provider_tests without --test-providers"
+        );
+        assert!(
+            !default_text.contains("DO_NOT_DUMP_RAW_BASELINE"),
+            "default doctor must not execute or dump baseline command output"
+        );
+
+        // Human `hwbox doctor --test-providers` shows all 4 statuses and never dumps raw baseline.
+        let human_tp = env.run_hwbox(&[
+            "doctor",
+            "--test-providers",
+            "--config",
+            &cfg,
+            "--state-dir",
+            &state,
+        ]);
+        assert!(
+            human_tp.status.success(),
+            "hwbox doctor --test-providers failed: {}",
+            String::from_utf8_lossy(&human_tp.stderr)
+        );
+        let human_out = String::from_utf8_lossy(&human_tp.stdout);
+        assert!(human_out.contains("Drop-in Provider Tests"));
+        for needle in ["[OK", "[DEGRADED", "[DISABLED", "[FAILED"] {
+            assert!(
+                human_out.contains(needle),
+                "missing {needle} in doctor --test-providers human output:\n{human_out}"
+            );
+        }
+        assert!(
+            !human_out.contains("DO_NOT_DUMP_RAW_BASELINE"),
+            "human doctor --test-providers must never dump raw baseline JSON"
+        );
+
+        // JSON `hwbox doctor --test-providers --json` verifies all 4 structured test entries.
+        let json_tp = env.run_hwbox(&[
+            "doctor",
+            "--test-providers",
+            "--json",
+            "--config",
+            &cfg,
+            "--state-dir",
+            &state,
+        ]);
+        assert!(
+            json_tp.status.success(),
+            "hwbox doctor --test-providers --json failed: {}",
+            String::from_utf8_lossy(&json_tp.stderr)
+        );
+        let json_tp_text = String::from_utf8(json_tp.stdout).expect("utf8 doctor tp json");
+        assert!(
+            !json_tp_text.contains("DO_NOT_DUMP_RAW_BASELINE"),
+            "JSON doctor --test-providers must never dump raw baseline JSON"
+        );
+        let doc_tp: Value = serde_json::from_str(&json_tp_text).expect("parse doctor tp json");
+        let tests = doc_tp["provider_tests"]
+            .as_array()
+            .expect("provider_tests array");
+        assert_eq!(tests.len(), 4, "expected 4 provider_tests entries");
+
+        let find_entry = |name: &str| -> &Value {
+            tests
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap_or_else(|| panic!("missing provider_tests entry for {name}"))
+        };
+
+        let ok_e = find_entry("ok-multisocket");
+        assert_eq!(ok_e["status"], "OK");
+        assert_eq!(ok_e["enabled"], true);
+        assert_eq!(ok_e["security_ok"], true);
+        assert!(
+            ok_e["fields_populated"].as_u64().unwrap_or(0) >= 4,
+            "expected >=4 populated fields on ok-multisocket: {ok_e}"
+        );
+        assert_eq!(ok_e["baseline_status"], "ok");
+        assert!(
+            ok_e["metrics_summary"].is_object(),
+            "expected metrics_summary object on ok-multisocket"
+        );
+        assert!((ok_e["metrics_summary"]["pkg_power_w"].as_f64().unwrap() - 355.0).abs() < 1e-3);
+        assert!((ok_e["metrics_summary"]["cpu_temp_max_c"].as_f64().unwrap() - 84.25).abs() < 1e-3);
+        assert_eq!(ok_e["metrics_summary"]["vcore_mv"], 1240);
+        assert_eq!(ok_e["metrics_summary"]["psu_redundancy_lost"], true);
+
+        let deg_e = find_entry("degraded-not-ok");
+        assert_eq!(deg_e["status"], "DEGRADED");
+        assert_eq!(deg_e["enabled"], true);
+        assert_eq!(deg_e["security_ok"], true);
+        assert_eq!(deg_e["fields_populated"], 0);
+        assert_eq!(deg_e["metrics_summary"], Value::Null);
+        assert!(
+            deg_e["baseline_status"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("degraded:"),
+            "expected degraded baseline_status on degraded-not-ok: {deg_e}"
+        );
+
+        let dis_e = find_entry("disabled-sim");
+        assert_eq!(dis_e["status"], "DISABLED");
+        assert_eq!(dis_e["enabled"], false);
+        assert_eq!(dis_e["fields_populated"], 0);
+        assert_eq!(dis_e["metrics_summary"], Value::Null);
+        assert_eq!(dis_e["baseline_status"], Value::Null);
+
+        let fail_e = find_entry("insecure-rel");
+        assert_eq!(fail_e["status"], "FAILED");
+        assert_eq!(fail_e["enabled"], true);
+        assert_eq!(fail_e["security_ok"], false);
+        assert_eq!(fail_e["fields_populated"], 0);
+        assert_eq!(fail_e["metrics_summary"], Value::Null);
     }
 }

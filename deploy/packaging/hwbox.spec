@@ -1,5 +1,5 @@
 Name:           hwbox
-Version:        0.1.1
+Version:        0.1.2
 Release:        1%{?dist}
 Summary:        Read-only Linux hardware fault blackbox and reboot root-cause analyzer
 
@@ -66,12 +66,21 @@ fi
 %{_unitdir}/hwbox-collect.service
 %{_unitdir}/hwbox-watch.service
 %dir %{_sysconfdir}/hwbox
-%dir %{_sysconfdir}/hwbox/providers.d
-%config(noreplace) %{_sysconfdir}/hwbox/hwbox.toml.example
-%config(noreplace) %{_sysconfdir}/hwbox/providers.d/90-custom-json.toml.example
+%dir %attr(0755, root, root) %{_sysconfdir}/hwbox/providers.d
+%config(noreplace) %attr(0644, root, root) %{_sysconfdir}/hwbox/hwbox.toml.example
+%config(noreplace) %attr(0644, root, root) %{_sysconfdir}/hwbox/providers.d/90-custom-json.toml.example
 %dir %{_sharedstatedir}/hwbox
 
 %changelog
+* Wed Dec 02 2026 hwbox Maintainers <maintainers@example.invalid> - 0.1.2-1
+- Distinguish host shutdown from routine service restart via MARKER_SERVICE_STOP
+  (7), is_host_shutting_down() probe, cross-boot_id isolation, and terminal
+  shutdown validation in classifier.
+- Upgrade drop-in exec-json provider engine with wildcard aggregation prefixes
+  (sum/max/min/avg/any_true/any_eq), nested wildcards, 4096-node cap, fallback
+  pointer lists, all 18 physical quantities, and baseline ok_pointer guard.
+- Add `hwbox doctor --test-providers` live security and field-extraction tester.
+
 * Wed Dec 02 2026 hwbox Maintainers <maintainers@example.invalid> - 0.1.1-1
 - PCIe bridge (0x0604xx) skip, parent max_link_width clamping, static zero-AER
   Info downgrade vs runtime link-width drop escalation.

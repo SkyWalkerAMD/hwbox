@@ -15,6 +15,7 @@ ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 NoNewPrivileges=true
+# PrivateDevices and closed device policies are intentionally omitted for read-only /dev/ipmi0, /dev/cpu/*/msr, /dev/hsmp, /sys, and drop-in provider access.
 StateDirectory=hwbox
 RuntimeDirectory=hwbox
 RuntimeDirectoryPreserve=yes

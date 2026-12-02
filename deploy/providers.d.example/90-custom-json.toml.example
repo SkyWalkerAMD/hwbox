@@ -1,5 +1,9 @@
-# Example drop-in exec-json telemetry provider for hwbox.
+# Example drop-in exec-json telemetry provider for hwbox (v0.1.2+).
 # Copy to /etc/hwbox/providers.d/90-custom-json.toml and set enabled = true.
+#
+# Live verification:
+#   sudo hwbox doctor --test-providers
+#   sudo hwbox doctor --test-providers --json
 #
 # Security requirement: when require_root_owned = true (the default), hwbox
 # verifies before exec that command[0] (and baseline_command[0], if configured)
@@ -15,25 +19,55 @@ timeout_ms = 1500
 require_root_owned = true
 ok_pointer = "/ok"
 
-# RFC 6901 JSON Pointer mapping from provider stdout JSON to hwbox-ingest-v1 metrics.
-# Missing paths or JSON null values keep their presence_mask bit cleared (0);
-# hwbox never fabricates a zero reading for absent sensors.
+# Mapping from provider stdout JSON to all 18 physical quantities in hwbox-ingest-v1.
+#
+# Expression syntax (each key accepts a single string OR an ordered fallback list):
+#   /a/b/c                 - RFC 6901 JSON Pointer direct lookup
+#   sum:/data/sockets/*/w  - Sum of matched finite numbers (supports nested `*` wildcards)
+#   max:/data/sockets/*/t  - Maximum of matched finite numbers
+#   min:/data/sockets/*/tj - Minimum of matched finite numbers
+#   avg:/data/sockets/*/f  - Arithmetic mean of matched finite numbers
+#   any_true:/path/*/flag  - True if any matched boolean is true
+#   any_eq:<lit>:/path/*/s - Case-insensitive match against literal `<lit>` on matched strings
+#
+# Missing paths, JSON null values, or expressions exceeding the 4096-node wildcard cap
+# cleanly yield None and keep the presence_mask bit cleared (0); hwbox never fabricates 0.
 [map]
-pkg_power_w = "/metrics/cpu/package_power_w"
-dram_power_w = "/metrics/memory/dram_power_w"
-psu_input_w = "/metrics/psu/input_power_w"
-cpu_temp_max_c = "/metrics/cpu/max_temp_c"
-tjmax_c = "/metrics/cpu/tjmax_c"
-dimm_temp_max_c = "/metrics/memory/max_temp_c"
-vrm_temp_max_c = "/metrics/vrm/max_temp_c"
-core_mhz_avg = "/metrics/cpu/core_mhz_avg"
-core_mhz_max = "/metrics/cpu/core_mhz_max"
-vcore_v = "/metrics/cpu/vcore_v"
-uncore_mhz = "/metrics/cpu/uncore_mhz"
-mem_mts = "/metrics/memory/speed_mts"
-cpu_busy_pct = "/metrics/cpu/busy_pct"
+# --- Power (Watts -> mW) ---
+pkg_power_w = ["sum:/data/sockets/*/pkg_power_w", "/metrics/cpu/package_power_w"]
+dram_power_w = ["sum:/data/sockets/*/dram_power_w", "/metrics/memory/dram_power_w"]
+psu_input_w = ["sum:/data/psus/*/input_power_w", "/metrics/psu/input_power_w"]
+ppt_limit_w = ["sum:/data/sockets/*/ppt_limit_w", "/metrics/cpu/ppt_limit_w"]
+
+# --- Thermal (deg C -> mC) ---
+cpu_temp_max_c = ["max:/data/sockets/*/temp_c", "/metrics/cpu/max_temp_c"]
+tjmax_c = ["min:/data/sockets/*/tjmax_c", "/metrics/cpu/tjmax_c"]
+dimm_temp_max_c = ["max:/data/dimms/*/temp_c", "/metrics/memory/max_temp_c"]
+vrm_temp_max_c = ["max:/data/vrms/*/temp_c", "/metrics/vrm/max_temp_c"]
+
+# --- Clocks (MHz / MT/s) ---
+core_mhz_avg = ["avg:/data/sockets/*/core_mhz_avg", "/metrics/cpu/core_mhz_avg"]
+core_mhz_max = ["max:/data/sockets/*/core_mhz_max", "/metrics/cpu/core_mhz_max"]
+uncore_mhz = ["max:/data/sockets/*/uncore_mhz", "/metrics/cpu/uncore_mhz"]
+mem_mts = ["max:/data/memory/speed_mts", "/metrics/memory/speed_mts"]
+
+# --- Voltage (Volts -> mV; optional `vcore_mv` accepts millivolts directly if `vcore_v` yields None) ---
+vcore_v = [
+    "max:/data/sockets/*/vcore/*/v",
+    "max:/data/sockets/*/vid_v",
+    "max:/data/sockets/*/vid_nominal_v",
+]
+# vcore_mv = ["max:/data/sockets/*/vcore_mv", "/metrics/cpu/vcore_mv"]
+
+# --- Utilization (0..100 % -> 0..10000 bp) ---
+cpu_busy_pct = ["avg:/data/sockets/*/busy_pct", "/metrics/cpu/busy_pct"]
 mem_used_pct = "/metrics/memory/used_pct"
+
+# --- Throttle & Hardware Alert Flags (sets PRESENCE_THROTTLE when any source resolves) ---
+prochot_bool = ["any_true:/data/sockets/*/prochot", "/metrics/cpu/prochot_active"]
 throttle_text = "/metrics/cpu/throttle_status"
-prochot_bool = "/metrics/cpu/prochot_active"
-psu_arrangement_kind = "/metrics/psu/redundancy_state"
-ppt_limit_w = "/metrics/cpu/ppt_limit_w"
+throttle_bool = ["any_eq:throttling:/data/sockets/*/thermal_state", "any_true:/data/sockets/*/throttling"]
+power_limit_bool = ["any_true:/data/sockets/*/power_limited", "/metrics/cpu/power_limit_active"]
+psu_arrangement_kind = ["/data/psu/arrangement_kind", "/metrics/psu/redundancy_state"]
+vrm_alert_bool = ["any_true:/data/vrms/*/alert", "/metrics/vrm/alert_active"]
+fan_fault_bool = ["any_true:/data/fans/*/fault", "/metrics/fans/fault_active"]
