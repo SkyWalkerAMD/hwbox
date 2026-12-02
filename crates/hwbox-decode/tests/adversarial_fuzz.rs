@@ -15,7 +15,7 @@ use hwbox_decode::classifier::{classify_incident, slice_tail_window, Classificat
 use hwbox_decode::cper::{
     cper_block_to_fault_events, format_uefi_guid, parse_bert_table_header, parse_cper_status_block,
     GUID_FIRMWARE_ERROR, GUID_IA32_X64_PROC, GUID_PCIE_ERROR, GUID_PLATFORM_MEMORY,
-    GUID_PLATFORM_MEMORY2, GUID_PROCESSOR_GENERIC, MAX_CPER_ENTRIES,
+    GUID_PLATFORM_MEMORY2, GUID_PLATFORM_MEMORY2_ALT, GUID_PROCESSOR_GENERIC, MAX_CPER_ENTRIES,
 };
 use hwbox_decode::cursor::{ByteCursor, DecodeError};
 use hwbox_decode::edac::{
@@ -26,6 +26,10 @@ use hwbox_decode::ipmi::{
     decode_sel_entry_response, decode_sel_info, decode_sel_record, decode_sel_time,
     ipmi_to_fault_events, walk_sel_chain, RestartCause, BMC_CLOCK_VALID_MIN_UNIX_S,
     MAX_SEL_ENTRIES,
+};
+use hwbox_decode::ipmi_sel::{
+    CODE_IPMI_SEL_OEM_RAW, IANA_ASUS, IANA_DELL, IANA_HPE, IANA_HPE_LEGACY, IANA_INTEL,
+    IANA_LENOVO, IANA_LENOVO_LEGACY, IANA_OPENBMC, IANA_SUPERMICRO,
 };
 use hwbox_decode::kmsg::{
     classify_kernel_log_line, extract_pcie_bdfs, parse_kernel_logs, parse_kmsg_line,
@@ -57,7 +61,7 @@ use hwbox_proto::ingest::{
     IngestFrameV1, FRAME_TYPE_TELEMETRY, MARKER_PREPARE_FOR_SHUTDOWN, MARKER_SERVICE_STOP,
     MARKER_SHUTDOWN_SIGNAL, MARKER_WATCH_START,
 };
-use hwbox_proto::report::{IncidentKind, RebootCategory, VerdictPriority};
+use hwbox_proto::report::{BmcClockInfo, IncidentKind, RebootCategory, VerdictPriority};
 
 /// Deterministic 64-bit xorshift PRNG (zero external fuzz dependencies).
 struct XorShift64 {
@@ -2014,4 +2018,245 @@ fn deterministic_1000_iterations_chipset_reset_registers_and_logs_never_panic() 
         boot_changed: true,
     });
     assert_eq!(gr_out.verdict.priority, VerdictPriority::P4);
+}
+
+fn fuzz_guid_bytes(guid: &str) -> [u8; 16] {
+    let parts: Vec<&str> = guid.split('-').collect();
+    let d1 = u32::from_str_radix(parts[0], 16).expect("d1");
+    let d2 = u16::from_str_radix(parts[1], 16).expect("d2");
+    let d3 = u16::from_str_radix(parts[2], 16).expect("d3");
+    let d4_hi = u16::from_str_radix(parts[3], 16).expect("d4_hi");
+    let d4_lo = u64::from_str_radix(parts[4], 16).expect("d4_lo");
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&d1.to_le_bytes());
+    out[4..6].copy_from_slice(&d2.to_le_bytes());
+    out[6..8].copy_from_slice(&d3.to_le_bytes());
+    out[8..10].copy_from_slice(&d4_hi.to_be_bytes());
+    let lo_be = d4_lo.to_be_bytes();
+    out[10..16].copy_from_slice(&lo_be[2..8]);
+    out
+}
+
+#[test]
+fn deterministic_2000_iterations_cper_sections_and_oem_sel_never_panic() {
+    let mut rng = XorShift64::new(0x0300_C9E4_0E35_5EED);
+    let cper_guids: [&str; 5] = [
+        GUID_IA32_X64_PROC,
+        GUID_PLATFORM_MEMORY,
+        GUID_PLATFORM_MEMORY2,
+        GUID_PLATFORM_MEMORY2_ALT,
+        GUID_PCIE_ERROR,
+    ];
+    let known_ianas: [u32; 9] = [
+        IANA_SUPERMICRO,
+        IANA_DELL,
+        IANA_HPE_LEGACY,
+        IANA_HPE,
+        IANA_INTEL,
+        IANA_LENOVO_LEGACY,
+        IANA_LENOVO,
+        IANA_ASUS,
+        IANA_OPENBMC,
+    ];
+    let iana_pool: [u32; 12] = [
+        IANA_SUPERMICRO,
+        IANA_DELL,
+        IANA_HPE_LEGACY,
+        IANA_HPE,
+        IANA_INTEL,
+        IANA_LENOVO_LEGACY,
+        IANA_LENOVO,
+        IANA_ASUS,
+        IANA_OPENBMC,
+        99_999,
+        0,
+        0x00FF_FFFF,
+    ];
+    let dimms = vec![SmbiosDimm {
+        handle: 0x001A,
+        device_locator: "DIMM_B2".to_string(),
+        bank_locator: "NODE 1".to_string(),
+        manufacturer: "SimVendor".to_string(),
+        serial: "SN-SIM-001A".to_string(),
+        part_number: "PN-SIM-DDR5".to_string(),
+        size_mb: 65_536,
+        speed_mts: Some(5600),
+        configured_speed_mts: Some(5600),
+    }];
+    let clock = BmcClockInfo {
+        bmc_present: true,
+        bmc_clock_valid: true,
+        host_sample_s: Some(1_700_300_000),
+        bmc_sample_s: Some(1_700_300_000),
+        delta_s: Some(0),
+    };
+
+    let mut unknown_oem_checked = 0usize;
+
+    for iter in 0..2_000usize {
+        // --- Part 1: Adversarial CPER status blocks (IA32/X64, Memory1, Memory2/Alt, PCIe) ---
+        let guid = cper_guids[iter % cper_guids.len()];
+        let payload_len = match iter % 8 {
+            0 => 0,
+            1 => 15,
+            2 => 63,
+            3 => 72,
+            4 => 80,
+            5 => 96,
+            6 => 208,
+            _ => (rng.next_u64() % 320) as usize,
+        };
+        let mut payload = vec![0u8; payload_len];
+        for b in &mut payload {
+            *b = (rng.next_u64() & 0xff) as u8;
+        }
+        // Inject explicit overflow/misaligned claims on IA32/X64 sections.
+        if guid == GUID_IA32_X64_PROC && payload.len() >= 8 {
+            let evil_val = match iter % 3 {
+                0 => u64::MAX, // max 63 err_info + max 63 ctx_info
+                1 => (1 << 0) | (1 << 1) | (1u64 << 2) | (63u64 << 8),
+                _ => rng.next_u64(),
+            };
+            payload[0..8].copy_from_slice(&evil_val.to_le_bytes());
+        }
+        if (guid == GUID_PLATFORM_MEMORY
+            || guid == GUID_PLATFORM_MEMORY2
+            || guid == GUID_PLATFORM_MEMORY2_ALT)
+            && payload.len() >= 96
+            && iter % 4 == 0
+        {
+            // Force SMBIOS handle 0x001A match occasionally.
+            payload[78..80].copy_from_slice(&0x001Au16.to_le_bytes());
+            payload[92..96].copy_from_slice(&0x001Au32.to_le_bytes());
+        }
+
+        let mut entry = Vec::with_capacity(72 + payload.len());
+        entry.extend_from_slice(&fuzz_guid_bytes(guid));
+        let sev = (rng.next_u64() % 5) as u32;
+        entry.extend_from_slice(&sev.to_le_bytes());
+        let rev: u16 = if iter % 3 == 0 { 0x0200 } else { 0x0300 };
+        entry.extend_from_slice(&rev.to_le_bytes());
+        entry.push((rng.next_u64() & 0xff) as u8);
+        entry.push((rng.next_u64() & 0xff) as u8);
+        let claimed_len: u32 = if iter % 17 == 0 {
+            u32::MAX
+        } else {
+            payload.len() as u32
+        };
+        entry.extend_from_slice(&claimed_len.to_le_bytes());
+        entry.extend_from_slice(&[0u8; 16]); // fru_id
+        entry.extend_from_slice(&[b'A'; 20]); // fru_text
+        if rev >= 0x0300 {
+            entry.extend_from_slice(&[0u8; 8]); // timestamp
+        }
+        entry.extend_from_slice(&payload);
+
+        let mut block_bytes = Vec::with_capacity(20 + entry.len());
+        let entry_cnt: u32 = if iter % 23 == 0 { 100 } else { 1 };
+        let block_status = 0x01 | (entry_cnt << 4);
+        block_bytes.extend_from_slice(&block_status.to_le_bytes());
+        block_bytes.extend_from_slice(&0u32.to_le_bytes());
+        block_bytes.extend_from_slice(&0u32.to_le_bytes());
+        let blk_data_len: u32 = if iter % 19 == 0 {
+            u32::MAX
+        } else {
+            entry.len() as u32
+        };
+        block_bytes.extend_from_slice(&blk_data_len.to_le_bytes());
+        block_bytes.extend_from_slice(&sev.to_le_bytes());
+        block_bytes.extend_from_slice(&entry);
+
+        // Also test truncated slices of the status block.
+        let slice_len = if iter % 11 == 0 {
+            (rng.next_u64() as usize) % block_bytes.len().max(1)
+        } else {
+            block_bytes.len()
+        };
+        if let Ok(parsed_block) = parse_cper_status_block(&block_bytes[..slice_len]) {
+            let evs = cper_block_to_fault_events(&parsed_block, "acpi_bert", &dimms);
+            for ev in &evs {
+                assert!(
+                    !ev.summary.bytes().any(|b| b < 0x20 || b == 0x7f),
+                    "control char leaked in CPER summary: {:?}",
+                    ev.summary
+                );
+            }
+            let out = classify_incident(&ClassificationInput {
+                kind: IncidentKind::BootCollect,
+                events: &evs,
+                blackbox_frames: &[],
+                prev_boot_id: Some("boot-cper-prev"),
+                current_boot_id: "boot-cper-curr",
+                boot_changed: true,
+            });
+            assert!(!out.verdict.summary.is_empty());
+        }
+
+        // --- Part 2: Adversarial 16B IPMI SEL records across 0x02, 0xC0..=0xDF, 0xE0..=0xFF ---
+        let mut raw_sel = [0u8; 16];
+        for b in &mut raw_sel {
+            *b = (rng.next_u64() & 0xff) as u8;
+        }
+        let rec_id = ((iter as u16) % 65_000).saturating_add(1);
+        raw_sel[0..2].copy_from_slice(&rec_id.to_le_bytes());
+
+        let rec_type: u8 = match iter % 3 {
+            0 => 0x02,
+            1 => 0xC0u8.wrapping_add((rng.next_u64() % 32) as u8), // 0xC0..=0xDF
+            _ => 0xE0u8.wrapping_add((rng.next_u64() % 32) as u8), // 0xE0..=0xFF
+        };
+        raw_sel[2] = rec_type;
+
+        let dev_iana_val = iana_pool[(rng.next_u64() as usize) % iana_pool.len()];
+        let dev_iana = (dev_iana_val != 0).then_some(dev_iana_val);
+        if (0xC0..=0xDF).contains(&rec_type) {
+            let rec_iana = iana_pool[(rng.next_u64() as usize) % iana_pool.len()];
+            raw_sel[7] = (rec_iana & 0xFF) as u8;
+            raw_sel[8] = ((rec_iana >> 8) & 0xFF) as u8;
+            raw_sel[9] = ((rec_iana >> 16) & 0xFF) as u8;
+        }
+
+        let sel_rec = decode_sel_record(&raw_sel, dev_iana).expect("16B SEL record decodes");
+        let is_oem_path = rec_type >= 0xC0 || (rec_type == 0x02 && raw_sel[10] >= 0xC0);
+        let is_known_iana = sel_rec
+            .iana_mfg_id
+            .is_some_and(|id| known_ianas.contains(&id));
+
+        let evs = ipmi_to_fault_events(None, None, std::slice::from_ref(&sel_rec), &clock, None);
+        let out = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &evs,
+            blackbox_frames: &[],
+            prev_boot_id: Some("boot-sel-prev"),
+            current_boot_id: "boot-sel-curr",
+            boot_changed: true,
+        });
+        assert!(!out.verdict.summary.is_empty());
+
+        // Strict invariant: EVERY unknown-IANA OEM record emits strictly IPMI_SEL_OEM_RAW + Info
+        // and NEVER escalates to P1/P2/P3!
+        if is_oem_path && !is_known_iana {
+            unknown_oem_checked += 1;
+            assert_eq!(
+                sel_rec.code, CODE_IPMI_SEL_OEM_RAW,
+                "unknown IANA OEM record must emit IPMI_SEL_OEM_RAW (iter {iter}, iana={:?}, type=0x{rec_type:02x})",
+                sel_rec.iana_mfg_id
+            );
+            assert_eq!(
+                sel_rec.severity,
+                Severity::Info,
+                "unknown IANA OEM record must have Severity::Info (iter {iter})"
+            );
+            assert_eq!(
+                out.verdict.priority,
+                VerdictPriority::P4,
+                "unknown IANA OEM record must NEVER escalate above P4 (iter {iter})"
+            );
+        }
+    }
+
+    assert!(
+        unknown_oem_checked >= 200,
+        "expected substantial unknown-IANA OEM fuzz coverage, checked {unknown_oem_checked}"
+    );
 }

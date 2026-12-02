@@ -331,7 +331,10 @@ fn redact_report_json_with_ctx(root: &mut Value, ctx: &RedactionContext) {
 }
 
 fn is_serial_key(key_lower: &str) -> bool {
-    key_lower == "serial" || key_lower == "serial_number" || key_lower.ends_with("_serial")
+    key_lower == "serial"
+        || key_lower == "serial_number"
+        || key_lower.ends_with("_serial")
+        || key_lower.ends_with("_serial_number")
 }
 
 fn collect_serials_from_json(value: &Value, out: &mut BTreeSet<String>) {
@@ -364,7 +367,7 @@ fn redact_json_recursive(value: &mut Value, ctx: &RedactionContext) {
         Value::Object(map) => {
             for (k, v) in map.iter_mut() {
                 let lower = k.to_ascii_lowercase();
-                if is_serial_key(&lower) || lower == "hostname" {
+                if (is_serial_key(&lower) && !v.is_null()) || lower == "hostname" {
                     *v = Value::String("REDACTED".to_string());
                 } else {
                     redact_json_recursive(v, ctx);

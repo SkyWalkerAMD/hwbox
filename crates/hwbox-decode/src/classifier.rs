@@ -441,6 +441,7 @@ fn classify_runtime_fault(
 fn match_p1_event(ev: &FaultEvent, upper_code: &str) -> Option<RebootCategory> {
     if upper_code == "WATCHDOG_OVERHEAT"
         || upper_code == "CHIPSET_THERMAL_TRIP"
+        || upper_code == "IPMI_SEL_OEM_THERMAL_TRIP"
         || upper_code.contains("THERMTRIP")
         || upper_code.contains("THERMAL_TRIP")
         || upper_code == "IPMI_SEL_TEMP_UNR"
@@ -450,7 +451,8 @@ fn match_p1_event(ev: &FaultEvent, upper_code: &str) -> Option<RebootCategory> {
         return Some(RebootCategory::ThermalTrip);
     }
 
-    if upper_code.contains("VRM_FAULT")
+    if upper_code == "IPMI_SEL_OEM_VRM_FAULT"
+        || upper_code.contains("VRM_FAULT")
         || upper_code.contains("VRM_ALERT")
         || upper_code.contains("VRM_PROTECTION")
         || upper_code.contains("VRM_OCP")
@@ -465,7 +467,8 @@ fn match_p1_event(ev: &FaultEvent, upper_code: &str) -> Option<RebootCategory> {
         return Some(RebootCategory::VrmProtection);
     }
 
-    if upper_code.contains("POWER_OVERLOAD")
+    if upper_code == "IPMI_SEL_OEM_PSU_FAIL"
+        || upper_code.contains("POWER_OVERLOAD")
         || upper_code.contains("POWER_FAULT")
         || upper_code.contains("PSU_FAILURE")
         || upper_code.contains("PSU_FAULT")
@@ -479,6 +482,7 @@ fn match_p1_event(ev: &FaultEvent, upper_code: &str) -> Option<RebootCategory> {
         || upper_code == "WATCHDOG_POWEROVER"
         || upper_code == "CHIPSET_PWR_FLR"
         || upper_code == "CHIPSET_PWR_GOOD_FAIL"
+        || upper_code == "IPMI_SEL_OEM_AC_LOST"
         || upper_code == "IPMI_SEL_PSU_INPUT_OUT_OF_RANGE"
         || upper_code == "IPMI_RESTART_AUTO_ALWAYS_RESTORE"
         || upper_code == "IPMI_RESTART_AUTO_RESTORE_PREVIOUS"
@@ -504,6 +508,8 @@ fn match_p2_event(ev: &FaultEvent, upper_code: &str) -> Option<RebootCategory> {
     if upper_code == "EDAC_MEM_UE"
         || upper_code == "EDAC_UE_EXISTING"
         || upper_code == "CPER_MEM_UE"
+        || upper_code == "CPER_MEMORY_UNCORRECTED"
+        || upper_code == "IPMI_SEL_OEM_MEM_UE"
         || upper_code == "KMSG_EDAC_UE"
         || upper_code == "KMSG_HWPOISON"
         || upper_code == "IPMI_SEL_MEM_PARITY"
@@ -516,6 +522,8 @@ fn match_p2_event(ev: &FaultEvent, upper_code: &str) -> Option<RebootCategory> {
 
     if upper_code == "PCIE_AER_FATAL"
         || upper_code == "CPER_PCIE_FATAL"
+        || upper_code == "CPER_PCIE_NONFATAL"
+        || upper_code == "IPMI_SEL_OEM_PCIE_FATAL"
         || upper_code == "KMSG_PCIE_AER_FATAL"
         || upper_code == "KMSG_PCIE_DPC"
         || upper_code == "IPMI_SEL_PCI_SERR"
@@ -525,6 +533,8 @@ fn match_p2_event(ev: &FaultEvent, upper_code: &str) -> Option<RebootCategory> {
     }
 
     if upper_code == "CPER_IA32_MCA_FATAL"
+        || upper_code == "CPER_IA32_X64_UNCORRECTED"
+        || upper_code == "IPMI_SEL_OEM_CPU_IERR"
         || upper_code == "KMSG_MCE_FATAL"
         || upper_code == "IPMI_SEL_PROC_MCE"
         || upper_code == "IPMI_SEL_BUS_FATAL_ERR"
@@ -533,7 +543,10 @@ fn match_p2_event(ev: &FaultEvent, upper_code: &str) -> Option<RebootCategory> {
         || upper_code.contains("CATERR")
         || upper_code.contains("IERR")
         || upper_code.contains("MCERR")
-        || (ev.subsystem == Subsystem::AcpiCper && ev.severity == Severity::Fatal)
+        || (ev.subsystem == Subsystem::AcpiCper
+            && ev.severity == Severity::Fatal
+            && !upper_code.contains("CORRECTED")
+            && !upper_code.ends_with("_CE"))
         || (ev.subsystem == Subsystem::CpuMca && ev.severity == Severity::Fatal)
     {
         return Some(RebootCategory::HwMceFatal);
@@ -554,6 +567,7 @@ fn match_p3_event(ev: &FaultEvent, upper_code: &str) -> Option<RebootCategory> {
 
     if upper_code == "WATCHDOG_CARDRESET"
         || upper_code == "CHIPSET_WATCHDOG_RESET"
+        || upper_code == "IPMI_SEL_OEM_WATCHDOG_ASR"
         || upper_code == "IPMI_RESTART_WATCHDOG"
         || upper_code.starts_with("IPMI_SEL_WATCHDOG")
         || (ev.subsystem == Subsystem::BmcIpmi && upper_code.contains("WATCHDOG"))
@@ -2275,5 +2289,137 @@ mod tests {
         let out_two_src = run_single(&[wd_sysfs_ev, wdt_events[0].clone()]);
         assert_eq!(out_two_src.verdict.priority, VerdictPriority::P3);
         assert_eq!(out_two_src.verdict.confidence, Confidence::High);
+    }
+
+    #[test]
+    fn cper_and_oem_sel_codes_route_to_p1_p2_p3_and_raw_or_corrected_stay_p4() {
+        let run_event = |subsystem: Subsystem, sev: Severity, code: &str| {
+            let ev = FaultEvent::new(format!("ev-{code}"), subsystem, sev, code, code);
+            classify_incident(&ClassificationInput {
+                kind: IncidentKind::BootCollect,
+                events: &[ev],
+                blackbox_frames: &[],
+                prev_boot_id: Some("boot-1"),
+                current_boot_id: "boot-2",
+                boot_changed: true,
+            })
+        };
+
+        // P1 OEM SEL codes
+        for (code, expected_cat) in [
+            ("IPMI_SEL_OEM_THERMAL_TRIP", RebootCategory::ThermalTrip),
+            ("IPMI_SEL_OEM_VRM_FAULT", RebootCategory::VrmProtection),
+            ("IPMI_SEL_OEM_PSU_FAIL", RebootCategory::PsuFailure),
+            ("IPMI_SEL_OEM_AC_LOST", RebootCategory::PowerLoss),
+        ] {
+            let out = run_event(Subsystem::BmcIpmi, Severity::Fatal, code);
+            assert_eq!(out.verdict.priority, VerdictPriority::P1, "code={code}");
+            assert_eq!(out.verdict.category, expected_cat, "code={code}");
+        }
+
+        // P2 CPER + OEM SEL codes
+        for (subsystem, sev, code, expected_cat) in [
+            (
+                Subsystem::AcpiCper,
+                Severity::Fatal,
+                "CPER_MEM_UE",
+                RebootCategory::MemoryEccUe,
+            ),
+            (
+                Subsystem::AcpiCper,
+                Severity::Fatal,
+                "CPER_MEMORY_UNCORRECTED",
+                RebootCategory::MemoryEccUe,
+            ),
+            (
+                Subsystem::BmcIpmi,
+                Severity::Fatal,
+                "IPMI_SEL_OEM_MEM_UE",
+                RebootCategory::MemoryEccUe,
+            ),
+            (
+                Subsystem::AcpiCper,
+                Severity::Fatal,
+                "CPER_PCIE_FATAL",
+                RebootCategory::PcieFatal,
+            ),
+            (
+                Subsystem::AcpiCper,
+                Severity::Error,
+                "CPER_PCIE_NONFATAL",
+                RebootCategory::PcieFatal,
+            ),
+            (
+                Subsystem::BmcIpmi,
+                Severity::Fatal,
+                "IPMI_SEL_OEM_PCIE_FATAL",
+                RebootCategory::PcieFatal,
+            ),
+            (
+                Subsystem::AcpiCper,
+                Severity::Fatal,
+                "CPER_IA32_MCA_FATAL",
+                RebootCategory::HwMceFatal,
+            ),
+            (
+                Subsystem::AcpiCper,
+                Severity::Fatal,
+                "CPER_IA32_X64_UNCORRECTED",
+                RebootCategory::HwMceFatal,
+            ),
+            (
+                Subsystem::BmcIpmi,
+                Severity::Fatal,
+                "IPMI_SEL_OEM_CPU_IERR",
+                RebootCategory::HwMceFatal,
+            ),
+        ] {
+            let out = run_event(subsystem, sev, code);
+            assert_eq!(out.verdict.priority, VerdictPriority::P2, "code={code}");
+            assert_eq!(out.verdict.category, expected_cat, "code={code}");
+        }
+
+        // P3 OEM SEL ASR Watchdog
+        let out_asr = run_event(
+            Subsystem::BmcIpmi,
+            Severity::Fatal,
+            "IPMI_SEL_OEM_WATCHDOG_ASR",
+        );
+        assert_eq!(out_asr.verdict.priority, VerdictPriority::P3);
+        assert_eq!(out_asr.verdict.category, RebootCategory::WatchdogTimeout);
+
+        // Corrected CPER, OEM CE, and IPMI_SEL_OEM_RAW must NEVER trigger P0/P1/P2/P3!
+        for (subsystem, sev, code) in [
+            (Subsystem::AcpiCper, Severity::Warning, "CPER_MEM_CE"),
+            (
+                Subsystem::AcpiCper,
+                Severity::Warning,
+                "CPER_MEMORY_CORRECTED",
+            ),
+            (
+                Subsystem::AcpiCper,
+                Severity::Warning,
+                "CPER_IA32_X64_CORRECTED",
+            ),
+            (
+                Subsystem::AcpiCper,
+                Severity::Warning,
+                "CPER_PCIE_CORRECTED",
+            ),
+            (Subsystem::BmcIpmi, Severity::Warning, "IPMI_SEL_OEM_MEM_CE"),
+            (Subsystem::BmcIpmi, Severity::Info, "IPMI_SEL_OEM_RAW"),
+        ] {
+            let out = run_event(subsystem, sev, code);
+            assert_eq!(
+                out.verdict.priority,
+                VerdictPriority::P4,
+                "non-fault code={code} must stay P4"
+            );
+            assert_eq!(
+                out.verdict.category,
+                RebootCategory::SilentHardReset,
+                "non-fault code={code}"
+            );
+        }
     }
 }

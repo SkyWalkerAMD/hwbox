@@ -4,7 +4,7 @@
 **只读型 Linux 硬件故障黑匣子与重启根因分析工具**
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Version: 0.2.0](https://img.shields.io/badge/Version-0.2.0-green.svg)](CHANGELOG.md)
+[![Version: 0.3.0](https://img.shields.io/badge/Version-0.3.0-green.svg)](CHANGELOG.md)
 
 ---
 
@@ -16,7 +16,7 @@
 2. **Continuous low-overhead blackbox watcher (`hwbox watch`)**: Records 256-byte CRC32-protected `hwbox-ingest-v1` telemetry frames into a fixed-size pre-allocated ring buffer (`/var/lib/hwbox/blackbox.ring`), optionally mirrors frames via non-blocking UDP to an off-box receiver, monitors `/dev/kmsg`, EDAC CE storms, PCIe AER bursts, and NVMe faults, and freezes immutable runtime incident reports when severe faults occur.
 3. **Deterministic P0-P4 Root-Cause Classification**: Correlates multi-subsystem evidence across PCIe BDFs, SMBIOS handles, DIMM locators, and calibrated Host-BMC timestamps to separate graceful reboots, PSU/VRM/thermal trips, hardware MCE/ECC/PCIe fatal faults, kernel panics, and silent hard resets.
 
-`hwbox` 是一款面向 Linux 生产服务器与高频/超频工作站的厂商中立、单文件只读硬件故障取证与重启根因分析工具（Rust 编写，支持静态 musl 单文件部署，兼容 CentOS 7.9+、Rocky Linux 8/9 及 Ubuntu 20.04+）。通过启动早期取证、常驻低开销 256 字节定长黑匣子环形缓冲（含可选异机 UDP 镜像）以及 P0–P4 根因分级分类器，帮助运维与硬件工程师在无损、不破坏固件状态的前提下快速定位异常重启与硬件故障。
+`hwbox` 是一款面向 Linux 生产服务器与高频/超频工作站的厂商中立、单文件只读硬件故障取证与重启根因分析工具（Rust 编写，支持静态 musl 单文件部署与跨发行版 RPM/DEB 包，CI 容器矩阵覆盖 CentOS 7.9、Rocky Linux 8/9/10、Debian 12、Ubuntu 22.04/24.04/26.04）。通过启动早期取证（含深度 UEFI 2.10 CPER 解析与多厂商服务器主板 OEM SEL 字典）、常驻低开销 256 字节定长黑匣子环形缓冲（含可选 HMAC-SHA256 认证异机 UDP 镜像）以及 P0–P4 根因分级分类器，帮助运维与硬件工程师在无损、不破坏固件状态的前提下快速定位异常重启与硬件故障。
 
 ---
 
@@ -68,10 +68,17 @@ Every `boot_collect` report is evaluated deterministically from `P0` through `P4
 # Native build & test
 cargo test --workspace
 
-# Static Linux musl release binary (runs on CentOS 7.9+ / Rocky 8-9 / Ubuntu 20.04+)
+# Static Linux musl release binary (verified in CI across CentOS 7.9, Rocky 8/9/10, Debian 12, Ubuntu 22.04/24.04/26.04)
 rustup target add x86_64-unknown-linux-musl
 cargo build --release --locked --target x86_64-unknown-linux-musl -p hwbox-cli
 ```
+
+### Cross-Distro Package Compatibility & Smoke Matrix (v0.3.0+)
+
+Official `.rpm` (XZ payload `w2.xzdio`, `AutoReqProv: no`, container-safe scriptlets) and `.deb` (`-Zxz` compression) packages are built from the static musl binary and smoke-tested on every CI run via [`tests/distro_smoke.sh`](tests/distro_smoke.sh) across **8 Linux distributions**:
+
+- **RPM**: CentOS 7.9, Rocky Linux 8, Rocky Linux 9, Rocky Linux 10
+- **DEB**: Debian 12, Ubuntu 22.04, Ubuntu 24.04, Ubuntu 26.04
 
 ### Verify Host Readiness & Test Drop-in Providers
 

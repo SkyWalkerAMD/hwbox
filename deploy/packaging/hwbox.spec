@@ -1,5 +1,5 @@
 Name:           hwbox
-Version:        0.2.0
+Version:        0.3.0
 Release:        1%{?dist}
 Summary:        Read-only Linux hardware fault blackbox and reboot root-cause analyzer
 
@@ -7,9 +7,13 @@ License:        Apache-2.0
 URL:            https://github.com/SkyWalkerAMD/hwbox
 Source0:        %{name}-%{version}.tar.gz
 
-Requires(post): systemd
-Requires(preun): systemd
-Requires(postun): systemd
+# Cross-distro payload compatibility (CentOS 7.9 rpm 4.11 through Rocky 10).
+%define _binary_payload w2.xzdio
+%define _source_payload w2.xzdio
+
+# Static musl ELF64 binary has zero shared library dependencies.
+AutoReqProv:    no
+Requires:       /bin/sh
 
 # Prebuilt static musl binaries have no debuginfo sections.
 %global debug_package %{nil}
@@ -46,19 +50,19 @@ install -d -m 0750 %{buildroot}%{_sharedstatedir}/hwbox/receiver
 install -d -m 0755 %{buildroot}%{_sysconfdir}/hwbox/providers.d
 
 %post
-if command -v systemctl >/dev/null 2>&1; then
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     systemctl daemon-reload >/dev/null 2>&1 || :
 fi
 
 %preun
-if [ "$1" -eq 0 ] && command -v systemctl >/dev/null 2>&1; then
+if [ "$1" -eq 0 ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     systemctl --no-reload disable --now hwbox-watch.service >/dev/null 2>&1 || :
     systemctl --no-reload disable --now hwbox-receiver.service >/dev/null 2>&1 || :
     systemctl --no-reload disable hwbox-collect.service >/dev/null 2>&1 || :
 fi
 
 %postun
-if command -v systemctl >/dev/null 2>&1; then
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     systemctl daemon-reload >/dev/null 2>&1 || :
 fi
 
@@ -77,6 +81,17 @@ fi
 %dir %attr(0750, root, root) %{_sharedstatedir}/hwbox/receiver
 
 %changelog
+* Thu Dec 03 2026 hwbox Maintainers <maintainers@example.invalid> - 0.3.0-1
+- Add UEFI 2.10 deep CPER decoding for IA32/X64 Processor (Cache/TLB/Bus/MS
+  Check, CPUID signature, bounded Context Info), Platform Memory 1/2 (all 16
+  memory error types + SMBIOS Type 17 DIMM correlation), and PCIe Error
+  (packed BDF + full 96-byte AER bit decoding).
+- Add read-only server motherboard OEM IPMI SEL dictionary across 7 IANA PEN
+  vendors (Supermicro, Dell, HPE, Intel, Lenovo, ASUSTeK, OpenBMC) with
+  IPMI_SEL_OEM_RAW zero-false-positive fallback and P1/P2/P3 classifier linkage.
+- Harden cross-distro RPM packaging (w2.xzdio payload, AutoReqProv: no,
+  container-safe systemd scriptlets) and add 8-distro CI smoke matrix.
+
 * Wed Dec 02 2026 hwbox Maintainers <maintainers@example.invalid> - 0.2.0-1
 - Add 364-byte authenticated remote UDP blackbox mirroring (HwboxUdpPacketV1,
   HMAC-SHA256, hwbox receiver, [remote_udp] forwarding, hwbox-receiver.service)

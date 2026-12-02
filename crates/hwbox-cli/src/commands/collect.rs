@@ -518,11 +518,37 @@ fn collect_acpi_bert(
                 Ok(block) => {
                     let evs = cper_block_to_fault_events(&block, "acpi_bert", dimms);
                     let count = evs.len();
+                    let mut matched_dimms: Vec<String> = Vec::new();
+                    for ev in &evs {
+                        if let Some(dimm_val) =
+                            ev.details.get("smbios_dimm").filter(|v| !v.is_null())
+                        {
+                            let loc = ev
+                                .details
+                                .get("dimm_locator")
+                                .and_then(|v| v.as_str())
+                                .or_else(|| dimm_val.get("device_locator").and_then(|v| v.as_str()))
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("unknown");
+                            if !matched_dimms.iter().any(|existing| existing == loc) {
+                                matched_dimms.push(loc.to_string());
+                            }
+                        }
+                    }
+                    let detail = if matched_dimms.is_empty() {
+                        format!("{hdr_detail}, decoded {count} events")
+                    } else {
+                        format!(
+                            "{hdr_detail}, decoded {count} events ({} SMBIOS DIMM match(es): {})",
+                            matched_dimms.len(),
+                            matched_dimms.join(", ")
+                        )
+                    };
                     events.extend(evs);
                     status.push(CollectorStatus {
                         name: "acpi_bert".to_string(),
                         status: CollectorState::Ok,
-                        detail: Some(format!("{hdr_detail}, decoded {count} events")),
+                        detail: Some(detail),
                     });
                 }
                 Err(e) => {
@@ -2169,5 +2195,177 @@ mod tests {
         let detail = status[0].detail.as_deref().unwrap_or("");
         assert!(detail.contains("permission_denied"));
         assert!(detail.contains("root"));
+    }
+
+    #[test]
+    fn collect_bert_memory_error_correlates_smbios_type17_dimm() {
+        use hwbox_decode::cper::GUID_PLATFORM_MEMORY;
+        use hwbox_proto::fault::CorrelationKey;
+
+        fn guid_mixed_endian(guid: &str) -> [u8; 16] {
+            let parts: Vec<&str> = guid.split('-').collect();
+            assert_eq!(parts.len(), 5);
+            let d1 = u32::from_str_radix(parts[0], 16).expect("d1");
+            let d2 = u16::from_str_radix(parts[1], 16).expect("d2");
+            let d3 = u16::from_str_radix(parts[2], 16).expect("d3");
+            let d4_hi = u16::from_str_radix(parts[3], 16).expect("d4_hi");
+            let d4_lo = u64::from_str_radix(parts[4], 16).expect("d4_lo");
+            let mut out = [0u8; 16];
+            out[0..4].copy_from_slice(&d1.to_le_bytes());
+            out[4..6].copy_from_slice(&d2.to_le_bytes());
+            out[6..8].copy_from_slice(&d3.to_le_bytes());
+            out[8..10].copy_from_slice(&d4_hi.to_be_bytes());
+            let lo_be = d4_lo.to_be_bytes();
+            out[10..16].copy_from_slice(&lo_be[2..8]);
+            out
+        }
+
+        let base = temp_dir("bert-smbios-dimm");
+        let sysfs_root = base.join("sysroot");
+        let state_dir = base.join("state");
+        let run_dir = base.join("run");
+        fs::create_dir_all(&sysfs_root).expect("mkdir sysroot");
+
+        write_fixture(
+            &sysfs_root,
+            "proc/sys/kernel/random/boot_id",
+            b"77777777-8888-9999-aaaa-bbbbbbbbbbbb\n",
+        );
+        write_fixture(&sysfs_root, "proc/sys/kernel/hostname", b"node-sim-01\n");
+        write_fixture(&sysfs_root, "proc/sys/kernel/osrelease", b"6.8.0-sim\n");
+
+        // Build SMBIOS Type 17 Memory Device (handle = 0x001A, DIMM_B2, SN-SIM-001A)
+        let mut dmi = vec![0u8; 34];
+        dmi[0] = 17; // Type 17 Memory Device
+        dmi[1] = 34; // Formatted length
+        dmi[2..4].copy_from_slice(&0x001Au16.to_le_bytes());
+        dmi[12..14].copy_from_slice(&0x7FFFu16.to_le_bytes());
+        dmi[16] = 1; // device_locator
+        dmi[17] = 2; // bank_locator
+        dmi[21..23].copy_from_slice(&4800u16.to_le_bytes());
+        dmi[23] = 3; // manufacturer
+        dmi[24] = 4; // serial
+        dmi[26] = 5; // part_number
+        dmi[28..32].copy_from_slice(&65536u32.to_le_bytes());
+        dmi[32..34].copy_from_slice(&4800u16.to_le_bytes());
+        for s in [
+            "DIMM_B2",
+            "NODE 0 CHANNEL B",
+            "SimRAM",
+            "SN-SIM-001A",
+            "SIM-DDR5-64G",
+        ] {
+            dmi.extend_from_slice(s.as_bytes());
+            dmi.push(0);
+        }
+        dmi.push(0);
+        // SMBIOS Type 127 End-of-Table
+        dmi.extend_from_slice(&[127, 4, 0xFE, 0x00, 0x00, 0x00]);
+        write_fixture(&sysfs_root, "sys/firmware/dmi/tables/DMI", &dmi);
+
+        // Build UEFI 2.10 Table N.30 Platform Memory Error section (80B) with module_handle=0x001A
+        let mut mem_payload = vec![0u8; 80];
+        let val_bits: u64 = (1 << 0) | (1 << 1) | (1 << 3) | (1 << 14) | (1 << 16) | (1 << 17);
+        mem_payload[0..8].copy_from_slice(&val_bits.to_le_bytes());
+        mem_payload[8..16].copy_from_slice(&0x0000_0400u64.to_le_bytes());
+        mem_payload[16..24].copy_from_slice(&0x0000_0002_4680_0000u64.to_le_bytes());
+        mem_payload[32..34].copy_from_slice(&0u16.to_le_bytes());
+        mem_payload[72] = 3; // Multi-bit ECC (UE)
+        mem_payload[76..78].copy_from_slice(&0x0001u16.to_le_bytes());
+        mem_payload[78..80].copy_from_slice(&0x001Au16.to_le_bytes());
+
+        let mut entry = Vec::with_capacity(72 + mem_payload.len());
+        entry.extend_from_slice(&guid_mixed_endian(GUID_PLATFORM_MEMORY));
+        entry.extend_from_slice(&1u32.to_le_bytes()); // Fatal
+        entry.extend_from_slice(&0x0300u16.to_le_bytes()); // Rev 3 (72B header)
+        entry.push(0x02); // fru_text valid
+        entry.push(0x01); // primary flag
+        entry.extend_from_slice(&(mem_payload.len() as u32).to_le_bytes());
+        entry.extend_from_slice(&[0u8; 16]); // fru_id
+        let mut fru_text = [0u8; 20];
+        fru_text[..7].copy_from_slice(b"DIMM_B2");
+        entry.extend_from_slice(&fru_text);
+        entry.extend_from_slice(&[0x00, 0x00, 0x08, 0x00, 0x03, 0x12, 0x26, 0x20]);
+        entry.extend_from_slice(&mem_payload);
+
+        let mut bert_data = Vec::with_capacity(20 + entry.len());
+        let block_status: u32 = 0x01 | (1 << 4); // Uncorrectable + 1 entry
+        bert_data.extend_from_slice(&block_status.to_le_bytes());
+        bert_data.extend_from_slice(&0u32.to_le_bytes());
+        bert_data.extend_from_slice(&0u32.to_le_bytes());
+        bert_data.extend_from_slice(&(entry.len() as u32).to_le_bytes());
+        bert_data.extend_from_slice(&1u32.to_le_bytes());
+        bert_data.extend_from_slice(&entry);
+
+        let mut bert_hdr = vec![0u8; 48];
+        bert_hdr[0..4].copy_from_slice(b"BERT");
+        bert_hdr[4..8].copy_from_slice(&48u32.to_le_bytes());
+        bert_hdr[36..40].copy_from_slice(&(bert_data.len() as u32).to_le_bytes());
+        bert_hdr[40..48].copy_from_slice(&0x0000_0000_7F00_0000u64.to_le_bytes());
+        let sum = bert_hdr.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+        bert_hdr[9] = 0u8.wrapping_sub(sum);
+
+        write_fixture(&sysfs_root, "sys/firmware/acpi/tables/BERT", &bert_hdr);
+        write_fixture(
+            &sysfs_root,
+            "sys/firmware/acpi/tables/data/BERT",
+            &bert_data,
+        );
+
+        let cfg = HwboxConfig {
+            state_dir,
+            run_dir,
+            providers_dirs: Vec::new(),
+            enable_turbostat: false,
+            enable_sensors: false,
+            ..HwboxConfig::default()
+        };
+        let sysfs = RealSysfs::with_root(&sysfs_root);
+        let clock: Arc<dyn Clock> = Arc::new(MockClock::from_secs(1_700_000_000, 100));
+
+        let CollectOutcome::Saved { report, .. } =
+            run_collect_with(&cfg, &sysfs, clock, false).expect("collect BERT+SMBIOS")
+        else {
+            panic!("expected Saved outcome");
+        };
+
+        assert_eq!(report.verdict.priority, VerdictPriority::P2);
+        assert_eq!(report.verdict.category, RebootCategory::MemoryEccUe);
+
+        let mem_ev = report
+            .events
+            .iter()
+            .find(|e| e.code == "CPER_MEM_UE")
+            .expect("expected CPER_MEM_UE event");
+        assert_eq!(mem_ev.details["module_handle"], 0x001A);
+        assert_eq!(mem_ev.details["dimm_locator"], "DIMM_B2");
+        assert_eq!(mem_ev.details["serial_number"], "SN-SIM-001A");
+        assert_eq!(mem_ev.details["smbios_dimm"]["handle"], 0x001A);
+        assert_eq!(mem_ev.details["smbios_dimm"]["device_locator"], "DIMM_B2");
+        assert_eq!(mem_ev.details["smbios_dimm"]["serial"], "SN-SIM-001A");
+        assert!(mem_ev
+            .correlation_keys
+            .contains(&CorrelationKey::SmbiosHandle(0x001A)));
+        assert!(mem_ev
+            .correlation_keys
+            .contains(&CorrelationKey::DimmLocator("DIMM_B2".to_string())));
+
+        let bert_status = report
+            .collectors_status
+            .iter()
+            .find(|c| c.name == "acpi_bert")
+            .expect("acpi_bert status");
+        assert_eq!(bert_status.status, CollectorState::Ok);
+        assert!(
+            bert_status
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("DIMM_B2"),
+            "acpi_bert detail should include matched DIMM locator: {:?}",
+            bert_status.detail
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

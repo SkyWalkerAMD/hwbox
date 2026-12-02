@@ -306,6 +306,27 @@ def check_unsafe_boundaries(errors: list[str]) -> None:
                     f"[unsafe] missing uncommented #![forbid(unsafe_code)] in integration test {rel.as_posix()}"
                 )
 
+    # 1c. Rust example crate roots under examples/*.rs must declare uncommented
+    #     #![forbid(unsafe_code)] and contain zero unsafe tokens.
+    examples_dir = REPO_ROOT / "examples"
+    if examples_dir.exists():
+        for rs_file in sorted(examples_dir.glob("*.rs")):
+            rel = rs_file.relative_to(REPO_ROOT)
+            raw = rs_file.read_text(encoding="utf-8")
+            if not has_uncommented_forbid_unsafe(raw):
+                errors.append(
+                    f"[unsafe] missing uncommented #![forbid(unsafe_code)] in example {rel.as_posix()}"
+                )
+            stripped = strip_rust_comments_and_strings(raw, keep_strings=False)
+            stripped = FORBID_UNSAFE_ATTR_RE.sub(
+                lambda m: " " * len(m.group(0)), stripped
+            )
+            for line_no, line in enumerate(stripped.splitlines(), start=1):
+                if re.search(r"\bunsafe\b", line):
+                    errors.append(
+                        f"[unsafe] forbidden unsafe token in example {rel.as_posix()}:{line_no}"
+                    )
+
     # 2. Zero unsafe tokens in src/ and tests/ of the 3 safe crates.
     for crate_dir in FORBID_UNSAFE_CRATE_DIRS:
         full_dir = REPO_ROOT / crate_dir
@@ -444,6 +465,109 @@ def check_encodings_and_release_ps1(errors: list[str]) -> None:
                 break
 
 
+def check_packaging_compat_and_ci_matrix(errors: list[str]) -> None:
+    # 1. RPM spec cross-distro payload & container compatibility (guards M12).
+    spec_path = REPO_ROOT / "deploy/packaging/hwbox.spec"
+    if not spec_path.exists():
+        errors.append("[packaging] missing deploy/packaging/hwbox.spec")
+    else:
+        spec_text = spec_path.read_text(encoding="utf-8")
+        uncommented_spec = "\n".join(
+            line for line in spec_text.splitlines() if not line.lstrip().startswith("#")
+        )
+        if not re.search(
+            r"(?m)^\s*%define\s+_binary_payload\s+(?:w2\.xzdio|w9\.gzdio)\b",
+            uncommented_spec,
+        ):
+            errors.append(
+                "[packaging] deploy/packaging/hwbox.spec must define "
+                "`%define _binary_payload w2.xzdio` (or w9.gzdio) for CentOS 7 compatibility"
+            )
+        if re.search(
+            r"(?im)^\s*%define\s+_(?:binary|source)_payload\s+\S*zstd",
+            uncommented_spec,
+        ):
+            errors.append(
+                "[packaging] deploy/packaging/hwbox.spec must never use zstd RPM payload"
+            )
+        if not re.search(r"(?m)^\s*AutoReqProv:\s*no\b", uncommented_spec):
+            errors.append(
+                "[packaging] deploy/packaging/hwbox.spec must set `AutoReqProv: no` for static musl binary"
+            )
+        if re.search(r"(?m)^\s*Requires(?:\([^)]*\))?:\s*systemd\b", uncommented_spec):
+            errors.append(
+                "[packaging] deploy/packaging/hwbox.spec must not declare hard `Requires(...): systemd`"
+            )
+
+    # 2. Debian rules xz compression flag for dpkg compatibility (guards M13).
+    rules_path = REPO_ROOT / "deploy/packaging/debian/rules"
+    if not rules_path.exists():
+        errors.append("[packaging] missing deploy/packaging/debian/rules")
+    else:
+        rules_text = rules_path.read_text(encoding="utf-8")
+        if not re.search(
+            r"(?m)^override_dh_builddeb:\s*\n\t[^\n]*\bdh_builddeb\b[^\n]*-Zxz\b",
+            rules_text,
+        ):
+            errors.append(
+                "[packaging] deploy/packaging/debian/rules must define `override_dh_builddeb:` "
+                "with TAB-indented `dh_builddeb -- -Zxz`"
+            )
+
+    # 3. Cross-distro smoke test script safety & coverage.
+    smoke_path = REPO_ROOT / "tests/distro_smoke.sh"
+    if not smoke_path.exists():
+        errors.append("[packaging] missing tests/distro_smoke.sh")
+    else:
+        smoke_text = smoke_path.read_text(encoding="utf-8")
+        if not smoke_text.startswith("#!"):
+            errors.append("[packaging] tests/distro_smoke.sh must begin with a #! shebang")
+        if "hwbox-receiver.service" not in smoke_text:
+            errors.append(
+                "[packaging] tests/distro_smoke.sh must verify hwbox-receiver.service"
+            )
+        unguarded_rm_root = re.compile(
+            r"(?m)(?:^|[;&|]\s*)rm\s+-[A-Za-z]*(?:r[A-Za-z]*f|f[A-Za-z]*r)[A-Za-z]*\s+/(?:\s|\*|$|;|\"|')"
+        )
+        for line_no, line in enumerate(smoke_text.splitlines(), start=1):
+            if line.lstrip().startswith("#"):
+                continue
+            if unguarded_rm_root.search(line):
+                errors.append(
+                    f"[packaging] tests/distro_smoke.sh:{line_no}: forbidden unguarded `rm -rf /` pattern"
+                )
+
+    # 4. CI workflow DEB -Zxz flag, distro_smoke.sh invocation, and all 8 target distros.
+    ci_path = REPO_ROOT / ".github/workflows/ci.yml"
+    if not ci_path.exists():
+        errors.append("[ci] missing .github/workflows/ci.yml")
+    else:
+        ci_text = ci_path.read_text(encoding="utf-8")
+        if not re.search(r"dpkg-deb[^\n]*-Zxz\b", ci_text):
+            errors.append(
+                "[ci] .github/workflows/ci.yml must pass `-Zxz` to `dpkg-deb`"
+            )
+        if "tests/distro_smoke.sh" not in ci_text:
+            errors.append(
+                "[ci] .github/workflows/ci.yml must invoke `tests/distro_smoke.sh`"
+            )
+        required_distros = (
+            "centos7.9",
+            "rockylinux:8",
+            "rockylinux:9",
+            "rockylinux/rockylinux:10",
+            "debian:12",
+            "ubuntu:22.04",
+            "ubuntu:24.04",
+            "ubuntu:26.04",
+        )
+        for distro in required_distros:
+            if distro not in ci_text:
+                errors.append(
+                    f"[ci] .github/workflows/ci.yml missing required distro matrix entry '{distro}'"
+                )
+
+
 def main() -> int:
     errors: list[str] = []
 
@@ -451,6 +575,7 @@ def main() -> int:
     check_unsafe_boundaries(errors)
     check_transmute_and_devmem(errors)
     check_forbidden_dependencies(errors)
+    check_packaging_compat_and_ci_matrix(errors)
 
     if errors:
         sys.stderr.write(f"audit_cleanroom: FAILED with {len(errors)} violation(s):\n")
@@ -458,7 +583,10 @@ def main() -> int:
             sys.stderr.write(f"  - {err}\n")
         return 1
 
-    print("audit_cleanroom: OK (clean-room, unsafe boundary, transmute/devmem, deps, UTF-8/LF, pure-ASCII release.ps1)")
+    print(
+        "audit_cleanroom: OK (clean-room, unsafe boundary, transmute/devmem, deps, "
+        "packaging/ci, UTF-8/LF, pure-ASCII release.ps1)"
+    )
     return 0
 
 

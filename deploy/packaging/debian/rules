@@ -27,6 +27,9 @@ override_dh_auto_install:
 	install -d -m 0755 debian/hwbox/var/lib/hwbox
 	install -d -m 0750 debian/hwbox/var/lib/hwbox/receiver
 
+override_dh_builddeb:
+	dh_builddeb -- -Zxz
+
 override_dh_auto_clean:
 	rm -f ./hwbox
 	dh_auto_clean

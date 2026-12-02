@@ -66,26 +66,27 @@ jobs:
       - name: Validate Draft-07 JSON Schemas and fixtures
         run: python3 tests/validate_schemas.py
 
-      - name: Run ShellCheck on packaging scripts
+      - name: Run ShellCheck on packaging and distro smoke scripts
         run: |
           shellcheck \
             deploy/packaging/install.sh \
             deploy/packaging/uninstall.sh \
             deploy/packaging/debian/postinst \
-            deploy/packaging/debian/prerm
+            deploy/packaging/debian/prerm \
+            tests/distro_smoke.sh
 
-  musl-build-and-centos7-smoke:
-    name: Static musl Release Build & CentOS 7.9 Smoke Test
+  musl-and-packages:
+    name: Static musl Binary, RPM, DEB & Release Tarball
     runs-on: ubuntu-latest
     needs: lint-and-test
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install musl-tools
+      - name: Install musl-tools, RPM and DEB packaging tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools
+          sudo apt-get install -y --no-install-recommends musl-tools rpm dpkg-dev debhelper fakeroot
 
       - name: Install Rust toolchain with x86_64-unknown-linux-musl
         uses: dtolnay/rust-toolchain@stable
@@ -102,87 +103,12 @@ jobs:
           file "${BIN}"
           file "${BIN}" | grep -Eqi "statically linked|static-pie linked"
 
-      - name: Install jsonschema for smoke output verification
-        run: |
-          if python3 -m venv /tmp/hwbox-py-venv 2>/dev/null; then
-            /tmp/hwbox-py-venv/bin/pip install --quiet --upgrade jsonschema
-            echo "/tmp/hwbox-py-venv/bin" >> "${GITHUB_PATH}"
-          else
-            python3 -m pip install --quiet --upgrade jsonschema \
-              || python3 -m pip install --quiet --upgrade --break-system-packages jsonschema
-          fi
-
-      - name: CentOS 7.9 container smoke test
+      - name: Package musl tarball, cross-distro RPM, XZ-compressed DEB, and SHA256SUMS
         run: |
           set -euo pipefail
-          BIN_ABS="$(pwd)/target/x86_64-unknown-linux-musl/release/hwbox"
-          IMG="quay.io/centos/centos:centos7"
-          if ! docker pull "${IMG}"; then
-            IMG="centos:7"
-            docker pull "${IMG}"
-          fi
-
-          docker run --rm -v "${BIN_ABS}:/usr/local/bin/hwbox:ro" "${IMG}" \
-            /usr/local/bin/hwbox --version
-
-          API_OUT="$(mktemp)"
-          API_ERR="$(mktemp)"
-          docker run --rm -v "${BIN_ABS}:/usr/local/bin/hwbox:ro" "${IMG}" \
-            /usr/local/bin/hwbox api version --api 1 >"${API_OUT}" 2>"${API_ERR}"
-          test ! -s "${API_ERR}"
-          test "$(wc -l < "${API_OUT}")" -eq 1
-          python3 tests/validate_schemas.py --schema schemas/hwbox-api-v1.schema.json "${API_OUT}"
-
-          BAD_OUT="$(mktemp)"
-          BAD_ERR="$(mktemp)"
-          set +e
-          docker run --rm -v "${BIN_ABS}:/usr/local/bin/hwbox:ro" "${IMG}" \
-            /usr/local/bin/hwbox --bogus api status --api 1 --request-id ci-smoke-1 >"${BAD_OUT}" 2>"${BAD_ERR}"
-          BAD_RC=$?
-          set -e
-          test "${BAD_RC}" -eq 1
-          test ! -s "${BAD_ERR}"
-          test "$(wc -l < "${BAD_OUT}")" -eq 1
-          python3 tests/validate_schemas.py --schema schemas/hwbox-api-v1.schema.json "${BAD_OUT}"
-          rm -f "${API_OUT}" "${API_ERR}" "${BAD_OUT}" "${BAD_ERR}"
-
-      - name: Upload static musl binary artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: hwbox-x86_64-unknown-linux-musl
-          path: target/x86_64-unknown-linux-musl/release/hwbox
-          retention-days: 14
-
-  release:
-    name: Build Tarball, RPM, DEB & Publish GitHub Release
-    runs-on: ubuntu-latest
-    needs:
-      - lint-and-test
-      - musl-build-and-centos7-smoke
-    if: startsWith(github.ref, 'refs/tags/')
-    permissions:
-      contents: write
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Download static musl binary
-        uses: actions/download-artifact@v4
-        with:
-          name: hwbox-x86_64-unknown-linux-musl
-          path: dist-bin
-
-      - name: Install RPM and DEB packaging tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends rpm dpkg-dev debhelper fakeroot
-
-      - name: Package musl tarball, RPM, DEB, and SHA256SUMS
-        run: |
-          set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
-          VERSION="${TAG#v}"
-          BIN_PATH="$(pwd)/dist-bin/hwbox"
+          VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
+          test -n "${VERSION}"
+          BIN_PATH="$(pwd)/target/x86_64-unknown-linux-musl/release/hwbox"
           chmod 0755 "${BIN_PATH}"
 
           mkdir -p release-assets
@@ -196,7 +122,7 @@ jobs:
           tar -czf "release-assets/${STAGE}.tar.gz" "${STAGE}"
           rm -rf "${STAGE}"
 
-          # 2. RPM package via rpmbuild
+          # 2. Cross-distro RPM package via rpmbuild (CentOS 7.9 .. Rocky 10)
           RPMTOP="$(pwd)/rpmbuild"
           mkdir -p "${RPMTOP}"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
           git archive --format=tar.gz --prefix="hwbox-${VERSION}/" -o "${RPMTOP}/SOURCES/hwbox-${VERSION}.tar.gz" HEAD
@@ -208,14 +134,15 @@ jobs:
             -bb "${RPMTOP}/SPECS/hwbox.spec"
           find "${RPMTOP}/RPMS" -name '*.rpm' -exec cp {} release-assets/ \;
 
-          # 3. DEB package via dpkg-deb
+          # 3. Cross-distro DEB package via dpkg-deb -Zxz (Debian 12 .. Ubuntu 26.04)
           DEB_STAGE="$(pwd)/deb-stage/hwbox_${VERSION}-1_amd64"
           mkdir -p "${DEB_STAGE}/DEBIAN"
           mkdir -p "${DEB_STAGE}/usr/bin"
           mkdir -p "${DEB_STAGE}/lib/systemd/system"
-          mkdir -p "${DEB_STAGE}/etc/hwbox/providers.d"
+          install -d -m 0755 "${DEB_STAGE}/etc/hwbox"
+          install -d -m 0755 "${DEB_STAGE}/etc/hwbox/providers.d"
           mkdir -p "${DEB_STAGE}/usr/share/doc/hwbox"
-          mkdir -p "${DEB_STAGE}/var/lib/hwbox"
+          install -d -m 0755 "${DEB_STAGE}/var/lib/hwbox"
           install -d -m 0750 "${DEB_STAGE}/var/lib/hwbox/receiver"
           install -m 0755 "${BIN_PATH}" "${DEB_STAGE}/usr/bin/hwbox"
           install -m 0644 deploy/hwbox-collect.service "${DEB_STAGE}/lib/systemd/system/hwbox-collect.service"
@@ -240,7 +167,7 @@ jobs:
            fixed-size 256-byte blackbox ring buffer for P0-P4 reboot root-cause analysis.
           EOF
           sed -i 's/^          //' "${DEB_STAGE}/DEBIAN/control"
-          dpkg-deb --root-owner-group --build "${DEB_STAGE}" "release-assets/hwbox_${VERSION}-1_amd64.deb"
+          dpkg-deb -Zxz --root-owner-group --build "${DEB_STAGE}" "release-assets/hwbox_${VERSION}-1_amd64.deb"
 
           # 4. SHA256SUMS
           (
@@ -248,6 +175,127 @@ jobs:
             sha256sum * > SHA256SUMS
           )
           cat release-assets/SHA256SUMS
+
+      - name: Upload static musl binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hwbox-x86_64-unknown-linux-musl
+          path: target/x86_64-unknown-linux-musl/release/hwbox
+          retention-days: 14
+
+      - name: Upload packaged release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: hwbox-packages
+          path: release-assets/*
+          retention-days: 14
+
+  distro-matrix:
+    name: Distro Smoke (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    needs: musl-and-packages
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: centos-7.9
+            image: quay.io/centos/centos:centos7.9.2009
+            fallback: centos:7
+            pkg_type: rpm
+          - name: rocky-8
+            image: rockylinux:8
+            fallback: ""
+            pkg_type: rpm
+          - name: rocky-9
+            image: rockylinux:9
+            fallback: ""
+            pkg_type: rpm
+          - name: rocky-10
+            image: rockylinux/rockylinux:10
+            fallback: ""
+            pkg_type: rpm
+          - name: debian-12
+            image: debian:12
+            fallback: ""
+            pkg_type: deb
+          - name: ubuntu-22.04
+            image: ubuntu:22.04
+            fallback: ""
+            pkg_type: deb
+          - name: ubuntu-24.04
+            image: ubuntu:24.04
+            fallback: ""
+            pkg_type: deb
+          - name: ubuntu-26.04
+            image: ubuntu:26.04
+            fallback: ""
+            pkg_type: deb
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download tested packages
+        uses: actions/download-artifact@v4
+        with:
+          name: hwbox-packages
+          path: dist-pkgs
+
+      - name: Run container install, smoke, upgrade, and uninstall verification
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
+          test -n "${VERSION}"
+
+          if [ "${{ matrix.pkg_type }}" = "rpm" ]; then
+            PKG_PATH="$(find dist-pkgs -maxdepth 1 -name '*.rpm' | head -n1)"
+          else
+            PKG_PATH="$(find dist-pkgs -maxdepth 1 -name '*.deb' | head -n1)"
+          fi
+          test -n "${PKG_PATH}"
+          PKG_FILE="$(basename "${PKG_PATH}")"
+
+          IMG="${{ matrix.image }}"
+          FALLBACK="${{ matrix.fallback }}"
+          if ! docker pull "${IMG}"; then
+            if [ -n "${FALLBACK}" ]; then
+              IMG="${FALLBACK}"
+              docker pull "${IMG}"
+            else
+              echo "error: failed to pull image ${IMG}" >&2
+              exit 1
+            fi
+          fi
+
+          docker run --rm \
+            -v "$(pwd)/dist-pkgs:/pkg:ro" \
+            -v "$(pwd)/tests/distro_smoke.sh:/smoke/distro_smoke.sh:ro" \
+            "${IMG}" \
+            bash /smoke/distro_smoke.sh "/pkg/${PKG_FILE}" "${VERSION}"
+
+  release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs:
+      - lint-and-test
+      - musl-and-packages
+      - distro-matrix
+    if: startsWith(github.ref, 'refs/tags/')
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified packages
+        uses: actions/download-artifact@v4
+        with:
+          name: hwbox-packages
+          path: release-assets
+
+      - name: Verify SHA256SUMS
+        run: |
+          set -euo pipefail
+          (
+            cd release-assets
+            sha256sum -c SHA256SUMS
+          )
 
       - name: Publish GitHub Release
         env:

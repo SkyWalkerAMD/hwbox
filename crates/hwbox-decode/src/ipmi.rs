@@ -2,11 +2,15 @@
 
 use std::collections::HashSet;
 
-use hwbox_proto::fault::{FaultEvent, Severity, Subsystem};
+use hwbox_proto::fault::{CorrelationKey, FaultEvent, Severity, Subsystem};
 use hwbox_proto::report::BmcClockInfo;
 use serde::{Deserialize, Serialize};
 
 use crate::cursor::{encode_hex, ByteCursor, DecodeError};
+use crate::ipmi_sel::{
+    decode_oem_sel_nontimestamped, decode_oem_sel_timestamped, decode_oem_sel_type02,
+    lookup_iana_vendor,
+};
 
 /// Minimum BMC Unix timestamp considered valid (~1987-01-05; rejects uninitialized 1970 epoch clocks).
 pub const BMC_CLOCK_VALID_MIN_UNIX_S: u32 = 0x2000_0000;
@@ -91,6 +95,8 @@ pub struct SelRecord {
     pub reading_type: u8,
     pub event_data: [u8; 3],
     pub iana_mfg_id: Option<u32>,
+    pub oem_vendor: Option<String>,
+    pub dimm_slot: Option<String>,
     pub code: String,
     pub summary: String,
     pub severity: Severity,
@@ -258,6 +264,62 @@ fn decode_standard_sel_meaning(
         return (code, summary, sev);
     }
 
+    // Generic Redundancy reading type (0x0B) for Power Supply (0x08).
+    if sensor_type == 0x08 && reading_type == 0x0B {
+        let (code, summary_base, base_sev) = match offset {
+            0x00 => (
+                "IPMI_SEL_PSU_REDUNDANCY_OK",
+                "Power Supply Fully Redundant".to_string(),
+                Severity::Info,
+            ),
+            0x01 => (
+                "IPMI_SEL_PSU_REDUNDANCY_LOST",
+                "Power Supply Redundancy Lost".to_string(),
+                Severity::Error,
+            ),
+            0x02 => (
+                "IPMI_SEL_PSU_REDUNDANCY_LOST",
+                "Power Supply Redundancy Degraded".to_string(),
+                Severity::Warning,
+            ),
+            0x03 => (
+                "IPMI_SEL_PSU_REDUNDANCY_LOST",
+                "Power Supply Non-redundant: Sufficient Resources from Redundant".to_string(),
+                Severity::Error,
+            ),
+            0x05 => (
+                "IPMI_SEL_PSU_REDUNDANCY_LOST",
+                "Power Supply Non-redundant: Insufficient Resources".to_string(),
+                Severity::Fatal,
+            ),
+            0x06 => (
+                "IPMI_SEL_PSU_REDUNDANCY_LOST",
+                "Power Supply Redundancy Degraded from Fully Redundant".to_string(),
+                Severity::Error,
+            ),
+            0x07 => (
+                "IPMI_SEL_PSU_REDUNDANCY_LOST",
+                "Power Supply Redundancy Degraded from Non-redundant".to_string(),
+                Severity::Warning,
+            ),
+            _ => (
+                "IPMI_SEL_PSU_REDUNDANCY",
+                format!(
+                    "Power Supply Redundancy event (sensor 0x{sensor_num:02x}, offset 0x{offset:02x})"
+                ),
+                Severity::Warning,
+            ),
+        };
+        if is_deassert {
+            return (
+                code.to_string(),
+                format!("{summary_base} (deasserted)"),
+                Severity::Info,
+            );
+        }
+        return (code.to_string(), summary_base, base_sev);
+    }
+
     let (code, summary_base, base_sev) = match (sensor_type, offset) {
         // 0x07 Processor
         (0x07, 0x00) => (
@@ -405,6 +467,11 @@ fn decode_standard_sel_meaning(
             "Critical Interrupt: I/O Channel Check NMI".to_string(),
             Severity::Fatal,
         ),
+        (0x13, 0x03) => (
+            "IPMI_SEL_NMI_SOFTWARE",
+            "Critical Interrupt: Software NMI".to_string(),
+            Severity::Error,
+        ),
         (0x13, 0x04) => (
             "IPMI_SEL_PCI_PERR",
             "Critical Interrupt: PCI PERR".to_string(),
@@ -518,13 +585,33 @@ pub fn decode_sel_record(raw16: &[u8], iana_mfg_id: Option<u32>) -> Result<SelRe
             let reading_type = event_dir_type & 0x7F;
             let offset = event_data[0] & 0x0F;
 
-            let (code, summary, severity) = decode_standard_sel_meaning(
-                sensor_type,
-                sensor_num,
-                is_deassert,
-                reading_type,
-                offset,
-            );
+            let (code, summary, severity, oem_vendor, dimm_slot) = if let Some(dec) =
+                decode_oem_sel_type02(
+                    iana_mfg_id,
+                    sensor_type,
+                    sensor_num,
+                    is_deassert,
+                    reading_type,
+                    event_data,
+                ) {
+                (
+                    dec.code,
+                    dec.summary,
+                    dec.severity,
+                    Some(dec.vendor),
+                    dec.dimm_slot,
+                )
+            } else {
+                let (code, summary, severity) = decode_standard_sel_meaning(
+                    sensor_type,
+                    sensor_num,
+                    is_deassert,
+                    reading_type,
+                    offset,
+                );
+                let vendor = iana_mfg_id.map(|id| lookup_iana_vendor(id).label());
+                (code, summary, severity, vendor, None)
+            };
 
             Ok(SelRecord {
                 record_id,
@@ -536,6 +623,8 @@ pub fn decode_sel_record(raw16: &[u8], iana_mfg_id: Option<u32>) -> Result<SelRe
                 reading_type,
                 event_data,
                 iana_mfg_id,
+                oem_vendor,
+                dimm_slot,
                 code,
                 summary,
                 severity,
@@ -548,13 +637,10 @@ pub fn decode_sel_record(raw16: &[u8], iana_mfg_id: Option<u32>) -> Result<SelRe
             let rec_mfg = u32::from(mfg_bytes[0])
                 | (u32::from(mfg_bytes[1]) << 8)
                 | (u32::from(mfg_bytes[2]) << 16);
-            let effective_mfg = iana_mfg_id.or((rec_mfg != 0).then_some(rec_mfg));
-            let _oem_head = cur.read_array::<3>("ipmi.sel_record")?;
-            let event_data = cur.read_array::<3>("ipmi.sel_record")?;
-
-            let mfg_label = effective_mfg
-                .map(|m| format!("0x{m:06x}"))
-                .unwrap_or_else(|| "unknown".to_string());
+            let effective_mfg = (rec_mfg != 0).then_some(rec_mfg).or(iana_mfg_id);
+            let oem_bytes = cur.read_array::<6>("ipmi.sel_record")?;
+            let event_data = [oem_bytes[3], oem_bytes[4], oem_bytes[5]];
+            let dec = decode_oem_sel_timestamped(record_type, effective_mfg, oem_bytes);
 
             Ok(SelRecord {
                 record_id,
@@ -565,21 +651,19 @@ pub fn decode_sel_record(raw16: &[u8], iana_mfg_id: Option<u32>) -> Result<SelRe
                 is_deassert: false,
                 reading_type: 0,
                 event_data,
-                iana_mfg_id: effective_mfg,
-                code: "IPMI_SEL_OEM_TS".to_string(),
-                summary: format!(
-                    "OEM timestamped SEL record (type=0x{record_type:02x}, iana={mfg_label})"
-                ),
-                severity: Severity::Info,
+                iana_mfg_id: dec.iana_id,
+                oem_vendor: Some(dec.vendor),
+                dimm_slot: dec.dimm_slot,
+                code: dec.code,
+                summary: dec.summary,
+                severity: dec.severity,
                 raw_hex,
             })
         }
         0xE0..=0xFF => {
-            let _oem_head = cur.read_array::<10>("ipmi.sel_record")?;
-            let event_data = cur.read_array::<3>("ipmi.sel_record")?;
-            let mfg_label = iana_mfg_id
-                .map(|m| format!("0x{m:06x}"))
-                .unwrap_or_else(|| "unknown".to_string());
+            let oem_bytes = cur.read_array::<13>("ipmi.sel_record")?;
+            let event_data = [oem_bytes[10], oem_bytes[11], oem_bytes[12]];
+            let dec = decode_oem_sel_nontimestamped(record_type, iana_mfg_id, oem_bytes);
 
             Ok(SelRecord {
                 record_id,
@@ -590,18 +674,19 @@ pub fn decode_sel_record(raw16: &[u8], iana_mfg_id: Option<u32>) -> Result<SelRe
                 is_deassert: false,
                 reading_type: 0,
                 event_data,
-                iana_mfg_id,
-                code: "IPMI_SEL_OEM".to_string(),
-                summary: format!(
-                    "OEM non-timestamped SEL record (type=0x{record_type:02x}, iana={mfg_label})"
-                ),
-                severity: Severity::Info,
+                iana_mfg_id: dec.iana_id,
+                oem_vendor: Some(dec.vendor),
+                dimm_slot: dec.dimm_slot,
+                code: dec.code,
+                summary: dec.summary,
+                severity: dec.severity,
                 raw_hex,
             })
         }
         _ => {
             let _rest = cur.read_array::<10>("ipmi.sel_record")?;
             let event_data = cur.read_array::<3>("ipmi.sel_record")?;
+            let oem_vendor = iana_mfg_id.map(|id| lookup_iana_vendor(id).label());
 
             Ok(SelRecord {
                 record_id,
@@ -613,6 +698,8 @@ pub fn decode_sel_record(raw16: &[u8], iana_mfg_id: Option<u32>) -> Result<SelRe
                 reading_type: 0,
                 event_data,
                 iana_mfg_id,
+                oem_vendor,
+                dimm_slot: None,
                 code: "IPMI_SEL_UNKNOWN".to_string(),
                 summary: format!("Unknown SEL record type 0x{record_type:02x}"),
                 severity: Severity::Info,
@@ -864,6 +951,11 @@ pub fn ipmi_to_fault_events(
             }
         }
 
+        if let Some(slot) = &rec.dimm_slot {
+            ev.correlation_keys
+                .push(CorrelationKey::DimmLocator(slot.clone()));
+        }
+
         ev.details = serde_json::json!({
             "record_id": rec.record_id,
             "record_type": rec.record_type,
@@ -872,7 +964,11 @@ pub fn ipmi_to_fault_events(
             "is_deassert": rec.is_deassert,
             "reading_type": rec.reading_type,
             "event_data": rec.event_data,
+            "iana_id": rec.iana_mfg_id,
             "iana_mfg_id": rec.iana_mfg_id,
+            "vendor": rec.oem_vendor,
+            "dimm_slot": rec.dimm_slot,
+            "raw_hex": rec.raw_hex,
             "raw_timestamp_s": rec.timestamp,
         });
         events.push(ev);
@@ -1093,16 +1189,30 @@ mod tests {
         assert_eq!(r_c_uc.code, "IPMI_SEL_CURR_UC");
         assert_eq!(r_c_uc.severity, Severity::Error);
 
-        // OEM timestamped (0xC0) & non-timestamped (0xE0)
-        let mut oem_ts = [0u8; 16];
-        oem_ts[0..2].copy_from_slice(&15u16.to_le_bytes());
-        oem_ts[2] = 0xC1;
-        oem_ts[3..7].copy_from_slice(&ts.to_le_bytes());
-        oem_ts[7..10].copy_from_slice(&[0x34, 0x12, 0x00]);
-        let r_oem_ts = decode_sel_record(&oem_ts, Some(0x002A7C)).unwrap();
-        assert_eq!(r_oem_ts.timestamp, Some(ts));
-        assert_eq!(r_oem_ts.iana_mfg_id, Some(0x002A7C));
-        assert_eq!(r_oem_ts.raw_hex.len(), 32);
+        // OEM timestamped (0xC0..=0xDF): non-zero embedded IANA takes precedence over fallback;
+        // zero embedded IANA falls back to Get Device ID IANA.
+        let mut oem_ts_embedded = [0u8; 16];
+        oem_ts_embedded[0..2].copy_from_slice(&15u16.to_le_bytes());
+        oem_ts_embedded[2] = 0xC1;
+        oem_ts_embedded[3..7].copy_from_slice(&ts.to_le_bytes());
+        oem_ts_embedded[7..10].copy_from_slice(&[0x34, 0x12, 0x00]); // unknown IANA 0x001234
+        let r_oem_ts_emb = decode_sel_record(&oem_ts_embedded, Some(0x002A7C)).unwrap();
+        assert_eq!(r_oem_ts_emb.timestamp, Some(ts));
+        assert_eq!(r_oem_ts_emb.iana_mfg_id, Some(0x001234));
+        assert_eq!(r_oem_ts_emb.code, "IPMI_SEL_OEM_RAW");
+        assert_eq!(r_oem_ts_emb.severity, Severity::Info);
+        assert_eq!(r_oem_ts_emb.raw_hex.len(), 32);
+
+        let mut oem_ts_fallback = [0u8; 16];
+        oem_ts_fallback[0..2].copy_from_slice(&17u16.to_le_bytes());
+        oem_ts_fallback[2] = 0xC1;
+        oem_ts_fallback[3..7].copy_from_slice(&ts.to_le_bytes());
+        oem_ts_fallback[7..10].copy_from_slice(&[0x00, 0x00, 0x00]); // zero -> fallback
+        let r_oem_ts_fb = decode_sel_record(&oem_ts_fallback, Some(0x002A7C)).unwrap();
+        assert_eq!(r_oem_ts_fb.iana_mfg_id, Some(0x002A7C));
+        assert_eq!(r_oem_ts_fb.oem_vendor.as_deref(), Some("Supermicro"));
+        assert_eq!(r_oem_ts_fb.code, "IPMI_SEL_OEM_RAW");
+        assert_eq!(r_oem_ts_fb.severity, Severity::Info);
 
         let mut oem_nots = [0u8; 16];
         oem_nots[0..2].copy_from_slice(&16u16.to_le_bytes());
@@ -1110,6 +1220,9 @@ mod tests {
         let r_oem_nots = decode_sel_record(&oem_nots, Some(0x002A7C)).unwrap();
         assert_eq!(r_oem_nots.timestamp, None);
         assert_eq!(r_oem_nots.iana_mfg_id, Some(0x002A7C));
+        assert_eq!(r_oem_nots.oem_vendor.as_deref(), Some("Supermicro"));
+        assert_eq!(r_oem_nots.code, "IPMI_SEL_OEM_RAW");
+        assert_eq!(r_oem_nots.severity, Severity::Info);
         assert_eq!(r_oem_nots.raw_hex.len(), 32);
     }
 
@@ -1297,5 +1410,114 @@ mod tests {
                 .code,
             "IPMI_SEL_MEM_ECC_LIMIT"
         );
+
+        // PSU Redundancy Lost via reading_type 0x0B (offset 0x01 and 0x06)
+        let psu_red_lost =
+            decode_sel_record(&make_std_sel16(9, ts, 0x08, 2, 0x0B, [0x01, 0, 0]), None).unwrap();
+        assert_eq!(psu_red_lost.code, "IPMI_SEL_PSU_REDUNDANCY_LOST");
+        assert_eq!(psu_red_lost.severity, Severity::Error);
+
+        let psu_red_deg =
+            decode_sel_record(&make_std_sel16(10, ts, 0x08, 2, 0x0B, [0x06, 0, 0]), None).unwrap();
+        assert_eq!(psu_red_deg.code, "IPMI_SEL_PSU_REDUNDANCY_LOST");
+        assert_eq!(psu_red_deg.severity, Severity::Error);
+    }
+
+    #[test]
+    fn oem_sel_integration_populates_vendor_dimm_slot_details_and_correlation_keys() {
+        use crate::ipmi_sel::{
+            CODE_IPMI_SEL_OEM_MEM_UE, CODE_IPMI_SEL_OEM_PCIE_FATAL, CODE_IPMI_SEL_OEM_RAW,
+            CODE_IPMI_SEL_OEM_WATCHDOG_ASR, IANA_DELL, IANA_HPE, IANA_SUPERMICRO,
+        };
+
+        let ts = 1_700_000_600u32;
+        let clk = calibrate_bmc_clock(1_700_000_600, ts);
+
+        // 1. Supermicro Type 0x02 0x0C Memory UE with DIMM slot CPU1 DIMMA2
+        let sm_mem_raw = make_std_sel16(100, ts, 0x0C, 0x20, 0x6F, [0xA1, 0x01, 0x00]);
+        let sm_mem_rec = decode_sel_record(&sm_mem_raw, Some(IANA_SUPERMICRO)).unwrap();
+        assert_eq!(sm_mem_rec.code, "IPMI_SEL_MEM_UE");
+        assert_eq!(sm_mem_rec.severity, Severity::Fatal);
+        assert_eq!(sm_mem_rec.oem_vendor.as_deref(), Some("Supermicro"));
+        assert_eq!(sm_mem_rec.dimm_slot.as_deref(), Some("CPU1 DIMMA2"));
+
+        // 2. Dell Type 0xC0 timestamped OEM PCIe Fatal (embedded Dell IANA 674 = 0x0002A2)
+        let mut dell_ts = [0u8; 16];
+        dell_ts[0..2].copy_from_slice(&101u16.to_le_bytes());
+        dell_ts[2] = 0xC0;
+        dell_ts[3..7].copy_from_slice(&ts.to_le_bytes());
+        dell_ts[7..10].copy_from_slice(&[0xA2, 0x02, 0x00]);
+        dell_ts[10] = 0x02; // PCIe Fatal
+        let dell_rec = decode_sel_record(&dell_ts, Some(IANA_SUPERMICRO)).unwrap();
+        assert_eq!(dell_rec.iana_mfg_id, Some(IANA_DELL));
+        assert_eq!(dell_rec.oem_vendor.as_deref(), Some("Dell"));
+        assert_eq!(dell_rec.code, CODE_IPMI_SEL_OEM_PCIE_FATAL);
+        assert_eq!(dell_rec.severity, Severity::Fatal);
+
+        // 3. HPE Type 0xE0 non-timestamped OEM ASR Watchdog Reset
+        let mut hpe_nots = [0u8; 16];
+        hpe_nots[0..2].copy_from_slice(&102u16.to_le_bytes());
+        hpe_nots[2] = 0xE0;
+        hpe_nots[3] = 0x02; // ASR Watchdog
+        let hpe_rec = decode_sel_record(&hpe_nots, Some(IANA_HPE)).unwrap();
+        assert_eq!(hpe_rec.iana_mfg_id, Some(IANA_HPE));
+        assert_eq!(hpe_rec.oem_vendor.as_deref(), Some("HPE"));
+        assert_eq!(hpe_rec.code, CODE_IPMI_SEL_OEM_WATCHDOG_ASR);
+        assert_eq!(hpe_rec.severity, Severity::Fatal);
+
+        // 4. Supermicro Type 0xC0 timestamped Memory UE with embedded DIMM slot
+        let mut sm_ts = [0u8; 16];
+        sm_ts[0..2].copy_from_slice(&103u16.to_le_bytes());
+        sm_ts[2] = 0xC0;
+        sm_ts[3..7].copy_from_slice(&ts.to_le_bytes());
+        sm_ts[7..10].copy_from_slice(&[0x7C, 0x2A, 0x00]);
+        sm_ts[10..13].copy_from_slice(&[0x01, 0x01, 0x00]); // MEM_UE + CPU1 DIMMA2
+        let sm_ts_rec = decode_sel_record(&sm_ts, None).unwrap();
+        assert_eq!(sm_ts_rec.code, CODE_IPMI_SEL_OEM_MEM_UE);
+        assert_eq!(sm_ts_rec.dimm_slot.as_deref(), Some("CPU1 DIMMA2"));
+
+        // 5. Unknown IANA OEM record -> strictly IPMI_SEL_OEM_RAW Info
+        let mut unk_ts = [0u8; 16];
+        unk_ts[0..2].copy_from_slice(&104u16.to_le_bytes());
+        unk_ts[2] = 0xC0;
+        unk_ts[3..7].copy_from_slice(&ts.to_le_bytes());
+        unk_ts[7..10].copy_from_slice(&[0x9F, 0x86, 0x01]); // 99999
+        unk_ts[10] = 0x01;
+        let unk_rec = decode_sel_record(&unk_ts, None).unwrap();
+        assert_eq!(unk_rec.code, CODE_IPMI_SEL_OEM_RAW);
+        assert_eq!(unk_rec.severity, Severity::Info);
+
+        let evs = ipmi_to_fault_events(
+            None,
+            None,
+            &[sm_mem_rec, dell_rec, hpe_rec, sm_ts_rec, unk_rec],
+            &clk,
+            None,
+        );
+        assert_eq!(evs.len(), 5);
+
+        assert!(evs[0]
+            .correlation_keys
+            .contains(&CorrelationKey::DimmLocator("CPU1 DIMMA2".to_string())));
+        assert_eq!(evs[0].details["vendor"], "Supermicro");
+        assert_eq!(evs[0].details["iana_id"], IANA_SUPERMICRO);
+        assert_eq!(evs[0].details["record_type"], 0x02);
+        assert_eq!(evs[0].details["dimm_slot"], "CPU1 DIMMA2");
+        assert!(evs[0].details["raw_hex"].as_str().unwrap().len() == 32);
+
+        assert_eq!(evs[1].details["vendor"], "Dell");
+        assert_eq!(evs[1].details["iana_id"], IANA_DELL);
+        assert_eq!(evs[1].details["record_type"], 0xC0);
+
+        assert_eq!(evs[2].details["vendor"], "HPE");
+        assert_eq!(evs[2].details["record_type"], 0xE0);
+
+        assert!(evs[3]
+            .correlation_keys
+            .contains(&CorrelationKey::DimmLocator("CPU1 DIMMA2".to_string())));
+
+        assert_eq!(evs[4].code, CODE_IPMI_SEL_OEM_RAW);
+        assert_eq!(evs[4].severity, Severity::Info);
+        assert_eq!(evs[4].details["vendor"], "Unknown(iana=99999)");
     }
 }

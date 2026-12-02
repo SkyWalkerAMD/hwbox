@@ -14,7 +14,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use flate2::read::{GzDecoder, ZlibDecoder};
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
-use hwbox_decode::cper::GUID_PLATFORM_MEMORY;
+use hwbox_decode::cper::{
+    GUID_IA32_X64_CACHE_CHECK, GUID_IA32_X64_PROC, GUID_PCIE_ERROR, GUID_PLATFORM_MEMORY,
+};
 use hwbox_decode::wtmp::{UTMP_RECORD_SIZE, UT_BOOT_TIME, UT_RUN_LVL};
 use hwbox_os::fs_atomic::write_file_atomic;
 use hwbox_proto::hash::sha256_hex;
@@ -4495,5 +4497,503 @@ fn e2e_25_chipset_reset_intel_pch_amd_fch_and_non_whitelist_e2e() {
             }),
             "non-whitelisted PCI device must emit ZERO chipset fault events: {events:?}"
         );
+    }
+}
+
+fn wrap_cper_single_section(guid: &str, severity: u32, fru_text: &str, payload: &[u8]) -> Vec<u8> {
+    let mut entry = Vec::with_capacity(72 + payload.len());
+    entry.extend_from_slice(&guid_to_mixed_endian_bytes(guid));
+    entry.extend_from_slice(&severity.to_le_bytes());
+    entry.extend_from_slice(&0x0300u16.to_le_bytes()); // rev 3 (72B header)
+    entry.push(if fru_text.is_empty() { 0x00 } else { 0x02 });
+    entry.push(0x01); // primary flag
+    entry.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    entry.extend_from_slice(&[0u8; 16]); // fru_id
+    let mut fru_buf = [0u8; 20];
+    let fru_b = fru_text.as_bytes();
+    let copy_len = fru_b.len().min(20);
+    fru_buf[..copy_len].copy_from_slice(&fru_b[..copy_len]);
+    entry.extend_from_slice(&fru_buf);
+    entry.extend_from_slice(&[0x00, 0x00, 0x12, 0x00, 0x03, 0x12, 0x26, 0x20]); // BCD timestamp
+    entry.extend_from_slice(payload);
+
+    let mut block = Vec::with_capacity(20 + entry.len());
+    let block_status: u32 = (if severity == 1 || severity == 0 {
+        0x01
+    } else {
+        0x02
+    }) | (1 << 4);
+    block.extend_from_slice(&block_status.to_le_bytes());
+    block.extend_from_slice(&0u32.to_le_bytes()); // raw_data_offset
+    block.extend_from_slice(&0u32.to_le_bytes()); // raw_data_length
+    block.extend_from_slice(&(entry.len() as u32).to_le_bytes());
+    block.extend_from_slice(&severity.to_le_bytes());
+    block.extend_from_slice(&entry);
+    block
+}
+
+fn build_ipmi_device_id(iana: u32) -> Vec<u8> {
+    vec![
+        0x00,
+        0x20,
+        0x01,
+        0x02,
+        0x10,
+        0x02,
+        0xBF,
+        (iana & 0xFF) as u8,
+        ((iana >> 8) & 0xFF) as u8,
+        ((iana >> 16) & 0xFF) as u8,
+        0x01,
+        0x00,
+    ]
+}
+
+fn build_sel_type02(
+    record_id: u16,
+    timestamp: u32,
+    sensor_type: u8,
+    sensor_num: u8,
+    event_dir_type: u8,
+    ed: [u8; 3],
+) -> [u8; 16] {
+    let mut rec = [0u8; 16];
+    rec[0..2].copy_from_slice(&record_id.to_le_bytes());
+    rec[2] = 0x02;
+    rec[3..7].copy_from_slice(&timestamp.to_le_bytes());
+    rec[7..9].copy_from_slice(&0x0020u16.to_le_bytes()); // generator id
+    rec[9] = 0x04; // EvMRev
+    rec[10] = sensor_type;
+    rec[11] = sensor_num;
+    rec[12] = event_dir_type;
+    rec[13] = ed[0];
+    rec[14] = ed[1];
+    rec[15] = ed[2];
+    rec
+}
+
+fn build_sel_oem_timestamped(
+    record_id: u16,
+    record_type: u8,
+    timestamp: u32,
+    iana: u32,
+    oem: [u8; 6],
+) -> [u8; 16] {
+    let mut rec = [0u8; 16];
+    rec[0..2].copy_from_slice(&record_id.to_le_bytes());
+    rec[2] = record_type;
+    rec[3..7].copy_from_slice(&timestamp.to_le_bytes());
+    rec[7] = (iana & 0xFF) as u8;
+    rec[8] = ((iana >> 8) & 0xFF) as u8;
+    rec[9] = ((iana >> 16) & 0xFF) as u8;
+    rec[10..16].copy_from_slice(&oem);
+    rec
+}
+
+#[test]
+fn e2e_26_bert_memory_cper_smbios_dimm_b2_correlation() {
+    let env = TestEnv::new("26-v030-bert-mem-smbios-b2");
+    let prev_boot = "b2600000-0000-0000-0000-000000000001";
+    let curr_boot = "b2600000-0000-0000-0000-000000000002";
+    env.write_base_host(curr_boot, "node-sim-01");
+    fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+        .expect("write last_boot_id");
+
+    // SMBIOS Type 17 handle 0x001A -> DIMM_B2 / NODE 1 / SimVendor / SN-SIM-001A
+    let dmi = build_smbios_dmi_with_dimm(
+        0x001A,
+        65_536,
+        5600,
+        5600,
+        "DIMM_B2",
+        "NODE 1",
+        "SimVendor",
+        "SN-SIM-001A",
+        "PN-SIM-DDR5",
+    );
+    env.write_sysfs("sys/firmware/dmi/tables/DMI", &dmi);
+
+    // UEFI 2.10 Platform Memory Error (80B, error_type=3 MultiBitEcc, card_handle=0x0010,
+    // module_handle=0x001A). Leave fru_text empty so DIMM_B2/SN-SIM-001A must come from SMBIOS.
+    let mut mem_payload = vec![0u8; 80];
+    let val_bits: u64 = (1 << 0) | (1 << 1) | (1 << 3) | (1 << 14) | (1 << 16) | (1 << 17);
+    mem_payload[0..8].copy_from_slice(&val_bits.to_le_bytes());
+    mem_payload[8..16].copy_from_slice(&0x0000_0400u64.to_le_bytes()); // error_status
+    mem_payload[16..24].copy_from_slice(&0x0000_0002_4560_0000u64.to_le_bytes()); // phys_addr
+    mem_payload[32..34].copy_from_slice(&1u16.to_le_bytes()); // node 1
+    mem_payload[72] = 3; // MultiBitEcc
+    mem_payload[76..78].copy_from_slice(&0x0010u16.to_le_bytes()); // card_handle
+    mem_payload[78..80].copy_from_slice(&0x001Au16.to_le_bytes()); // module_handle
+
+    let bert_data = wrap_cper_single_section(GUID_PLATFORM_MEMORY, 1, "", &mem_payload);
+    let bert_hdr = build_bert_header(bert_data.len() as u32);
+    env.write_sysfs("sys/firmware/acpi/tables/BERT", &bert_hdr);
+    env.write_sysfs("sys/firmware/acpi/tables/data/BERT", &bert_data);
+
+    // Companion EDAC CE counter on DIMM_B2 (Warning only, so BERT UE drives P2 memory_ecc_ue)
+    // to verify cross-subsystem `correlations` merges acpi_cper + memory_edac on 0x001A / DIMM_B2.
+    env.write_sysfs(
+        "sys/devices/system/edac/mc/mc0/dimm0/dimm_label",
+        b"DIMM_B2\n",
+    );
+    env.write_sysfs("sys/devices/system/edac/mc/mc0/dimm0/dimm_ce_count", b"2\n");
+    env.write_sysfs("sys/devices/system/edac/mc/mc0/dimm0/dimm_ue_count", b"0\n");
+
+    env.run_collect_force();
+    let (_inc_dir, report) = env.load_latest_report();
+    assert_eq!(report["verdict"]["priority"], "P2");
+    assert_eq!(report["verdict"]["category"], "memory_ecc_ue");
+
+    let events = report["events"].as_array().expect("events array");
+    let cper_ev = events
+        .iter()
+        .find(|e| e["code"] == "CPER_MEM_UE")
+        .expect("CPER_MEM_UE event");
+    assert_eq!(cper_ev["details"]["dimm_locator"], "DIMM_B2");
+    assert_eq!(cper_ev["details"]["serial_number"], "SN-SIM-001A");
+    assert_eq!(cper_ev["details"]["card_handle"], 0x0010);
+    assert_eq!(cper_ev["details"]["module_handle"], 0x001A);
+    assert_eq!(cper_ev["details"]["error_type_name"], "MultiBitEcc");
+    assert_eq!(
+        cper_ev["details"]["smbios_dimm"]["device_locator"],
+        "DIMM_B2"
+    );
+    assert_eq!(cper_ev["details"]["smbios_dimm"]["bank_locator"], "NODE 1");
+    assert_eq!(
+        cper_ev["details"]["smbios_dimm"]["manufacturer"],
+        "SimVendor"
+    );
+    let summary = cper_ev["summary"].as_str().expect("cper summary");
+    assert!(
+        summary.contains("DIMM_B2") && summary.contains("SN-SIM-001A"),
+        "expected DIMM_B2 and SN-SIM-001A in CPER summary: {summary}"
+    );
+
+    let corr_keys = cper_ev["correlation_keys"]
+        .as_array()
+        .expect("correlation_keys array");
+    assert!(
+        corr_keys
+            .iter()
+            .any(|k| k["kind"] == "smbios_handle" && k["value"] == 0x001A),
+        "missing smbios_handle 0x001A key on CPER event: {corr_keys:?}"
+    );
+    assert!(
+        corr_keys
+            .iter()
+            .any(|k| k["kind"] == "dimm_locator" && k["value"] == "DIMM_B2"),
+        "missing dimm_locator DIMM_B2 key on CPER event: {corr_keys:?}"
+    );
+
+    let correlations = report["correlations"]
+        .as_array()
+        .expect("correlations array");
+    let dimm_corr = correlations
+        .iter()
+        .find(|g| {
+            (g["key"]["kind"] == "smbios_handle" && g["key"]["value"] == 0x001A)
+                || (g["key"]["kind"] == "dimm_locator" && g["key"]["value"] == "DIMM_B2")
+        })
+        .unwrap_or_else(|| {
+            panic!("expected correlation group linking 0x001A/DIMM_B2, got: {correlations:?}")
+        });
+    let corr_summary = dimm_corr["summary"].as_str().expect("correlation summary");
+    assert!(
+        corr_summary.contains("DIMM_B2") && corr_summary.contains("SN-SIM-001A"),
+        "expected DIMM_B2 and SN-SIM-001A in correlation summary: {corr_summary}"
+    );
+}
+
+#[test]
+fn e2e_27_bert_ia32_x64_processor_and_pcie_fatal_cper() {
+    // Sub-case A: IA32/X64 Processor Error (DC3EA0B0) with lapic_id=0x28, CPUID signature,
+    // Cache Check (PCC=1 & UC=1), 1 valid X64 Execution Context + 1 misaligned trailing context.
+    {
+        let env = TestEnv::new("27a-v030-bert-ia32-x64");
+        let prev_boot = "b2700000-0000-0000-0000-000000000001";
+        let curr_boot = "b2700000-0000-0000-0000-000000000002";
+        env.write_base_host(curr_boot, "node-sim-01");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+
+        let mut payload = vec![0u8; 64 + 64 + 32 + 20];
+        // validation_bits: lapic valid (bit 0), cpu_id valid (bit 1), err_info_count=1 (bits 7:2),
+        // ctx_info_count=2 (bits 13:8).
+        let val_bits: u64 = (1 << 0) | (1 << 1) | (1u64 << 2) | (2u64 << 8);
+        payload[0..8].copy_from_slice(&val_bits.to_le_bytes());
+        payload[8..16].copy_from_slice(&0x28u64.to_le_bytes()); // lapic_id = 0x28
+        payload[16..20].copy_from_slice(&0x0008_06F8u32.to_le_bytes()); // CPUID EAX signature
+
+        // Err Info #0 @ 64..128 (Cache Check GUID A55701F5, PCC=1, UC=1)
+        payload[64..80].copy_from_slice(&guid_to_mixed_endian_bytes(GUID_IA32_X64_CACHE_CHECK));
+        payload[80..88].copy_from_slice(&0x01u64.to_le_bytes()); // check_info valid
+        let cache_check_info: u64 = 0x1F // validation bits 0..=4
+            | (1u64 << 16) // Data
+            | (3u64 << 18) // DataRead
+            | (2u64 << 22) // Level 2
+            | (1u64 << 25) // PCC = 1
+            | (1u64 << 26); // UC = 1
+        payload[88..96].copy_from_slice(&cache_check_info.to_le_bytes());
+
+        // Ctx Info #0 @ 128..160: valid X64ExecutionContext (type 0x0003), array_size = 16B
+        payload[128..130].copy_from_slice(&0x0003u16.to_le_bytes());
+        payload[130..132].copy_from_slice(&16u16.to_le_bytes());
+        // Ctx Info #1 @ 160..180: misaligned/truncated (array_size = 12, not % 8, only 4B left)
+        payload[160..162].copy_from_slice(&0x0003u16.to_le_bytes());
+        payload[162..164].copy_from_slice(&12u16.to_le_bytes());
+
+        let bert_data = wrap_cper_single_section(GUID_IA32_X64_PROC, 1, "CPU0", &payload);
+        let bert_hdr = build_bert_header(bert_data.len() as u32);
+        env.write_sysfs("sys/firmware/acpi/tables/BERT", &bert_hdr);
+        env.write_sysfs("sys/firmware/acpi/tables/data/BERT", &bert_data);
+
+        env.run_collect_force();
+        let (_inc_dir, report) = env.load_latest_report();
+        assert_eq!(report["verdict"]["priority"], "P2");
+        assert_eq!(report["verdict"]["category"], "hw_mce_fatal");
+
+        let events = report["events"].as_array().expect("events array");
+        let proc_ev = events
+            .iter()
+            .find(|e| e["code"] == "CPER_IA32_MCA_FATAL")
+            .expect("CPER_IA32_MCA_FATAL event");
+        assert_eq!(proc_ev["details"]["lapic_id"], 0x28);
+        assert!(
+            proc_ev["details"]["cpu_signature"].is_object(),
+            "expected decoded cpu_signature object: {}",
+            proc_ev["details"]
+        );
+        assert_eq!(
+            proc_ev["details"]["cpu_signature"]["raw_eax"],
+            0x0008_06F8u64
+        );
+        assert_eq!(proc_ev["details"]["truncated"], true);
+        assert_eq!(
+            proc_ev["details"]["ctx_infos"]
+                .as_array()
+                .expect("ctx_infos array")
+                .len(),
+            1
+        );
+        assert_eq!(proc_ev["details"]["err_infos"][0]["pcc"], true);
+        assert_eq!(proc_ev["details"]["err_infos"][0]["uc"], true);
+        let summary = proc_ev["summary"].as_str().expect("proc summary");
+        assert!(
+            summary.contains("0x28"),
+            "expected LAPIC ID 0x28 in summary: {summary}"
+        );
+    }
+
+    // Sub-case B: PCIe Fatal CPER (D995E954, Root Port, BDF 0000:0a:00.0, 96B AER info with
+    // SurpriseDown bit 5 + CompletionTimeout bit 14 marked Fatal in uncorrectable_severity).
+    {
+        let env = TestEnv::new("27b-v030-bert-pcie-fatal");
+        let prev_boot = "b2700000-0000-0000-0000-000000000003";
+        let curr_boot = "b2700000-0000-0000-0000-000000000004";
+        env.write_base_host(curr_boot, "node-sim-01");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+
+        let mut payload = vec![0u8; 208];
+        let val_bits: u64 = (1 << 0) | (1 << 3) | (1 << 7); // port_type + device_id + aer_info
+        payload[0..8].copy_from_slice(&val_bits.to_le_bytes());
+        payload[8..12].copy_from_slice(&4u32.to_le_bytes()); // RootPort
+                                                             // Packed Device ID @ 24..40 -> 0000:0a:00.0
+        payload[24..26].copy_from_slice(&0x8086u16.to_le_bytes()); // vendor
+        payload[26..28].copy_from_slice(&0x352Au16.to_le_bytes()); // device
+        payload[28..31].copy_from_slice(&[0x00, 0x04, 0x06]); // PCI bridge class
+        payload[31] = 0x00; // func 0
+        payload[32] = 0x00; // dev 0
+        payload[33..35].copy_from_slice(&0x0000u16.to_le_bytes()); // segment 0000
+        payload[35] = 0x0a; // primary bus 0x0a
+                            // 96B AER info @ 112..208
+        let aer_mask: u32 = (1 << 5) | (1 << 14); // SurpriseDown | CompletionTimeout
+        payload[116..120].copy_from_slice(&aer_mask.to_le_bytes()); // uncorrectable_status
+        payload[124..128].copy_from_slice(&aer_mask.to_le_bytes()); // uncorrectable_severity (Fatal)
+
+        let bert_data = wrap_cper_single_section(GUID_PCIE_ERROR, 1, "PCIE_RP0", &payload);
+        let bert_hdr = build_bert_header(bert_data.len() as u32);
+        env.write_sysfs("sys/firmware/acpi/tables/BERT", &bert_hdr);
+        env.write_sysfs("sys/firmware/acpi/tables/data/BERT", &bert_data);
+
+        env.run_collect_force();
+        let (_inc_dir, report) = env.load_latest_report();
+        assert_eq!(report["verdict"]["priority"], "P2");
+        assert_eq!(report["verdict"]["category"], "pcie_fatal");
+
+        let events = report["events"].as_array().expect("events array");
+        let pcie_ev = events
+            .iter()
+            .find(|e| e["code"] == "CPER_PCIE_FATAL")
+            .expect("CPER_PCIE_FATAL event");
+        assert_eq!(pcie_ev["details"]["bdf"], "0000:0a:00.0");
+        assert_eq!(pcie_ev["details"]["port_type_name"], "RootPort");
+        let uncor_flags: Vec<&str> = pcie_ev["details"]["aer_uncor_flags"]
+            .as_array()
+            .expect("aer_uncor_flags array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            uncor_flags.contains(&"SurpriseDown") && uncor_flags.contains(&"CompletionTimeout"),
+            "expected SurpriseDown & CompletionTimeout in aer_uncor_flags: {uncor_flags:?}"
+        );
+        let summary = pcie_ev["summary"].as_str().expect("pcie summary");
+        assert!(
+            summary.contains("0000:0a:00.0")
+                && summary.contains("SurpriseDown")
+                && summary.contains("CompletionTimeout"),
+            "expected BDF and AER flag names in summary: {summary}"
+        );
+    }
+}
+
+#[test]
+fn e2e_28_multi_vendor_oem_sel_and_unknown_safe_fallback() {
+    let base_ts: u32 = 1_700_280_000;
+    let mut sel_time = vec![0x00u8];
+    sel_time.extend_from_slice(&base_ts.to_le_bytes());
+
+    // (a) Supermicro (IANA 10876) Type 0x02 0x0C Memory UE with OEM ed2=0x01, ed3=0x00 -> CPU1 DIMMA2
+    {
+        let env = TestEnv::new("28a-v030-oem-supermicro");
+        env.write_base_host("b2800000-0000-0000-0000-000000000001", "node-sim-01");
+        env.write_sysfs(
+            "hwbox_fixture/ipmi/device_id.bin",
+            &build_ipmi_device_id(10_876),
+        );
+        env.write_sysfs("hwbox_fixture/ipmi/sel_time.bin", &sel_time);
+        let rec = build_sel_type02(1, base_ts - 5, 0x0C, 0x11, 0x6F, [0xA1, 0x01, 0x00]);
+        env.write_sysfs("hwbox_fixture/ipmi/sel_entries.bin", &rec);
+
+        env.run_collect_force();
+        let (_inc_dir, report) = env.load_latest_report();
+        assert_eq!(report["verdict"]["priority"], "P2");
+        assert_eq!(report["verdict"]["category"], "memory_ecc_ue");
+        let events = report["events"].as_array().expect("events array");
+        let ev = events
+            .iter()
+            .find(|e| e["code"] == "IPMI_SEL_MEM_UE")
+            .expect("Supermicro IPMI_SEL_MEM_UE event");
+        assert_eq!(ev["details"]["dimm_slot"], "CPU1 DIMMA2");
+        assert!(
+            ev["summary"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("CPU1 DIMMA2"),
+            "expected CPU1 DIMMA2 in summary: {}",
+            ev["summary"]
+        );
+    }
+
+    // (b) Dell (IANA 674) PCIe Fatal OEM SEL -> P2 + pcie_fatal + IPMI_SEL_OEM_PCIE_FATAL
+    {
+        let env = TestEnv::new("28b-v030-oem-dell-pcie");
+        env.write_base_host("b2800000-0000-0000-0000-000000000002", "node-sim-01");
+        env.write_sysfs(
+            "hwbox_fixture/ipmi/device_id.bin",
+            &build_ipmi_device_id(674),
+        );
+        env.write_sysfs("hwbox_fixture/ipmi/sel_time.bin", &sel_time);
+        let rec = build_sel_oem_timestamped(2, 0xC0, base_ts - 4, 674, [0x02, 0, 0, 0, 0, 0]);
+        env.write_sysfs("hwbox_fixture/ipmi/sel_entries.bin", &rec);
+
+        env.run_collect_force();
+        let (_inc_dir, report) = env.load_latest_report();
+        assert_eq!(report["verdict"]["priority"], "P2");
+        assert_eq!(report["verdict"]["category"], "pcie_fatal");
+        let events = report["events"].as_array().expect("events array");
+        assert!(
+            events
+                .iter()
+                .any(|e| e["code"] == "IPMI_SEL_OEM_PCIE_FATAL"),
+            "expected IPMI_SEL_OEM_PCIE_FATAL event: {events:?}"
+        );
+    }
+
+    // (c) HPE (IANA 47196) Thermal Shutdown OEM SEL -> P1 + thermal_trip + IPMI_SEL_OEM_THERMAL_TRIP
+    {
+        let env = TestEnv::new("28c-v030-oem-hpe-thermal");
+        env.write_base_host("b2800000-0000-0000-0000-000000000003", "node-sim-01");
+        env.write_sysfs(
+            "hwbox_fixture/ipmi/device_id.bin",
+            &build_ipmi_device_id(47_196),
+        );
+        env.write_sysfs("hwbox_fixture/ipmi/sel_time.bin", &sel_time);
+        let rec = build_sel_type02(3, base_ts - 3, 0xC3, 0x05, 0x6F, [0x01, 0x00, 0x00]);
+        env.write_sysfs("hwbox_fixture/ipmi/sel_entries.bin", &rec);
+
+        env.run_collect_force();
+        let (_inc_dir, report) = env.load_latest_report();
+        assert_eq!(report["verdict"]["priority"], "P1");
+        assert_eq!(report["verdict"]["category"], "thermal_trip");
+        let events = report["events"].as_array().expect("events array");
+        assert!(
+            events
+                .iter()
+                .any(|e| e["code"] == "IPMI_SEL_OEM_THERMAL_TRIP"),
+            "expected IPMI_SEL_OEM_THERMAL_TRIP event: {events:?}"
+        );
+    }
+
+    // (d) HPE (IANA 11) ASR Watchdog OEM SEL -> P3 + watchdog_timeout + IPMI_SEL_OEM_WATCHDOG_ASR
+    {
+        let env = TestEnv::new("28d-v030-oem-hpe-asr");
+        env.write_base_host("b2800000-0000-0000-0000-000000000004", "node-sim-01");
+        env.write_sysfs(
+            "hwbox_fixture/ipmi/device_id.bin",
+            &build_ipmi_device_id(11),
+        );
+        env.write_sysfs("hwbox_fixture/ipmi/sel_time.bin", &sel_time);
+        let rec = build_sel_oem_timestamped(4, 0xC0, base_ts - 2, 11, [0x02, 0, 0, 0, 0, 0]);
+        env.write_sysfs("hwbox_fixture/ipmi/sel_entries.bin", &rec);
+
+        env.run_collect_force();
+        let (_inc_dir, report) = env.load_latest_report();
+        assert_eq!(report["verdict"]["priority"], "P3");
+        assert_eq!(report["verdict"]["category"], "watchdog_timeout");
+        let events = report["events"].as_array().expect("events array");
+        assert!(
+            events
+                .iter()
+                .any(|e| e["code"] == "IPMI_SEL_OEM_WATCHDOG_ASR"),
+            "expected IPMI_SEL_OEM_WATCHDOG_ASR event: {events:?}"
+        );
+    }
+
+    // (e) Unknown IANA 99999 (0x01869F) OEM SEL -> strictly IPMI_SEL_OEM_RAW + info + P4 (no escalation)
+    {
+        let env = TestEnv::new("28e-v030-oem-unknown-raw");
+        env.write_base_host("b2800000-0000-0000-0000-000000000005", "node-sim-01");
+        env.write_sysfs(
+            "hwbox_fixture/ipmi/device_id.bin",
+            &build_ipmi_device_id(99_999),
+        );
+        env.write_sysfs("hwbox_fixture/ipmi/sel_time.bin", &sel_time);
+        let rec = build_sel_oem_timestamped(
+            5,
+            0xC0,
+            base_ts - 1,
+            99_999,
+            [0x01, 0x02, 0x03, 0x04, 0x05, 0x06],
+        );
+        env.write_sysfs("hwbox_fixture/ipmi/sel_entries.bin", &rec);
+
+        env.run_collect_force();
+        let (_inc_dir, report) = env.load_latest_report();
+        assert_eq!(
+            report["verdict"]["priority"], "P4",
+            "unknown IANA OEM SEL must NEVER escalate to P1/P2/P3"
+        );
+        let events = report["events"].as_array().expect("events array");
+        assert_eq!(
+            events.len(),
+            1,
+            "expected exactly 1 raw OEM SEL event: {events:?}"
+        );
+        assert_eq!(events[0]["code"], "IPMI_SEL_OEM_RAW");
+        assert_eq!(events[0]["severity"], "info");
+        assert_eq!(events[0]["details"]["iana_id"], 99_999);
+        assert_eq!(events[0]["details"]["vendor"], "Unknown(iana=99999)");
     }
 }

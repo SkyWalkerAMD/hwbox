@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Cross-distro container smoke test for hwbox RPM/DEB packages.
+# Usage: tests/distro_smoke.sh <package-path (.rpm|.deb)> [expected-version]
+
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
+    echo "Usage: $0 <package-path (.rpm|.deb)> [expected-version]" >&2
+    exit 2
+fi
+
+PKG="$1"
+EXPECTED_VERSION="${2:-0.3.0}"
+
+if [ ! -f "$PKG" ]; then
+    echo "error: package file not found: $PKG" >&2
+    exit 1
+fi
+
+case "$PKG" in
+    *.rpm)
+        PKG_TYPE="rpm"
+        ;;
+    *.deb)
+        PKG_TYPE="deb"
+        ;;
+    *)
+        echo "error: unsupported package extension (expected .rpm or .deb): $PKG" >&2
+        exit 1
+        ;;
+esac
+
+TMP_STATE=""
+cleanup() {
+    if [ -n "${TMP_STATE:-}" ] && [ -d "${TMP_STATE}" ]; then
+        rm -rf "${TMP_STATE}"
+    fi
+}
+trap cleanup EXIT
+
+echo "[smoke] Installing ${PKG_TYPE} package: ${PKG}"
+if [ "$PKG_TYPE" = "rpm" ]; then
+    rpm -ivh "$PKG"
+else
+    dpkg -i "$PKG"
+fi
+
+echo "[smoke] Verifying binary version (expected: hwbox ${EXPECTED_VERSION})"
+ACTUAL_VERSION="$(/usr/bin/hwbox --version)"
+if [ "$ACTUAL_VERSION" != "hwbox ${EXPECTED_VERSION}" ]; then
+    echo "error: unexpected version output: got '${ACTUAL_VERSION}', expected 'hwbox ${EXPECTED_VERSION}'" >&2
+    exit 1
+fi
+
+echo "[smoke] Verifying installed directories, example configs, and systemd units"
+if [ ! -d /etc/hwbox/providers.d ]; then
+    echo "error: /etc/hwbox/providers.d directory missing" >&2
+    exit 1
+fi
+PROV_MODE="$(stat -c '%a' /etc/hwbox/providers.d)"
+if [ "$PROV_MODE" != "755" ]; then
+    echo "error: /etc/hwbox/providers.d mode is ${PROV_MODE}, expected 755" >&2
+    exit 1
+fi
+
+for cfg_file in \
+    /etc/hwbox/hwbox.toml.example \
+    /etc/hwbox/providers.d/90-custom-json.toml.example; do
+    if [ ! -f "$cfg_file" ]; then
+        echo "error: missing example config file: $cfg_file" >&2
+        exit 1
+    fi
+done
+
+for unit in \
+    hwbox-collect.service \
+    hwbox-watch.service \
+    hwbox-receiver.service; do
+    if [ ! -f "/usr/lib/systemd/system/${unit}" ] && [ ! -f "/lib/systemd/system/${unit}" ]; then
+        echo "error: missing systemd unit file: ${unit}" >&2
+        exit 1
+    fi
+done
+
+echo "[smoke] Running offline doctor/collect/analyze/api checks in temporary state dir"
+TMP_STATE="$(mktemp -d /tmp/hwbox-smoke.XXXXXX)"
+
+/usr/bin/hwbox doctor --state-dir "${TMP_STATE}" >/dev/null
+/usr/bin/hwbox collect --force --state-dir "${TMP_STATE}" >/dev/null
+/usr/bin/hwbox analyze latest --state-dir "${TMP_STATE}" >/dev/null
+
+API_STDOUT="${TMP_STATE}/api-status.out"
+API_STDERR="${TMP_STATE}/api-status.err"
+/usr/bin/hwbox api status --api 1 --state-dir "${TMP_STATE}" >"${API_STDOUT}" 2>"${API_STDERR}"
+
+if [ -s "${API_STDERR}" ]; then
+    echo "error: hwbox api status wrote non-empty stderr:" >&2
+    cat "${API_STDERR}" >&2
+    exit 1
+fi
+
+LINE_COUNT="$(wc -l < "${API_STDOUT}" | tr -d '[:space:]')"
+if [ "$LINE_COUNT" != "1" ]; then
+    echo "error: hwbox api status stdout expected 1 line, got ${LINE_COUNT}" >&2
+    cat "${API_STDOUT}" >&2
+    exit 1
+fi
+
+if ! grep -Fq '"ok":true' "${API_STDOUT}"; then
+    echo "error: hwbox api status stdout missing '\"ok\":true':" >&2
+    cat "${API_STDOUT}" >&2
+    exit 1
+fi
+
+echo "[smoke] Verifying idempotent in-place upgrade / reinstall"
+if [ "$PKG_TYPE" = "rpm" ]; then
+    rpm -Uvh --replacepkgs "$PKG"
+else
+    dpkg -i "$PKG"
+fi
+
+REINSTALLED_VERSION="$(/usr/bin/hwbox --version)"
+if [ "$REINSTALLED_VERSION" != "hwbox ${EXPECTED_VERSION}" ]; then
+    echo "error: unexpected version after reinstall: '${REINSTALLED_VERSION}'" >&2
+    exit 1
+fi
+
+echo "[smoke] Verifying clean uninstall"
+if [ "$PKG_TYPE" = "rpm" ]; then
+    rpm -e hwbox
+else
+    dpkg -r hwbox
+fi
+
+if [ -e /usr/bin/hwbox ]; then
+    echo "error: /usr/bin/hwbox still exists after uninstall" >&2
+    exit 1
+fi
+
+echo "[smoke] PASS (${PKG_TYPE}, hwbox ${EXPECTED_VERSION})"

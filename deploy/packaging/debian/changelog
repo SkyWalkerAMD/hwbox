@@ -1,3 +1,21 @@
+hwbox (0.3.0-1) unstable; urgency=medium
+
+  * Release v0.3.0:
+    - Deepen UEFI 2.10 CPER decoding (IA32/X64 Processor Cache/TLB/Bus/MS Check
+      with CPUID signature and bounded Context Info, Platform Memory 1/2 with
+      all 16 memory_error_type names and SMBIOS Type 17 DIMM correlation, PCIe
+      packed BDF and full 96-byte AER bit decoding).
+    - Add server motherboard OEM SEL dictionary (IANA PEN table for Supermicro,
+      Dell, HPE, Intel, Lenovo, ASUSTeK, OpenBMC; dual-path Type 0x02 and Type
+      0xC0..=0xFF decoding; IPMI_SEL_OEM_RAW zero-false-positive fallback;
+      P1/P2/P3 classifier linkage).
+    - Harden cross-distro RPM/DEB packaging (_binary_payload w2.xzdio,
+      AutoReqProv: no, dh_builddeb -- -Zxz, container-safe scriptlets), add
+      tests/distro_smoke.sh, and expand CI to an 8-distro container smoke
+      matrix (CentOS 7.9 through Ubuntu 26.04).
+
+ -- hwbox Maintainers <maintainers@example.invalid>  Thu, 03 Dec 2026 08:30:00 +0900
+
 hwbox (0.2.0-1) unstable; urgency=medium
 
   * Release v0.2.0:

@@ -3,6 +3,23 @@
 All notable changes to `hwbox` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [0.3.0] - 2026-12-03
+
+Deep UEFI 2.10 CPER decoding, multi-vendor server motherboard OEM SEL dictionary, and 8-distro cross-Linux RPM/DEB container smoke verification.
+
+### Added
+- **UEFI 2.10 Deep CPER Decoding (`hwbox-decode/src/cper.rs`, `hwbox-cli/src/commands/collect.rs`)**:
+  - **IA32/X64 Processor Error (`DC3EA0B0-A144-4797-B95B-53FA242B6E1D`)**: Decodes all 4 UEFI 2.10 Error Type GUIDs (Cache Check, TLB Check, Bus Check, MS Check) with exact Table N.5–N.8 `check_info` bitfields (transaction type, operation, level, `PCC`, `UC`, `PreciseIP`, `RestartableIP`, `Overflow`, Bus timeout/participation/address-space), CPUID family/model/stepping signature, target/requestor/responder/IP fields, and bounded Processor Context Information blocks.
+  - **Platform Memory 1 & 2 (`A5BC1114`, `61EC04FC`)**: Decodes all 16 UEFI `memory_error_type` names and correlates SMBIOS Type 17 `module_handle` directly to physical DIMM locators, manufacturers, part numbers, and serial numbers during `hwbox collect`.
+  - **PCIe Error (`D995E954`)**: Decodes packed BDF (`segment@33..35`, `bus@35`) and full 96-byte AER uncorrectable/correctable status register bit names.
+- **Server Motherboard OEM SEL Dictionary (`hwbox-decode/src/ipmi_sel.rs`, `ipmi.rs`, `classifier.rs`)**:
+  - Added IANA Private Enterprise Number (PEN) vendor dictionary covering Supermicro (`10876`), Dell (`674`), HPE (`11` / `47196`), Intel (`343`), Lenovo (`19046` / `20301`), ASUSTeK (`2623`), and OpenBMC (`49871`).
+  - Implemented dual-path OEM SEL decoding for both Type `0x02` vendor sensors (including Supermicro Memory `0x0C` DIMM slot extraction such as `CPU1 DIMMA2`) and Type `0xC0..=0xDF` timestamped / `0xE0..=0xFF` non-timestamped OEM records, preserving `iana_id`, `vendor`, `record_type`, `dimm_slot`, and `raw_hex` in event details.
+  - Enforced zero-false-positive fallback: any unknown vendor or unrecognized OEM payload decodes strictly to `IPMI_SEL_OEM_RAW` (`Severity::Info`) and never triggers P1–P3 verdicts; confirmed OEM fault codes (`IPMI_SEL_OEM_THERMAL_TRIP`, `IPMI_SEL_OEM_VRM_FAULT`, `IPMI_SEL_OEM_PSU_FAIL`, `IPMI_SEL_OEM_AC_LOST`, `IPMI_SEL_OEM_MEM_UE`, `IPMI_SEL_OEM_PCIE_FATAL`, `IPMI_SEL_OEM_CPU_IERR`, `IPMI_SEL_OEM_WATCHDOG_ASR`) wire cleanly into the P1/P2/P3 classifier.
+- **Cross-Distro RPM/DEB Packaging & 8-Distro CI Smoke Matrix (`deploy/packaging/`, `tests/distro_smoke.sh`, `.github/workflows/ci.yml`, `tests/audit_cleanroom.py`)**:
+  - Hardened `hwbox.spec` (`_binary_payload w2.xzdio`, `_source_payload w2.xzdio`, `AutoReqProv: no`, container-safe systemd scriptlets) and Debian packaging (`override_dh_builddeb: dh_builddeb -- -Zxz`, `dpkg-deb -Zxz`) for seamless installation across legacy and modern RPM/DEB toolchains.
+  - Added `tests/distro_smoke.sh` (install, version/permissions/unit check, offline `doctor`/`collect`/`analyze`/`api status` 0-stderr check, idempotent upgrade, and clean uninstall) and an 8-distro CI container smoke matrix covering CentOS 7.9, Rocky Linux 8/9/10, Debian 12, and Ubuntu 22.04/24.04/26.04, gated by packaging compatibility assertions in `tests/audit_cleanroom.py`.
+
 ## [0.2.0] - 2026-12-02
 
 Authenticated off-box UDP blackbox mirroring, offline ring analysis, expanded read-only Intel PCH / AMD FCH chipset reset whitelists, and Channel B Rust/C11 reference clients.

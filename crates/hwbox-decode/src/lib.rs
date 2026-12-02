@@ -6,6 +6,7 @@ pub mod cper;
 pub mod cursor;
 pub mod edac;
 pub mod ipmi;
+pub mod ipmi_sel;
 pub mod kmsg;
 pub mod nvme;
 pub mod pcie_aer;
