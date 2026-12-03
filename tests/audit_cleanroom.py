@@ -618,6 +618,33 @@ def check_packaging_compat_and_ci_matrix(errors: list[str]) -> None:
                     )
 
 
+def check_bilingual_readme(errors: list[str]) -> None:
+    en_path = REPO_ROOT / "README.md"
+    zh_path = REPO_ROOT / "README.zh-CN.md"
+
+    en_text: str | None = None
+    zh_text: str | None = None
+
+    if not en_path.is_file():
+        errors.append("[docs] missing required README.md")
+    else:
+        en_text = en_path.read_text(encoding="utf-8")
+        if not en_text.strip():
+            errors.append("[docs] README.md must be non-empty")
+
+    if not zh_path.is_file():
+        errors.append("[docs] missing required README.zh-CN.md")
+    else:
+        zh_text = zh_path.read_text(encoding="utf-8")
+        if not zh_text.strip():
+            errors.append("[docs] README.zh-CN.md must be non-empty")
+
+    if en_text is not None and "README.zh-CN.md" not in en_text:
+        errors.append("[docs] README.md must cross-link README.zh-CN.md")
+    if zh_text is not None and "README.md" not in zh_text:
+        errors.append("[docs] README.zh-CN.md must cross-link README.md")
+
+
 def main() -> int:
     errors: list[str] = []
 
@@ -626,6 +653,7 @@ def main() -> int:
     check_transmute_and_devmem(errors)
     check_forbidden_dependencies(errors)
     check_packaging_compat_and_ci_matrix(errors)
+    check_bilingual_readme(errors)
 
     if errors:
         sys.stderr.write(f"audit_cleanroom: FAILED with {len(errors)} violation(s):\n")
@@ -635,7 +663,7 @@ def main() -> int:
 
     print(
         "audit_cleanroom: OK (clean-room, unsafe boundary, transmute/devmem, deps, "
-        "packaging/ci, UTF-8/LF, pure-ASCII release.ps1)"
+        "packaging/ci, bilingual README, UTF-8/LF, pure-ASCII release.ps1)"
     )
     return 0
 

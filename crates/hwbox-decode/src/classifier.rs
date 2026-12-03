@@ -1,7 +1,7 @@
 //! P0-P4 reboot root-cause classifier, confidence/conflict analysis, and P4 silent-reset
 //! blackbox telemetry window statistics.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hwbox_proto::fault::{FaultEvent, Severity, Subsystem};
 use hwbox_proto::hash::boot_id_hash;
@@ -902,12 +902,57 @@ fn is_shutdown_marker_superseded(
     false
 }
 
+fn group_frame_refs_by_boot_newest_first<'a>(
+    frames: &'a [IngestFrameV1],
+) -> Vec<(u64, Vec<&'a IngestFrameV1>)> {
+    let mut by_boot: BTreeMap<u64, Vec<&'a IngestFrameV1>> = BTreeMap::new();
+    for frame in frames {
+        by_boot.entry(frame.boot_id_hash).or_default().push(frame);
+    }
+
+    let mut groups: Vec<(u64, Vec<&'a IngestFrameV1>)> = by_boot
+        .into_iter()
+        .map(|(h, mut group_frames)| {
+            group_frames.sort_by_key(|f| (f.seq, f.mono_ns));
+            (h, group_frames)
+        })
+        .collect();
+
+    groups.sort_by(|a, b| {
+        let key_a =
+            a.1.iter()
+                .map(|f| (f.seq, f.mono_ns))
+                .max()
+                .unwrap_or((0, 0));
+        let key_b =
+            b.1.iter()
+                .map(|f| (f.seq, f.mono_ns))
+                .max()
+                .unwrap_or((0, 0));
+        key_b.cmp(&key_a).then_with(|| a.0.cmp(&b.0))
+    });
+    groups
+}
+
 fn select_relevant_frames<'a>(input: &ClassificationInput<'a>) -> Vec<&'a IngestFrameV1> {
     if input.blackbox_frames.is_empty() {
         return Vec::new();
     }
 
-    let mut chosen: Vec<&'a IngestFrameV1> = if input.boot_changed {
+    let mut chosen: Vec<&'a IngestFrameV1> = if input.kind == IncidentKind::RuntimeFault {
+        if !input.current_boot_id.trim().is_empty()
+            && input.blackbox_frames.iter().any(|f| f.boot_id_hash != 0)
+        {
+            let cur_hash = boot_id_hash(input.current_boot_id);
+            input
+                .blackbox_frames
+                .iter()
+                .filter(|f| f.boot_id_hash == cur_hash)
+                .collect()
+        } else {
+            input.blackbox_frames.iter().collect()
+        }
+    } else if input.boot_changed {
         if let Some(prev) = input.prev_boot_id.filter(|s| !s.trim().is_empty()) {
             // Strict boot_id isolation: when prev_boot_id is known, NEVER fall back to
             // current_boot_id or unrelated boots if prev_boot_id has zero frames.
@@ -946,12 +991,62 @@ fn select_relevant_frames<'a>(input: &ClassificationInput<'a>) -> Vec<&'a Ingest
     } else if !input.current_boot_id.trim().is_empty()
         && input.blackbox_frames.iter().any(|f| f.boot_id_hash != 0)
     {
+        // BootCollect with `!boot_changed` (same-boot `--force`): anchor to the previous boot's
+        // ring frames whenever available so post-crash `--force` re-collection preserves the
+        // crash-boot telemetry tail.
+        let cur_trimmed = input.current_boot_id.trim();
         let cur_hash = boot_id_hash(input.current_boot_id);
-        input
+        let prev_trimmed = input.prev_boot_id.map(str::trim).filter(|s| !s.is_empty());
+
+        let prev_matched: Option<Vec<&'a IngestFrameV1>> = input
+            .prev_boot_id
+            .filter(|p| !p.trim().is_empty() && p.trim() != cur_trimmed)
+            .and_then(|prev| {
+                let prev_hash = boot_id_hash(prev);
+                let matched: Vec<&'a IngestFrameV1> = input
+                    .blackbox_frames
+                    .iter()
+                    .filter(|f| f.boot_id_hash == prev_hash)
+                    .collect();
+                (!matched.is_empty()).then_some(matched)
+            });
+
+        if let Some(matched) = prev_matched {
+            matched
+        } else if !input
             .blackbox_frames
             .iter()
-            .filter(|f| f.boot_id_hash == cur_hash)
-            .collect()
+            .any(|f| f.boot_id_hash == cur_hash)
+        {
+            // Caller already anchored a historical boot (no current-boot frames present).
+            let groups = group_frame_refs_by_boot_newest_first(input.blackbox_frames);
+            groups
+                .into_iter()
+                .next()
+                .map(|(_, frames)| frames)
+                .unwrap_or_default()
+        } else if prev_trimmed != Some(cur_trimmed) {
+            let groups = group_frame_refs_by_boot_newest_first(input.blackbox_frames);
+            if groups.len() >= 2 && groups[0].0 == cur_hash {
+                groups
+                    .into_iter()
+                    .nth(1)
+                    .map(|(_, frames)| frames)
+                    .unwrap_or_default()
+            } else {
+                input
+                    .blackbox_frames
+                    .iter()
+                    .filter(|f| f.boot_id_hash == cur_hash)
+                    .collect()
+            }
+        } else {
+            input
+                .blackbox_frames
+                .iter()
+                .filter(|f| f.boot_id_hash == cur_hash)
+                .collect()
+        }
     } else {
         input.blackbox_frames.iter().collect()
     };
@@ -3037,5 +3132,97 @@ mod tests {
         assert!(!direct
             .missing_metrics
             .contains(&"throttle_flags".to_string()));
+    }
+
+    #[test]
+    fn fix_a_same_boot_force_anchors_prev_boot_and_runtime_fault_stays_current_boot() {
+        let mut f_prev = make_frame(10, "boot-prev", 90);
+        f_prev.set_pkg_power_mw(Some(315_000));
+        let mut f_curr = make_frame(20, "boot-curr", 15);
+        f_curr.set_pkg_power_mw(Some(85_000));
+
+        // 1. Same-boot --force with distinct prev_boot_id matching ring -> anchors boot-prev.
+        let out_p1 = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[],
+            blackbox_frames: &[f_prev.clone(), f_curr.clone()],
+            prev_boot_id: Some("boot-prev"),
+            current_boot_id: "boot-curr",
+            boot_changed: false,
+        });
+        let tail_p1 = out_p1
+            .blackbox_tail_summary
+            .expect("anchored prev boot tail summary");
+        assert_eq!(tail_p1.boot_id_hash, boot_id_hash("boot-prev"));
+        assert_eq!(tail_p1.pkg_power_w, Some(315.0));
+
+        // 2. Caller already anchored a historical boot (no cur_hash in blackbox_frames) -> newest group present.
+        let mut f_hist = make_frame(5, "boot-hist", 50);
+        f_hist.set_pkg_power_mw(Some(275_000));
+        let out_p2 = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[],
+            blackbox_frames: &[f_hist],
+            prev_boot_id: Some("boot-unmatched"),
+            current_boot_id: "boot-curr",
+            boot_changed: false,
+        });
+        let tail_p2 = out_p2
+            .blackbox_tail_summary
+            .expect("pre-anchored historical boot tail summary");
+        assert_eq!(tail_p2.boot_id_hash, boot_id_hash("boot-hist"));
+        assert_eq!(tail_p2.pkg_power_w, Some(275.0));
+
+        // 3. Missing/unmatched prev_boot_id with 2-boot ring (newest == cur_hash) -> second-newest boot.
+        let out_p3 = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[],
+            blackbox_frames: &[f_prev.clone(), f_curr.clone()],
+            prev_boot_id: None,
+            current_boot_id: "boot-curr",
+            boot_changed: false,
+        });
+        let tail_p3 = out_p3
+            .blackbox_tail_summary
+            .expect("second-newest boot tail summary");
+        assert_eq!(tail_p3.boot_id_hash, boot_id_hash("boot-prev"));
+        assert_eq!(tail_p3.pkg_power_w, Some(315.0));
+
+        // 4. Single-boot ring containing ONLY current_boot_id -> selects cur_hash.
+        let out_p4 = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[],
+            blackbox_frames: std::slice::from_ref(&f_curr),
+            prev_boot_id: None,
+            current_boot_id: "boot-curr",
+            boot_changed: false,
+        });
+        let tail_p4 = out_p4
+            .blackbox_tail_summary
+            .expect("single-boot current tail summary");
+        assert_eq!(tail_p4.boot_id_hash, boot_id_hash("boot-curr"));
+        assert_eq!(tail_p4.pkg_power_w, Some(85.0));
+
+        // 5. RuntimeFault ALWAYS strictly selects current_boot_id, even when prev_boot_id matches.
+        let rt_ev = FaultEvent::new(
+            "pcie-aer-1",
+            Subsystem::PcieAer,
+            Severity::Fatal,
+            "PCIE_AER_FATAL",
+            "Runtime PCIe AER fatal",
+        );
+        let out_rt = classify_incident(&ClassificationInput {
+            kind: IncidentKind::RuntimeFault,
+            events: &[rt_ev],
+            blackbox_frames: &[f_prev, f_curr],
+            prev_boot_id: Some("boot-prev"),
+            current_boot_id: "boot-curr",
+            boot_changed: false,
+        });
+        let tail_rt = out_rt
+            .blackbox_tail_summary
+            .expect("runtime fault tail summary");
+        assert_eq!(tail_rt.boot_id_hash, boot_id_hash("boot-curr"));
+        assert_eq!(tail_rt.pkg_power_w, Some(85.0));
     }
 }

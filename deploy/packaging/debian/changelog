@@ -1,3 +1,21 @@
+hwbox (0.3.3-1) unstable; urgency=medium
+
+  * Release v0.3.3:
+    - Fix same-boot `hwbox collect --force` blackbox ring anchoring across
+      collect and classifier (3-tier priority: distinct prev_boot_id match,
+      second-newest boot in multi-boot ring, current-boot snapshot fallback
+      only) and enforce monotonic prev_boot_end_s <= curr_boot_start_s in
+      wtmp boot_continuity.
+    - Upgrade BMC SEL dual-clock alignment to an O(N) 2-state deterministic
+      DP solver so delayed post-crash inspections (+5.5h/+24h/+72h, positive
+      or negative delta_s) preserve exact chronological UTC ordering with zero
+      single-clock regression.
+    - Add production bilingual user manuals (README.md and README.zh-CN.md)
+      and bundle README.zh-CN.md across RPM, DEB, and static musl packages
+      with automated clean-room cross-link guardrails.
+
+ -- hwbox Maintainers <maintainers@example.invalid>  Thu, 03 Dec 2026 20:30:00 +0900
+
 hwbox (0.3.2-1) unstable; urgency=medium
 
   * Release v0.3.2:

@@ -441,7 +441,7 @@ pub fn compute_boot_continuity(
             .find_map(|(k, ts)| (*k == LifecycleKind::Shutdown).then_some(*ts).flatten()),
     };
 
-    let (prev_boot_end_s, prev_boot_end_source) = if let Some(sd_s) = shutdown_before_curr_s {
+    let (raw_end_s, raw_end_source) = if let Some(sd_s) = shutdown_before_curr_s {
         (Some(sd_s), Some("wtmp_shutdown".to_string()))
     } else if let Some(tail_s) = prev_boot_tail_s.filter(|&ts| ts > 0) {
         let src = prev_boot_tail_source
@@ -452,6 +452,14 @@ pub fn compute_boot_continuity(
         (Some(tail_s), Some(src))
     } else {
         (None, None)
+    };
+
+    // Enforce strict monotonic invariant: prev_boot_end_s <= curr_boot_start_s whenever
+    // curr_boot_start_s is known. Reject any candidate exceeding curr_boot_start_s.
+    let (prev_boot_end_s, prev_boot_end_source) = match (raw_end_s, curr_boot_start_s) {
+        (Some(end_s), Some(curr_s)) if end_s > curr_s => (None, None),
+        (Some(end_s), _) => (Some(end_s), raw_end_source),
+        (None, _) => (None, None),
     };
 
     let prev_boot_uptime_s = match (prev_boot_start_s, prev_boot_end_s) {
@@ -811,5 +819,82 @@ shutdown system down  6.8.0-sim Wed Dec  2 15:58:30 2026 - Wed Dec  2 16:00:00 2
         );
         assert_eq!(clean_cont.prev_boot_uptime_s, Some(1_000));
         assert_eq!(clean_cont.downtime_s, Some(50));
+    }
+
+    #[test]
+    fn compute_boot_continuity_enforces_monotonic_prev_boot_end_le_curr_boot_start() {
+        // Two unclean boots: prev start = 1_700_003_000, curr start = 1_700_003_500.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&make_utmp_chunk(
+            UT_BOOT_TIME,
+            0,
+            "~",
+            "reboot",
+            "6.8",
+            1_700_003_000,
+        ));
+        raw.extend_from_slice(&make_utmp_chunk(
+            UT_BOOT_TIME,
+            0,
+            "~",
+            "reboot",
+            "6.8",
+            1_700_003_500,
+        ));
+        let summary = parse_wtmp_binary(&raw);
+
+        // 1. Future prev_boot_tail_s (> curr_boot_start_s) MUST be rejected completely.
+        let rejected =
+            compute_boot_continuity(&summary, Some(1_700_003_900), Some("blackbox_tail"), None);
+        assert_eq!(rejected.prev_boot_start_s, Some(1_700_003_000));
+        assert_eq!(rejected.curr_boot_start_s, Some(1_700_003_500));
+        assert_eq!(rejected.prev_boot_end_s, None);
+        assert_eq!(rejected.prev_boot_end_utc, None);
+        assert_eq!(rejected.prev_boot_end_source, None);
+        assert_eq!(rejected.downtime_s, None);
+        assert_eq!(rejected.prev_boot_uptime_s, None);
+
+        // 2. Valid prev_boot_tail_s <= curr_boot_start_s computes exact downtime and uptime.
+        let valid =
+            compute_boot_continuity(&summary, Some(1_700_003_420), Some("blackbox_tail"), None);
+        assert_eq!(valid.prev_boot_end_s, Some(1_700_003_420));
+        assert!(valid.prev_boot_end_utc.is_some());
+        assert_eq!(valid.prev_boot_end_source.as_deref(), Some("blackbox_tail"));
+        assert_eq!(valid.prev_boot_uptime_s, Some(420));
+        assert_eq!(valid.downtime_s, Some(80));
+
+        // 3. Corrupt wtmp shutdown timestamp > curr_boot_start_s MUST also be rejected.
+        let mut skewed_raw = Vec::new();
+        skewed_raw.extend_from_slice(&make_utmp_chunk(
+            UT_BOOT_TIME,
+            0,
+            "~",
+            "reboot",
+            "6.8",
+            1_700_003_000,
+        ));
+        skewed_raw.extend_from_slice(&make_utmp_chunk(
+            UT_RUN_LVL,
+            0,
+            "~",
+            "shutdown",
+            "6.8",
+            1_700_004_000,
+        ));
+        skewed_raw.extend_from_slice(&make_utmp_chunk(
+            UT_BOOT_TIME,
+            0,
+            "~",
+            "reboot",
+            "6.8",
+            1_700_003_500,
+        ));
+        let skewed_summary = parse_wtmp_binary(&skewed_raw);
+        let skewed_cont = compute_boot_continuity(&skewed_summary, None, None, None);
+        assert_eq!(skewed_cont.prev_boot_end_s, None);
+        assert_eq!(skewed_cont.prev_boot_end_utc, None);
+        assert_eq!(skewed_cont.prev_boot_end_source, None);
+        assert_eq!(skewed_cont.downtime_s, None);
+        assert_eq!(skewed_cont.prev_boot_uptime_s, None);
     }
 }

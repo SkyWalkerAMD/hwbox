@@ -23,9 +23,11 @@ use hwbox_decode::ipmi::{
     RestartCause,
 };
 use hwbox_decode::timeline::build_timeline;
-use hwbox_decode::wtmp::{UTMP_RECORD_SIZE, UT_BOOT_TIME, UT_RUN_LVL};
+use hwbox_decode::wtmp::{
+    compute_boot_continuity, parse_wtmp_binary, UTMP_RECORD_SIZE, UT_BOOT_TIME, UT_RUN_LVL,
+};
 use hwbox_os::fs_atomic::write_file_atomic;
-use hwbox_proto::hash::sha256_hex;
+use hwbox_proto::hash::{boot_id_hash, sha256_hex};
 use hwbox_proto::ingest::{
     IngestFrameV1, FRAME_MAGIC, FRAME_SIZE, FRAME_TYPE_FAULT_PULSE, FRAME_TYPE_MARKER,
     FRAME_TYPE_TELEMETRY, MARKER_RUNTIME_FAULT, MARKER_SERVICE_STOP, MARKER_SHUTDOWN_SIGNAL,
@@ -3132,19 +3134,44 @@ fn e2e_18_v012_cross_boot_id_ring_isolation() {
         "unexpected boot_A blackbox_ring detail"
     );
 
-    // Step 2: Subsequent `hwbox collect --force` on same boot_B must isolate ONLY boot_B frames.
+    // Step 2: Subsequent `hwbox collect --force` on same boot_B (v0.3.3 Fix A) must continue
+    // anchoring boot_A (prev_boot_id) rather than bleeding boot_B's MARKER_SHUTDOWN_SIGNAL.
     env.run_collect_force();
     assert_eq!(env.list_incident_dirs().len(), 2);
     let (_inc_b, report_b) = env.load_latest_report();
-    assert_eq!(report_b["verdict"]["priority"], "P0");
-    assert_eq!(report_b["verdict"]["category"], "graceful_shutdown");
+    assert_eq!(report_b["same_boot_force"], true);
+    assert_eq!(report_b["prev_boot_id"], boot_a);
+    assert_eq!(report_b["boot_id"], boot_b);
+    assert_eq!(report_b["verdict"]["priority"], "P4");
+    assert_eq!(report_b["verdict"]["category"], "silent_hard_reset");
     let primary_ids_b: Vec<&str> = report_b["verdict"]["primary_evidence_ids"]
         .as_array()
         .expect("primary_evidence_ids array")
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    assert!(primary_ids_b.contains(&"blackbox:marker_shutdown_signal"));
+    assert!(
+        !primary_ids_b.contains(&"blackbox:marker_shutdown_signal"),
+        "boot_B MARKER_SHUTDOWN_SIGNAL must NOT bleed into same-boot --force anchored to boot_A: {primary_ids_b:?}"
+    );
+    let peak_b = report_b["silent_reset_summary"]["peak_pkg_power_w"]
+        .as_f64()
+        .expect("boot_A peak_pkg_power_w on same-boot --force");
+    assert!(
+        (peak_b - 345.0).abs() < 1e-3,
+        "expected anchored boot_A peak_pkg_power_w == 345.0 on same-boot --force, got {peak_b}"
+    );
+    assert_eq!(
+        report_b["blackbox_tail_summary"]["boot_id_hash"],
+        boot_id_hash(boot_a)
+    );
+    let tail_pkg_b = report_b["blackbox_tail_summary"]["pkg_power_w"]
+        .as_f64()
+        .expect("blackbox_tail_summary.pkg_power_w");
+    assert!(
+        (tail_pkg_b - 345.0).abs() < 1e-3,
+        "expected anchored boot_A tail pkg_power_w == 345.0, got {tail_pkg_b}"
+    );
     let ring_status_b = report_b["collectors_status"]
         .as_array()
         .expect("collectors_status array")
@@ -3154,7 +3181,7 @@ fn e2e_18_v012_cross_boot_id_ring_isolation() {
     assert_eq!(ring_status_b["status"], "ok");
     assert_eq!(
         ring_status_b["detail"], "8 valid frames (4 matched boot)",
-        "unexpected boot_B blackbox_ring detail"
+        "unexpected same-boot --force anchored blackbox_ring detail"
     );
 }
 
@@ -6828,6 +6855,777 @@ throttle_text = \"/data/throttle\"
         assert!(
             entry.get("cadence_note").is_none() || entry["cadence_note"].is_null(),
             "fast provider must emit NO cadence_note: {entry}"
+        );
+    }
+}
+
+#[test]
+fn e2e_40_same_boot_force_anchors_prev_boot_ring_and_continuity() {
+    const T_PREV_START: i64 = 1_760_000_000;
+    const PREV_UPTIME_S: i64 = 3_600;
+    const T_CRASH: i64 = T_PREV_START + PREV_UPTIME_S;
+    const DOWNTIME_S: i64 = 30_000; // 8h 20m
+    const T_CURR_BOOT: i64 = T_CRASH + DOWNTIME_S;
+    const T_NOW: i64 = T_CURR_BOOT + 7_200; // 2h into current boot
+
+    let build_two_boot_wtmp = || -> Vec<u8> {
+        let mut wtmp = Vec::with_capacity(UTMP_RECORD_SIZE * 2);
+        wtmp.extend_from_slice(&make_utmp_record(
+            UT_BOOT_TIME,
+            0,
+            "~",
+            "reboot",
+            "6.8.0-sim",
+            T_PREV_START as i32,
+        ));
+        wtmp.extend_from_slice(&make_utmp_record(
+            UT_BOOT_TIME,
+            0,
+            "~",
+            "reboot",
+            "6.8.0-sim",
+            T_CURR_BOOT as i32,
+        ));
+        wtmp
+    };
+
+    let build_boot_frames =
+        |boot_hash: u64, seq_start: u64, end_wall_s: i64, mono_start_s: u64, pkg_mw: u32| {
+            let mut out = Vec::with_capacity(6);
+            for i in 0..6u64 {
+                let wall_s = end_wall_s - 5 + i as i64;
+                let mut f = IngestFrameV1::new_telemetry(
+                    seq_start + i,
+                    "placeholder-boot-id",
+                    (mono_start_s + i) * 1_000_000_000,
+                    wall_s * 1_000_000_000,
+                );
+                f.boot_id_hash = boot_hash;
+                f.set_pkg_power_mw(Some(pkg_mw));
+                f.set_cpu_temp_max_mc(Some(81_000));
+                f.set_tjmax_mc(Some(100_000));
+                out.push(f);
+            }
+            out
+        };
+
+    // Sub-case A (Priority 1): known prev_boot_id + dual-boot ring + wtmp + initial collect -> collect --force
+    {
+        let env = TestEnv::new("40a-v033-same-boot-force-p1");
+        let prev_boot = "b4000000-0000-0000-0000-000000000001";
+        let curr_boot = "b4000000-0000-0000-0000-000000000002";
+        let prev_hash = boot_id_hash(prev_boot);
+        let curr_hash = boot_id_hash(curr_boot);
+        assert_ne!(prev_hash, curr_hash);
+
+        env.write_base_host(curr_boot, "node-sim-amd");
+        env.write_sysfs("var/log/wtmp", &build_two_boot_wtmp());
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write initial last_boot_id");
+
+        let mut frames = build_boot_frames(prev_hash, 1, T_CRASH, 3_595, 326_800);
+        frames.extend(build_boot_frames(curr_hash, 7, T_NOW, 7_195, 289_700));
+        env.write_ring(&frames, 64);
+
+        env.run_collect();
+        env.run_collect_force();
+        assert_eq!(env.list_incident_dirs().len(), 2);
+
+        let (inc_dir, report) = env.load_latest_report();
+        assert_eq!(report["same_boot_force"], true);
+        assert_eq!(report["prev_boot_id"], prev_boot);
+        assert_eq!(report["boot_id"], curr_boot);
+        assert_eq!(report["verdict"]["priority"], "P4");
+        assert_eq!(report["verdict"]["category"], "silent_hard_reset");
+
+        let tail = &report["blackbox_tail_summary"];
+        assert_eq!(tail["boot_id_hash"], prev_hash);
+        let tail_pkg = tail["pkg_power_w"]
+            .as_f64()
+            .expect("blackbox_tail_summary.pkg_power_w");
+        assert!(
+            (tail_pkg - 326.8).abs() < 1e-3,
+            "expected prev_boot pkg_power_w == 326.8 (NOT 289.7), got {tail_pkg}"
+        );
+        let silent_peak = report["silent_reset_summary"]["peak_pkg_power_w"]
+            .as_f64()
+            .expect("silent_reset_summary.peak_pkg_power_w");
+        assert!(
+            (silent_peak - 326.8).abs() < 1e-3,
+            "expected prev_boot silent peak_pkg_power_w == 326.8, got {silent_peak}"
+        );
+
+        let raw_ring = read_ring_frames(&inc_dir.join("raw/blackbox_prev_tail.ring"));
+        assert_eq!(raw_ring.len(), 6, "expected 6 prev_boot frames in raw ring");
+        assert!(
+            raw_ring.iter().all(|f| f.boot_id_hash == prev_hash),
+            "all raw/blackbox_prev_tail.ring frames must belong to prev_hash"
+        );
+
+        let bc = &report["boot_continuity"];
+        let prev_end_s = bc["prev_boot_end_s"].as_i64().expect("prev_boot_end_s");
+        let curr_start_s = bc["curr_boot_start_s"].as_i64().expect("curr_boot_start_s");
+        let prev_end_utc = bc["prev_boot_end_utc"].as_str().expect("prev_boot_end_utc");
+        let curr_start_utc = bc["curr_boot_start_utc"]
+            .as_str()
+            .expect("curr_boot_start_utc");
+        assert_eq!(prev_end_s, T_CRASH);
+        assert_eq!(curr_start_s, T_CURR_BOOT);
+        assert!(prev_end_s <= curr_start_s);
+        assert!(
+            prev_end_utc <= curr_start_utc,
+            "expected prev_boot_end_utc ({prev_end_utc}) <= curr_boot_start_utc ({curr_start_utc})"
+        );
+        assert_eq!(bc["downtime_s"], DOWNTIME_S);
+        assert_eq!(bc["prev_boot_uptime_s"], PREV_UPTIME_S);
+        assert_eq!(bc["prev_boot_end_source"], "blackbox_ring");
+    }
+
+    // Sub-case B (Priority 2): missing and unmatched prev_boot_id + dual-boot ring with exact
+    // 0x60a7905825cded35 (326.8W) & current boot (289.7W) + collect --force.
+    const EXACT_PREV_HASH: u64 = 0x60a7_9058_25cd_ed35;
+    for (tag, unmatched_prev) in [
+        ("40b1-v033-same-boot-force-p2-missing", None),
+        (
+            "40b2-v033-same-boot-force-p2-unmatched",
+            Some("b4000000-0000-0000-0000-00000000dead"),
+        ),
+    ] {
+        let env = TestEnv::new(tag);
+        let curr_boot = "b4000000-0000-0000-0000-000000000003";
+        let curr_hash = boot_id_hash(curr_boot);
+        assert_ne!(curr_hash, EXACT_PREV_HASH);
+
+        env.write_base_host(curr_boot, "node-sim-amd");
+        env.write_sysfs("var/log/wtmp", &build_two_boot_wtmp());
+        fs::write(env.state_dir.join("last_boot_id"), format!("{curr_boot}\n"))
+            .expect("write last_boot_id");
+        if let Some(stale_prev) = unmatched_prev {
+            fs::write(
+                env.state_dir.join("prev_boot_id"),
+                format!("{stale_prev}\n"),
+            )
+            .expect("write unmatched prev_boot_id");
+        }
+
+        let mut frames = build_boot_frames(EXACT_PREV_HASH, 1, T_CRASH, 3_595, 326_800);
+        frames.extend(build_boot_frames(curr_hash, 7, T_NOW, 7_195, 289_700));
+        env.write_ring(&frames, 64);
+
+        env.run_collect_force();
+        let (inc_dir, report) = env.load_latest_report();
+        assert_eq!(report["same_boot_force"], true);
+
+        let tail = &report["blackbox_tail_summary"];
+        assert_eq!(
+            tail["boot_id_hash"], EXACT_PREV_HASH,
+            "{tag}: expected Priority 2 anchor to exact second-newest boot 0x60a7905825cded35"
+        );
+        let tail_pkg = tail["pkg_power_w"]
+            .as_f64()
+            .expect("blackbox_tail_summary.pkg_power_w");
+        assert!(
+            (tail_pkg - 326.8).abs() < 1e-3,
+            "{tag}: expected anchored pkg_power_w == 326.8, got {tail_pkg}"
+        );
+        let silent_peak = report["silent_reset_summary"]["peak_pkg_power_w"]
+            .as_f64()
+            .expect("silent_reset_summary.peak_pkg_power_w");
+        assert!(
+            (silent_peak - 326.8).abs() < 1e-3,
+            "{tag}: expected anchored peak_pkg_power_w == 326.8, got {silent_peak}"
+        );
+
+        let raw_ring = read_ring_frames(&inc_dir.join("raw/blackbox_prev_tail.ring"));
+        assert_eq!(raw_ring.len(), 6, "{tag}: expected 6 frames in raw ring");
+        assert!(
+            raw_ring.iter().all(|f| f.boot_id_hash == EXACT_PREV_HASH),
+            "{tag}: raw/blackbox_prev_tail.ring must contain ONLY 0x60a7905825cded35"
+        );
+
+        let bc = &report["boot_continuity"];
+        let prev_end_s = bc["prev_boot_end_s"].as_i64().expect("prev_boot_end_s");
+        let curr_start_s = bc["curr_boot_start_s"].as_i64().expect("curr_boot_start_s");
+        let prev_end_utc = bc["prev_boot_end_utc"].as_str().expect("prev_boot_end_utc");
+        let curr_start_utc = bc["curr_boot_start_utc"]
+            .as_str()
+            .expect("curr_boot_start_utc");
+        assert_eq!(prev_end_s, T_CRASH);
+        assert_eq!(curr_start_s, T_CURR_BOOT);
+        assert!(prev_end_s <= curr_start_s);
+        assert!(prev_end_utc <= curr_start_utc);
+        assert_eq!(bc["downtime_s"], DOWNTIME_S);
+        assert_eq!(bc["prev_boot_uptime_s"], PREV_UPTIME_S);
+    }
+
+    // Sub-case C (Priority 3): degenerate ring holding ONLY current-boot frames running hours
+    // past curr_boot_start_s, no prev journal / no wtmp shutdown + collect --force.
+    {
+        let env = TestEnv::new("40c-v033-same-boot-force-p3-degenerate");
+        let curr_boot = "b4000000-0000-0000-0000-000000000005";
+        let curr_hash = boot_id_hash(curr_boot);
+        let wtmp_bytes = build_two_boot_wtmp();
+
+        env.write_base_host(curr_boot, "node-sim-amd");
+        env.write_sysfs("var/log/wtmp", &wtmp_bytes);
+        fs::write(env.state_dir.join("last_boot_id"), format!("{curr_boot}\n"))
+            .expect("write last_boot_id");
+
+        let curr_only_frames = build_boot_frames(curr_hash, 1, T_NOW, 7_195, 289_700);
+        env.write_ring(&curr_only_frames, 64);
+
+        env.run_collect_force();
+        let (_inc_dir, report) = env.load_latest_report();
+        assert_eq!(report["same_boot_force"], true);
+
+        let bc = &report["boot_continuity"];
+        assert_eq!(bc["curr_boot_start_s"], T_CURR_BOOT);
+        assert!(
+            bc["prev_boot_end_s"].is_null(),
+            "degenerate current-boot-only ring must leave prev_boot_end_s null (never > curr_boot_start_s): {bc}"
+        );
+        assert!(
+            bc["prev_boot_end_utc"].is_null(),
+            "degenerate current-boot-only ring must leave prev_boot_end_utc null: {bc}"
+        );
+        assert!(
+            bc["downtime_s"].is_null(),
+            "degenerate current-boot-only ring must leave downtime_s null: {bc}"
+        );
+        assert!(
+            bc["prev_boot_uptime_s"].is_null(),
+            "degenerate current-boot-only ring must leave prev_boot_uptime_s null: {bc}"
+        );
+
+        // Snapshot reference in blackbox_tail_summary must still be recorded cleanly.
+        let tail = &report["blackbox_tail_summary"];
+        assert_eq!(tail["boot_id_hash"], curr_hash);
+        let tail_pkg = tail["pkg_power_w"]
+            .as_f64()
+            .expect("snapshot blackbox_tail_summary.pkg_power_w");
+        assert!(
+            (tail_pkg - 289.7).abs() < 1e-3,
+            "expected snapshot reference pkg_power_w == 289.7, got {tail_pkg}"
+        );
+
+        // Directly guard wtmp::compute_boot_continuity invariant (M2) when a future tail ts > curr_boot_start_s is supplied.
+        let parsed_wtmp = parse_wtmp_binary(&wtmp_bytes);
+        let direct_bc = compute_boot_continuity(
+            &parsed_wtmp,
+            Some(T_NOW),
+            Some("blackbox_ring"),
+            Some(T_CURR_BOOT),
+        );
+        assert_eq!(direct_bc.curr_boot_start_s, Some(T_CURR_BOOT));
+        assert!(
+            direct_bc.prev_boot_end_s.is_none(),
+            "compute_boot_continuity must reject prev_boot_tail_s ({T_NOW}) > curr_boot_start_s ({T_CURR_BOOT}): {direct_bc:?}"
+        );
+        assert!(direct_bc.prev_boot_end_utc.is_none());
+        assert!(direct_bc.downtime_s.is_none());
+    }
+}
+
+#[test]
+fn e2e_41_bmc_dual_clock_delayed_recollect_stepwise_ordering() {
+    let make_std_sel16 = |record_id: u16,
+                          ts: u32,
+                          sensor_type: u8,
+                          sensor_num: u8,
+                          dir_type: u8,
+                          data: [u8; 3]|
+     -> [u8; 16] {
+        let mut buf = [0u8; 16];
+        buf[0..2].copy_from_slice(&record_id.to_le_bytes());
+        buf[2] = 0x02;
+        buf[3..7].copy_from_slice(&ts.to_le_bytes());
+        buf[7..9].copy_from_slice(&0x0020u16.to_le_bytes());
+        buf[9] = 0x04;
+        buf[10] = sensor_type;
+        buf[11] = sensor_num;
+        buf[12] = dir_type;
+        buf[13..16].copy_from_slice(&data);
+        buf
+    };
+
+    let real_sel_hexes: [&str; 7] = [
+        "01000233ca106b2000042bf66f000000", // 1796262451 (UTC)
+        "02000265cd106b2000042bf76f000000", // 1796263269 (UTC)
+        "03000238cf106b20000407fd6f000000", // 1796263736 (UTC, CATERR)
+        "040002598a106b20000407fdef000000", // 1796246105 (UTC-5, CATERR deasserted)
+        "0500025f8a106b20000407fd6f000000", // 1796246111 (UTC-5, CATERR)
+        "0600026ae1106b2000042bf66f000000", // 1796268394 (UTC)
+        "0700026ae1106b2000042bf66f000000", // 1796268394 (UTC)
+    ];
+    let raw_records: Vec<[u8; 16]> = real_sel_hexes.iter().map(|h| decode_hex_16(h)).collect();
+    let raw_ts_7: [i64; 7] = [
+        1_796_262_451,
+        1_796_263_269,
+        1_796_263_736,
+        1_796_246_105,
+        1_796_246_111,
+        1_796_268_394,
+        1_796_268_394,
+    ];
+    let expected_apply_7: [bool; 7] = [false, false, false, true, true, false, false];
+    let expected_ids_7: [&str; 7] = [
+        "ipmi-sel-0001",
+        "ipmi-sel-0002",
+        "ipmi-sel-0003",
+        "ipmi-sel-0004",
+        "ipmi-sel-0005",
+        "ipmi-sel-0006",
+        "ipmi-sel-0007",
+    ];
+
+    let collection_windows: [(&str, i64, u32, i64, bool); 3] = [
+        ("0h", 1_796_277_480, 1_796_259_484, 17_996, false),
+        ("5p5h", 1_796_296_375, 1_796_278_383, 17_992, true),
+        ("72h", 1_796_536_680, 1_796_518_688, 17_992, true),
+    ];
+
+    // Part A: Exact verbatim timestamps via hwbox_decode across +0h, +5.5h, and +72h.
+    let decoded_7: Vec<_> = raw_records
+        .iter()
+        .map(|r| decode_sel_record(r, Some(2623)).expect("decode real SEL"))
+        .collect();
+    for (label, host_sample_s, bmc_sample_s, expected_delta_s, expect_zero_future_trigger) in
+        collection_windows
+    {
+        if expect_zero_future_trigger {
+            assert!(
+                raw_ts_7
+                    .iter()
+                    .all(|&ts| ts + expected_delta_s <= host_sample_s + 300),
+                "{label}: precondition failed — delayed window must have 0 future-threshold triggers"
+            );
+        }
+
+        let mut clock = calibrate_bmc_clock(host_sample_s, bmc_sample_s);
+        assert_eq!(clock.delta_s, Some(expected_delta_s));
+
+        let events =
+            ipmi_to_fault_events_with_clock_check(None, None, &decoded_7, &mut clock, None);
+        assert!(
+            clock.dual_clock_detected,
+            "{label}: expected dual_clock_detected == true"
+        );
+
+        for idx in 0..7 {
+            let ev_id = expected_ids_7[idx];
+            let ev = events
+                .iter()
+                .find(|e| e.event_id == ev_id)
+                .unwrap_or_else(|| panic!("{label}: missing {ev_id}"));
+            let applied = ev.details["clock_delta_applied"]
+                .as_bool()
+                .expect("clock_delta_applied bool");
+            assert_eq!(
+                applied, expected_apply_7[idx],
+                "{label}: wrong clock_delta_applied on {ev_id}"
+            );
+            let expected_ts = if expected_apply_7[idx] {
+                assert_eq!(ev.details["clock_alignment_mode"], "delta_aligned");
+                assert_eq!(ev.clock_delta_s, Some(expected_delta_s));
+                raw_ts_7[idx] + expected_delta_s
+            } else {
+                assert_eq!(ev.details["clock_alignment_mode"], "raw_utc_fallback");
+                assert_eq!(ev.clock_delta_s, Some(0));
+                raw_ts_7[idx]
+            };
+            let aligned = ev.aligned_ts_s.expect("aligned_ts_s");
+            assert_eq!(
+                aligned, expected_ts,
+                "{label}: wrong aligned_ts_s on {ev_id}"
+            );
+            assert!(
+                aligned <= host_sample_s + 300,
+                "{label}: future timestamp leaked on {ev_id}: {aligned} > {}",
+                host_sample_s + 300
+            );
+        }
+
+        let timeline = build_timeline(&events);
+        let sel_order: Vec<&str> = timeline
+            .iter()
+            .filter(|t| t.event_id.starts_with("ipmi-sel-"))
+            .map(|t| t.event_id.as_str())
+            .collect();
+        assert_eq!(
+            sel_order,
+            expected_ids_7.to_vec(),
+            "{label}: strict chronological timeline order broken"
+        );
+    }
+
+    // Part B: Real `hwbox collect` binary across +0h, +5.5h, and +72h (time-shifted to now).
+    for (
+        idx_win,
+        (label, host_sample_s, bmc_sample_s, expected_delta_s, expect_zero_future_trigger),
+    ) in collection_windows.iter().enumerate()
+    {
+        let env = TestEnv::new(&format!("41b-v033-dual-clock-cli-{label}"));
+        let prev_boot = format!("b4100000-0000-0000-0000-00000000001{idx_win}");
+        let curr_boot = format!("b4100000-0000-0000-0000-00000000002{idx_win}");
+        env.write_base_host(&curr_boot, "node-sim-amd");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+
+        let now_s = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time")
+            .as_secs() as i64;
+        let shift_s = now_s - *host_sample_s;
+        let bmc_now_s = (i64::from(*bmc_sample_s) + shift_s) as u32;
+
+        env.write_sysfs(
+            "hwbox_fixture/ipmi/device_id.bin",
+            &build_ipmi_device_id(2623),
+        );
+        let mut sel_time = vec![0x00u8];
+        sel_time.extend_from_slice(&bmc_now_s.to_le_bytes());
+        env.write_sysfs("hwbox_fixture/ipmi/sel_time.bin", &sel_time);
+
+        let mut shifted_entries = Vec::with_capacity(16 * 7);
+        let mut shifted_raw_ts = [0i64; 7];
+        for (i, rec) in raw_records.iter().enumerate() {
+            let mut copy = *rec;
+            let orig_ts = u32::from_le_bytes([rec[3], rec[4], rec[5], rec[6]]) as i64;
+            let new_ts = orig_ts + shift_s;
+            shifted_raw_ts[i] = new_ts;
+            copy[3..7].copy_from_slice(&(new_ts as u32).to_le_bytes());
+            shifted_entries.extend_from_slice(&copy);
+        }
+        env.write_sysfs("hwbox_fixture/ipmi/sel_entries.bin", &shifted_entries);
+
+        env.run_collect();
+        let (_inc_dir, report) = env.load_latest_report();
+        assert_eq!(
+            report["bmc_clock"]["dual_clock_detected"], true,
+            "cli {label}: expected dual_clock_detected == true"
+        );
+        let actual_host_s = report["bmc_clock"]["host_sample_s"]
+            .as_i64()
+            .expect("host_sample_s");
+        let actual_delta_s = report["bmc_clock"]["delta_s"].as_i64().expect("delta_s");
+        assert!(
+            (actual_delta_s - *expected_delta_s).abs() <= 10,
+            "cli {label}: unexpected delta_s {actual_delta_s} vs {expected_delta_s}"
+        );
+        if *expect_zero_future_trigger {
+            assert!(
+                shifted_raw_ts
+                    .iter()
+                    .all(|&ts| ts + actual_delta_s <= actual_host_s + 300),
+                "cli {label}: delayed run must have 0 future-threshold triggers"
+            );
+        }
+
+        let events = report["events"].as_array().expect("events array");
+        for i in 0..7 {
+            let ev_id = expected_ids_7[i];
+            let ev = events
+                .iter()
+                .find(|e| e["event_id"] == ev_id)
+                .unwrap_or_else(|| panic!("cli {label}: missing {ev_id}"));
+            let applied = ev["details"]["clock_delta_applied"]
+                .as_bool()
+                .expect("clock_delta_applied");
+            assert_eq!(
+                applied, expected_apply_7[i],
+                "cli {label}: wrong clock_delta_applied on {ev_id}"
+            );
+            let aligned = ev["aligned_ts_s"].as_i64().expect("aligned_ts_s");
+            let expected_ts = if expected_apply_7[i] {
+                assert_eq!(ev["details"]["clock_alignment_mode"], "delta_aligned");
+                shifted_raw_ts[i] + actual_delta_s
+            } else {
+                assert_eq!(ev["details"]["clock_alignment_mode"], "raw_utc_fallback");
+                shifted_raw_ts[i]
+            };
+            assert_eq!(
+                aligned, expected_ts,
+                "cli {label}: wrong aligned_ts_s on {ev_id}"
+            );
+            assert!(
+                aligned <= actual_host_s + 300,
+                "cli {label}: future timestamp leaked on {ev_id}: {aligned} > {}",
+                actual_host_s + 300
+            );
+        }
+
+        let timeline = report["timeline"].as_array().expect("timeline array");
+        let sel_order: Vec<&str> = timeline
+            .iter()
+            .filter_map(|t| t["event_id"].as_str())
+            .filter(|id| id.starts_with("ipmi-sel-"))
+            .collect();
+        assert_eq!(
+            sel_order,
+            expected_ids_7.to_vec(),
+            "cli {label}: strict timeline ordering broken"
+        );
+    }
+
+    // Part C: Negative delta_s = -28800 (UTC+8 mixed clock) at delayed +24h (0 future triggers).
+    // Mixed UTC+8 -> UTC backward jump > 1800s -> guards M4_dual_clock_negative_delta_guard.
+    {
+        const NEG_DELTA_S: i64 = -28_800;
+        const T0_UTC: i64 = 1_796_260_000;
+        const HOST_DELAYED_24H: i64 = T0_UTC + 86_400;
+        const BMC_DELAYED_24H: u32 = (HOST_DELAYED_24H - NEG_DELTA_S) as u32; // host + 28800
+
+        let neg_specs: [(u16, i64, bool, i64); 6] = [
+            (1, T0_UTC + 28_800, true, T0_UTC),             // UTC+8
+            (2, T0_UTC + 120 + 28_800, true, T0_UTC + 120), // UTC+8
+            (3, T0_UTC + 300, false, T0_UTC + 300),         // UTC (backward jump -28620s)
+            (4, T0_UTC + 420, false, T0_UTC + 420),         // UTC
+            (5, T0_UTC + 600 + 28_800, true, T0_UTC + 600), // UTC+8
+            (6, T0_UTC + 720 + 28_800, true, T0_UTC + 720), // UTC+8
+        ];
+
+        assert!(
+            neg_specs
+                .iter()
+                .all(|&(_, raw, _, _)| raw <= HOST_DELAYED_24H + 300
+                    && raw + NEG_DELTA_S <= HOST_DELAYED_24H + 300),
+            "neg-delta +24h precondition: 0 records may trigger future threshold"
+        );
+
+        let neg_raw: Vec<[u8; 16]> = neg_specs
+            .iter()
+            .map(|&(id, raw_ts, _, _)| {
+                make_std_sel16(id, raw_ts as u32, 0x0C, 0x10, 0x6F, [0x00, 0x00, 0x00])
+            })
+            .collect();
+
+        // Direct decode verification at exact delta_s = -28800.
+        let neg_decoded: Vec<_> = neg_raw
+            .iter()
+            .map(|r| decode_sel_record(r, None).expect("decode neg-delta SEL"))
+            .collect();
+        let mut neg_clock = calibrate_bmc_clock(HOST_DELAYED_24H, BMC_DELAYED_24H);
+        assert_eq!(neg_clock.delta_s, Some(NEG_DELTA_S));
+
+        let neg_events =
+            ipmi_to_fault_events_with_clock_check(None, None, &neg_decoded, &mut neg_clock, None);
+        assert!(
+            neg_clock.dual_clock_detected,
+            "negative delta_s=-28800 mixed UTC+8/UTC stream must set dual_clock_detected == true"
+        );
+
+        let expected_neg_ids: Vec<String> = (1..=6).map(|i| format!("ipmi-sel-{i:04x}")).collect();
+        for (idx, &(_, _, expect_apply, expected_utc)) in neg_specs.iter().enumerate() {
+            let ev_id = &expected_neg_ids[idx];
+            let ev = neg_events
+                .iter()
+                .find(|e| &e.event_id == ev_id)
+                .unwrap_or_else(|| panic!("neg-delta: missing {ev_id}"));
+            assert_eq!(
+                ev.details["clock_delta_applied"].as_bool(),
+                Some(expect_apply),
+                "neg-delta: wrong clock_delta_applied on {ev_id}"
+            );
+            assert_eq!(
+                ev.aligned_ts_s,
+                Some(expected_utc),
+                "neg-delta: wrong aligned_ts_s on {ev_id}"
+            );
+            assert!(expected_utc <= HOST_DELAYED_24H + 300);
+            if expect_apply {
+                assert_eq!(ev.clock_delta_s, Some(NEG_DELTA_S));
+                assert_eq!(ev.details["clock_alignment_mode"], "delta_aligned");
+            } else {
+                assert_eq!(ev.clock_delta_s, Some(0));
+                assert_eq!(ev.details["clock_alignment_mode"], "raw_utc_fallback");
+            }
+        }
+        let neg_tl = build_timeline(&neg_events);
+        let neg_order: Vec<String> = neg_tl
+            .iter()
+            .filter(|t| t.event_id.starts_with("ipmi-sel-"))
+            .map(|t| t.event_id.clone())
+            .collect();
+        assert_eq!(neg_order, expected_neg_ids);
+
+        // Full CLI binary verification for negative delta_s = -28800 at delayed +24h.
+        let env = TestEnv::new("41c-v033-dual-clock-neg-delta-cli");
+        let prev_boot = "b4100000-0000-0000-0000-000000000031";
+        let curr_boot = "b4100000-0000-0000-0000-000000000032";
+        env.write_base_host(curr_boot, "node-sim-amd");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+
+        let now_s = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time")
+            .as_secs() as i64;
+        let shift_s = now_s - HOST_DELAYED_24H;
+        let bmc_now_s = (i64::from(BMC_DELAYED_24H) + shift_s) as u32;
+
+        let mut sel_time = vec![0x00u8];
+        sel_time.extend_from_slice(&bmc_now_s.to_le_bytes());
+        env.write_sysfs("hwbox_fixture/ipmi/sel_time.bin", &sel_time);
+
+        let mut shifted_entries = Vec::with_capacity(16 * 6);
+        let mut shifted_raw_ts = [0i64; 6];
+        for (i, rec) in neg_raw.iter().enumerate() {
+            let mut copy = *rec;
+            let orig_ts = u32::from_le_bytes([rec[3], rec[4], rec[5], rec[6]]) as i64;
+            let new_ts = orig_ts + shift_s;
+            shifted_raw_ts[i] = new_ts;
+            copy[3..7].copy_from_slice(&(new_ts as u32).to_le_bytes());
+            shifted_entries.extend_from_slice(&copy);
+        }
+        env.write_sysfs("hwbox_fixture/ipmi/sel_entries.bin", &shifted_entries);
+
+        env.run_collect();
+        let (_inc_dir, report) = env.load_latest_report();
+        assert_eq!(report["bmc_clock"]["dual_clock_detected"], true);
+        let actual_host_s = report["bmc_clock"]["host_sample_s"]
+            .as_i64()
+            .expect("host_sample_s");
+        let actual_delta_s = report["bmc_clock"]["delta_s"].as_i64().expect("delta_s");
+        assert!(
+            (actual_delta_s - NEG_DELTA_S).abs() <= 10,
+            "cli neg-delta: expected ~{NEG_DELTA_S}, got {actual_delta_s}"
+        );
+        assert!(
+            shifted_raw_ts
+                .iter()
+                .all(|&ts| ts <= actual_host_s + 300 && ts + actual_delta_s <= actual_host_s + 300),
+            "cli neg-delta: delayed +24h run must have 0 future triggers"
+        );
+
+        let events = report["events"].as_array().expect("events");
+        for (idx, &(_, _, expect_apply, _)) in neg_specs.iter().enumerate() {
+            let ev_id = &expected_neg_ids[idx];
+            let ev = events
+                .iter()
+                .find(|e| e["event_id"] == ev_id.as_str())
+                .unwrap_or_else(|| panic!("cli neg-delta: missing {ev_id}"));
+            assert_eq!(ev["details"]["clock_delta_applied"], expect_apply);
+            let aligned = ev["aligned_ts_s"].as_i64().expect("aligned_ts_s");
+            assert!(aligned <= actual_host_s + 300);
+            if expect_apply {
+                assert_eq!(ev["details"]["clock_alignment_mode"], "delta_aligned");
+                assert_eq!(aligned, shifted_raw_ts[idx] + actual_delta_s);
+            } else {
+                assert_eq!(ev["details"]["clock_alignment_mode"], "raw_utc_fallback");
+                assert_eq!(aligned, shifted_raw_ts[idx]);
+            }
+        }
+        let tl_order: Vec<String> = report["timeline"]
+            .as_array()
+            .expect("timeline")
+            .iter()
+            .filter_map(|t| t["event_id"].as_str())
+            .filter(|id| id.starts_with("ipmi-sel-"))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(tl_order, expected_neg_ids);
+    }
+
+    // Part D: Normal single-clock BMC (monotonic SELs with delta_s = +18000 well in the past).
+    {
+        let env = TestEnv::new("41d-v033-single-clock-bmc");
+        let prev_boot = "b4100000-0000-0000-0000-000000000041";
+        let curr_boot = "b4100000-0000-0000-0000-000000000042";
+        env.write_base_host(curr_boot, "node-sim-amd");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+
+        const SINGLE_DELTA_S: i64 = 18_000;
+        let now_s = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time")
+            .as_secs() as i64;
+        let bmc_now_s = (now_s - SINGLE_DELTA_S) as u32;
+
+        let mut sel_time = vec![0x00u8];
+        sel_time.extend_from_slice(&bmc_now_s.to_le_bytes());
+        env.write_sysfs("hwbox_fixture/ipmi/sel_time.bin", &sel_time);
+
+        let mut entries = Vec::with_capacity(16 * 4);
+        let mut raw_ts_list = [0i64; 4];
+        let base_bmc_ts = (now_s - 86_400) - SINGLE_DELTA_S;
+        for (i, slot) in raw_ts_list.iter_mut().enumerate() {
+            let ts = base_bmc_ts + (i as i64) * 60;
+            *slot = ts;
+            let rec = make_std_sel16(
+                (i + 1) as u16,
+                ts as u32,
+                0x0C,
+                0x11,
+                0x6F,
+                [0x00, 0x00, 0x00],
+            );
+            entries.extend_from_slice(&rec);
+        }
+        env.write_sysfs("hwbox_fixture/ipmi/sel_entries.bin", &entries);
+
+        env.run_collect();
+        let (_inc_dir, report) = env.load_latest_report();
+        let dual_detected = report["bmc_clock"]
+            .get("dual_clock_detected")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        assert!(
+            !dual_detected,
+            "normal monotonic single-clock BMC must keep dual_clock_detected == false: {}",
+            report["bmc_clock"]
+        );
+        let conflicts: Vec<&str> = report["verdict"]["conflicts"]
+            .as_array()
+            .expect("conflicts")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            !conflicts.contains(&"bmc_sel_dual_clock_detected"),
+            "single-clock BMC must not emit bmc_sel_dual_clock_detected conflict: {conflicts:?}"
+        );
+
+        let actual_delta_s = report["bmc_clock"]["delta_s"].as_i64().expect("delta_s");
+        assert!(
+            (actual_delta_s - SINGLE_DELTA_S).abs() <= 10,
+            "expected delta_s ~{SINGLE_DELTA_S}, got {actual_delta_s}"
+        );
+
+        let events = report["events"].as_array().expect("events");
+        for (i, &raw_ts) in raw_ts_list.iter().enumerate() {
+            let ev_id = format!("ipmi-sel-{:04x}", i + 1);
+            let ev = events
+                .iter()
+                .find(|e| e["event_id"] == ev_id.as_str())
+                .unwrap_or_else(|| panic!("single-clock: missing {ev_id}"));
+            assert_eq!(
+                ev["details"]["clock_delta_applied"], true,
+                "single-clock BMC must set clock_delta_applied == true on {ev_id}"
+            );
+            assert_eq!(
+                ev["details"]["clock_alignment_mode"], "delta_aligned",
+                "single-clock BMC must use delta_aligned on {ev_id}"
+            );
+            assert_eq!(ev["clock_delta_s"], actual_delta_s);
+            assert_eq!(ev["aligned_ts_s"], raw_ts + actual_delta_s);
+        }
+
+        let tl_order: Vec<&str> = report["timeline"]
+            .as_array()
+            .expect("timeline")
+            .iter()
+            .filter_map(|t| t["event_id"].as_str())
+            .filter(|id| id.starts_with("ipmi-sel-"))
+            .collect();
+        assert_eq!(
+            tl_order,
+            vec![
+                "ipmi-sel-0001",
+                "ipmi-sel-0002",
+                "ipmi-sel-0003",
+                "ipmi-sel-0004",
+            ]
         );
     }
 }

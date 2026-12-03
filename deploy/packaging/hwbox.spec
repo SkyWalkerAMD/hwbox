@@ -1,5 +1,5 @@
 Name:           hwbox
-Version:        0.3.2
+Version:        0.3.3
 Release:        1%{?dist}
 Summary:        Read-only Linux hardware fault blackbox and reboot root-cause analyzer
 
@@ -68,7 +68,7 @@ fi
 
 %files
 %license LICENSE
-%doc README.md CHANGELOG.md docs/ARCHITECTURE.md docs/BIOS-GUIDE.md docs/PROVIDER-PROTOCOL.md docs/API.md
+%doc README.md README.zh-CN.md CHANGELOG.md docs/ARCHITECTURE.md docs/BIOS-GUIDE.md docs/PROVIDER-PROTOCOL.md docs/API.md
 %{_bindir}/hwbox
 %{_unitdir}/hwbox-collect.service
 %{_unitdir}/hwbox-watch.service
@@ -81,6 +81,19 @@ fi
 %dir %attr(0750, root, root) %{_sharedstatedir}/hwbox/receiver
 
 %changelog
+* Thu Dec 03 2026 hwbox Maintainers <maintainers@example.invalid> - 0.3.3-1
+- Fix same-boot `hwbox collect --force` blackbox ring anchoring (3-tier
+  priority: distinct prev_boot_id match, second-newest boot in multi-boot ring,
+  current-boot snapshot fallback only) and enforce strict monotonic invariant
+  `prev_boot_end_s <= curr_boot_start_s` in `wtmp` `boot_continuity`.
+- Upgrade BMC SEL dual-clock alignment to an O(N) 2-state deterministic DP
+  solver preserving identical chronological UTC ordering during delayed
+  post-crash inspections (+5.5h/+24h/+72h, positive or negative delta_s) with
+  zero single-clock BMC regression.
+- Add production bilingual user manuals (`README.md` + `README.zh-CN.md`),
+  package `README.zh-CN.md` in RPM/DEB/musl releases, and enforce bilingual
+  presence/cross-link guardrails in `tests/audit_cleanroom.py`.
+
 * Thu Dec 03 2026 hwbox Maintainers <maintainers@example.invalid> - 0.3.2-1
 - Filter non-PID-1 systemd user-session shutdown lines out of OS_JOURNAL_SHUTDOWN
   and validate journal shutdown recency against blackbox/journal tail activity.

@@ -3,6 +3,27 @@
 All notable changes to `hwbox` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [0.3.3] - 2026-12-03
+
+Same-boot `--force` previous-boot blackbox ring anchoring & monotonic boot continuity, O(N) 2-state deterministic DP for delayed dual-clock BMC SEL ordering, and production bilingual user manuals (`README.md` + `README.zh-CN.md`).
+
+### Fixed
+- **Same-Boot `collect --force` Previous-Boot Ring Anchoring & Monotonic Continuity (`hwbox-cli/src/commands/collect.rs`, `store.rs`, `hwbox-decode/src/classifier.rs`, `wtmp.rs`)**:
+  - Applied a deterministic 3-tier ring frame anchoring priority across `collect.rs` (`select_blackbox_frames_for_collect`) and `classifier.rs` (`select_relevant_frames`) whenever `boot_changed == true` OR `same_boot_force == true`:
+    1. **Priority 1**: Anchor frames matching a known distinct `prev_boot_id` (`boot_id_hash(prev_boot_id)`), preserving strict zero-bleed isolation when `boot_changed == true` and `prev_boot_id` has 0 frames while the ring holds only `current_boot_id`.
+    2. **Priority 2**: When `prev_boot_id` is absent or unmatched in `blackbox.ring` and the ring contains `>= 2` distinct boots, anchor the second-newest (historical) boot so both classifier summaries (`blackbox_tail_summary` / `silent_reset_summary`) and `raw/blackbox_prev_tail.ring` capture the pre-crash boot rather than current-boot frames.
+    3. **Priority 3**: Fall back to current-boot frames as snapshot reference only when the ring holds solely `current_boot_id`, and never pass unanchored current-boot tail timestamps as `prev_boot_tail_s` into `compute_boot_continuity`.
+  - Enforced the strict monotonic invariant `prev_boot_end_s <= curr_boot_start_s` in `hwbox-decode/src/wtmp.rs` (`compute_boot_continuity`), cleanly rejecting any candidate `prev_boot_end_s > curr_boot_start_s` (`prev_boot_end_*`, `downtime_s`, and `prev_boot_uptime_s` set to `None`) so same-boot `--force` runs never emit inverted downtime.
+- **O(N) 2-State Deterministic DP for Delayed Dual-Clock BMC SEL Ordering (`hwbox-decode/src/ipmi.rs`)**:
+  - Upgraded dual-clock BMC SEL timestamp alignment to an O(N) 2-state deterministic dynamic programming solver (`S0`: `raw_utc_fallback`, `S1`: `delta_aligned`) over `record_id`-ascending valid-timestamp records, activating strictly when `bmc_clock_valid`, `|delta_s| >= 1800`, and either future-threshold overflow (`raw_ts + delta > host_sample_s + 300` while `raw_ts <= host_sample_s + 300`) or a `|delta|`-consistent adjacent backward jump (`cur_raw < prev_raw - 1800`) is detected.
+  - Minimizes exact `i128` node future penalties (`10^9`), inversion penalties (`cur_ts < prev_ts - 300`), state-switch penalties (`(|delta| / 3).clamp(600, 3600)`), and span compactness so delayed post-crash inspections (+0h, +5.5h, +24h, +72h, positive or negative `delta_s`) produce identical chronological UTC timestamps with zero future skew and 100% single-clock BMC zero-regression (`dual_clock_detected == false`).
+
+### Added
+- **Production Bilingual User Manuals & Packaging/Guardrail Sync (`README.md`, `README.zh-CN.md`, `deploy/packaging/`, `.github/workflows/ci.yml`, `tests/audit_cleanroom.py`)**:
+  - Added full 9-section 1-to-1 production user manuals in English (`README.md`) and Simplified Chinese (`README.zh-CN.md`) with top language switchers covering installation, quickstart, all 9 CLI subcommands, `exec-json` drop-in providers, authenticated UDP mirroring, and troubleshooting.
+  - Bundled `README.zh-CN.md` alongside `README.md` across `deploy/packaging/hwbox.spec` (`%doc`), `deploy/packaging/debian/rules`, and `.github/workflows/ci.yml` (both static musl release tarball and XZ-compressed `.deb`).
+  - Added `check_bilingual_readme` to `tests/audit_cleanroom.py` verifying presence, non-emptiness, cross-links, UTF-8/LF encoding, and clean-room compliance for both manuals.
+
 ## [0.3.2] - 2026-12-03
 
 Field-hardened forensic accuracy (journald PID 1 & activity window, Linux `amd.c` AMD FCH `S5_RESET_STATUS` calibration, `CATERR`/P1/P2 priority over BMC reset, BMC SEL dual-clock fallback), multi-boot offline ring inspection, bounded raw snapshots, one-click `hwbox triage`, and self-contained zero-PSK `hwbox bundle`.

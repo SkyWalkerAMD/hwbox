@@ -1,0 +1,756 @@
+# hwbox
+
+**只读 Linux 硬件故障黑匣子、宕机前飞行记录仪与异常重启根因分析工具。**
+
+[English](README.md) | 简体中文
+
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![Version: 0.3.3](https://img.shields.io/badge/Version-0.3.3-brightgreen.svg)](CHANGELOG.md)
+
+`hwbox` 是面向 Linux 服务器与工作站的单文件静态 Rust 二进制工具。它以极低开销常驻运行，将宕机前的功耗、温度、频率、电压与降频告警遥测持续写入固定大小的本地环形缓冲区（并支持加密认证的远程 UDP 实时镜像）；在机器异常重启后的下次启动早期自动汇聚固件、内核与 BMC 多源证据，按确定性的 **P0–P4** 优先级体系裁决重启根因，并提供一键故障诊断报告与默认脱敏的支持诊断包。
+
+---
+
+## 目录
+
+1. [概述与核心设计保证](#1-概述与核心设计保证)
+2. [架构原理与 P0–P4 根因裁决体系](#2-架构原理与-p0p4-根因裁决体系)
+3. [安装部署](#3-安装部署)
+4. [3 分钟快速上手](#4-3-分钟快速上手)
+5. [完整命令手册](#5-完整命令手册)
+6. [遥测数据源与自定义 `exec-json` 接入指南](#6-遥测数据源与自定义-exec-json-接入指南)
+7. [远程 UDP 镜像与集中接收端（`hwbox-receiver.service`）](#7-远程-udp-镜像与集中接收端hwbox-receiverservice)
+8. [故障排查与常见问题](#8-故障排查与常见问题)
+9. [开发测试与许可证](#9-开发测试与许可证)
+
+---
+
+## 1. 概述与核心设计保证
+
+当一台 Linux 服务器在高负载下突然复位时，关键线索往往零散分布在 ACPI BERT/CPER 表、`pstore`、BMC IPMI SEL、EDAC/PCIe AER 计数器、NVMe SMART 日志、芯片组复位状态寄存器、`watchdog`、`wtmp` 以及上一次启动的 `journald` 尾部日志中；而电源过流保护（PSU OCP）或热跳闸（THERMTRIP）前最后几秒的实时遥测数据更常因来不及落盘而永久丢失。`hwbox` 将上述全部线索统一到同一条取证时间线上：
+
+- **宕机前飞行记录仪（`hwbox watch`）**：将固定 `256` 字节、带 IEEE 802.3 CRC-32（`0xEDB88320`）校验的遥测帧（`IngestFrameV1`）写入预分配环形文件（`/var/lib/hwbox/blackbox.ring`，默认 `8 MiB` = 32,768 帧，1 Hz 采样可覆盖约 9.1 小时），彻底杜绝日志无限膨胀；可选开启 HMAC-SHA256 认证的远程 UDP 镜像（`364` 字节 `HwboxUdpPacketV1`），在瞬间断电或 VRM 保护跳闸时仍能完整保留临终帧。
+- **启动早期取证采集器（`hwbox collect`）**：每次开机自动运行一次（`hwbox-collect.service`），将固件、内核与 BMC 证据同上一次启动的黑匣子尾部遥测做时间关联，在 `/var/lib/hwbox/incidents/` 下落盘不可变 JSON 事件报告（`report.json`）及有界原始证据快照（单事件总预算 `<= 512 KiB`）。
+- **一键故障诊断与脱敏打包（`hwbox triage` & `hwbox bundle`）**：宕机重启后直接输出裁决结论、启动连续性、硬件复位与 BMC 摘要、临终前 10 秒黑匣子指标和上次启动遗言日志，并可一键导出确定性、默认脱敏的 `.tar.gz` 离线支持诊断包。
+
+### 永久安全与工程红线保证
+
+| 设计保证 | 具体规格 |
+| :--- | :--- |
+| **严格只读硬件访问** | 全代码库零 `/dev/mem`、零 `/dev/port` 访问；完全兼容 Kernel Lockdown（`[integrity]` 与 `[confidentiality]`）及 Secure Boot。 |
+| **安全的 IPMI 与 NVMe 探测** | `/dev/ipmi0` 禁用主动事件队列（`IPMICTL_SET_GETS_EVENTS_CMD(0)`），仅白名单允许 6 条只读命令（单条超时 `2 s`，单次会话总上限 `15 s`）。NVMe 以 `O_RDONLY \| O_CLOEXEC` 打开 `/dev/nvme*` 并强制置位 `RAE=1`（CDW10 bit 15），绝不清除 SMART/Error Log 异步事件。 |
+| **内存安全边界** | `hwbox-proto`、`hwbox-decode`、`hwbox-cli` 及 `examples/` 强制启用 `#![forbid(unsafe_code)]`；仅 `hwbox-os` 保留经审计的底层 OS/ioctl `unsafe` 封装（零 `transmute`，零内联 `asm!`）。 |
+| **零重型运行时依赖** | 单文件静态链接 `x86_64-unknown-linux-musl` ELF64 二进制（`lto = "fat"`、`panic = "abort"`）；无异步运行时（无 `tokio`/`async-std`）、无 SQLite、零 `glibc` 动态库依赖。 |
+| **受控资源占用与沙箱** | `hwbox-watch.service` 强制 `MemoryMax=64M`、`CPUQuota=5%`、`ProtectSystem=strict`、`ProtectHome=true`、`PrivateTmp=true`、`NoNewPrivileges=true`；`hwbox-receiver.service` 额外施加 `PrivateDevices=true`、`LockPersonality=true`、`CapabilityBoundingSet=`、`RestrictAddressFamilies=AF_INET AF_INET6` 及 `MemoryMax=128M`。 |
+| **跨发行版 8 系统矩阵兼容** | CI 端到端容器验证覆盖 **8 个主流发行版**（`tests/distro_smoke.sh`）：CentOS 7.9、Rocky Linux 8、Rocky Linux 9、Rocky Linux 10（RPM 采用 `w2.xzdio` 压缩与 `AutoReqProv: no`）、Debian 12、Ubuntu 22.04、Ubuntu 24.04、Ubuntu 26.04（DEB 采用 `-Zxz`）。 |
+
+---
+
+## 2. 架构原理与 P0–P4 根因裁决体系
+
+### 数据流全景
+
+```text
+  持续运行期 (hwbox-watch.service)                    下次启动取证期 (hwbox-collect.service)
+  ----------------------------------------            -------------------------------------------
+  5 级遥测数据源自动发现级联                           ACPI BERT / UEFI 2.10 CPER   pstore / ERST / kdump
+   1. Unix DGRAM 套接字 (/run/hwbox/ingest.sock)      BMC IPMI SEL (7 家 OEM PEN)  EDAC & PCIe AER
+   2. 外部 drop-in exec-json (/etc/hwbox/providers.d) NVMe SMART / Error Log       Watchdog & 芯片组复位
+   3. turbostat (常驻子进程)                          journald (-b -1 & -b 0 -k)   wtmp & hwmon 快照
+   4. sensors -j (非覆盖补全)                                           |
+   5. 原生 Linux sysfs/procfs                                           v
+            |                                           +-------------------------------+
+            +---> 256B blackbox.ring (CRC-32) --------> |   hwbox-decode 关联引擎        |
+            +---> 364B 远程 UDP (HMAC-SHA256)           |  时间线对齐 + P0-P4 根因分类器 |
+                        |                               +-------------------------------+
+                        v                                               |
+            hwbox-receiver.service                                      v
+            /var/lib/hwbox/receiver/<host>/             /var/lib/hwbox/incidents/<id>/
+                  blackbox.ring                           report.json + raw/ (<= 512 KiB)
+                                                                        |
+                                                        hwbox triage / analyze / bundle / api
+```
+
+### P0–P4 根因裁决优先级体系
+
+`hwbox` 将所有带时间戳及锁存的硬件/系统证据统一送入确定性优先级阶梯进行裁决，同时显式报告证据冲突与恢复路径：
+
+| 优先级 | 根因类别（Category） | 典型触发证据 |
+| :--- | :--- | :--- |
+| **P0** | `graceful_shutdown` | `wtmp` 正常关机记录、与上次启动末尾时间对齐的 PID-1 `journald` 关机序列，或黑匣子环形文件中的 `MARKER_SHUTDOWN_SIGNAL`。 |
+| **P0** | `remote_bmc_reset` | IPMI 机箱重启原因（`Command` / `OEM`）或 BMC SEL 远程电源/复位事件——且**不存在**先发的致命 P1/P2 硬件故障。 |
+| **P1** | `power_loss` | IPMI 交流断电/掉电原因、BMC 电源丢失 SEL、AMD FCH `PWR_GOOD_FAIL`，或无正常关机标记且有供电事件佐证的突发中断。 |
+| **P1** | `psu_failure` | BMC 电源模块故障/输入掉电/冗余丢失 SEL 或 OEM 电源故障记录（可与黑匣子电源遥测或告警位互相佐证）。 |
+| **P1** | `thermal_trip` | BMC/CPU `THERMTRIP`、ACPI CPER/MCE 过热事件、AMD FCH `THERMAL_TRIP`，或宕机前 `PROCHOT`/TjMax 过热跳闸遥测。 |
+| **P1** | `vrm_protection` | BMC VRM 过流/过温/Power-Good 保护事件，或临终前黑匣子 VRM 告警位。 |
+| **P2** | `hw_mce_fatal` | 不可纠正机器检查异常（MCA/MCE）、`CATERR`/`IERR` SEL、UEFI CPER IA32/X64 处理器错误，或 AMD FCH `TRIPLE_FAULT`。 |
+| **P2** | `memory_ecc_ue` | EDAC 不可纠正内存 ECC 错误（`ue_count`）、UEFI CPER Platform Memory 1/2（自动关联 SMBIOS Type 17 DIMM 丝印位号）或 BMC ECC SEL。 |
+| **P2** | `pcie_fatal` | PCIe AER 致命错误（`dev_fatal` / `root_fatal`）、UEFI CPER PCIe 错误（BDF 与完整 96 字节 AER 寄存器解析）或 BMC PCIe 致命 SEL。 |
+| **P2** | `sync_flood` | AMD FCH `SYNC_FLOOD`（`S5_RESET_STATUS` bit 27）或 Sync Flood / Fatal Link Error SEL 与内核记录。 |
+| **P2** | `runtime_hardware_fault` | `hwbox watch` 运行时实时捕获的严重硬件故障脉冲（如 EDAC CE 风暴、PCIe AER Fatal/Non-Fatal、NVMe 严重告警）且主机未立即重启。 |
+| **P3** | `kernel_panic` | `pstore`（`dmesg-*`/`console-*`/`*.enc.z`）崩溃日志、`kdump`（`/var/crash`）转储，或上次启动内核 `panic` / `BUG` / `Oops` 记录。 |
+| **P3** | `watchdog_timeout` | `/sys/class/watchdog/*/bootstatus` 的 `WDIOF_CARDRESET`、BMC Watchdog 2 硬复位 SEL 或 AMD FCH `WATCHDOG_RST`。 |
+| **P4** | `silent_hard_reset` | 黑匣子遥测突然中断且无任何关机标记，同时未记录到明确的 P0–P3 固件或内核故障（附带 `SilentResetSummary` 与 BIOS/RAS 检查建议）。 |
+| **P4** | `unknown` | 证据不足以分类（例如首次安装后尚未经历跨启动周期且无故障记录）。 |
+
+### 核心取证精度保证（v0.3.3）
+
+- **致命硬件故障优先于人工 BMC 复位恢复（`verdict.recovered_via`）**：当主机因确认的 P1/P2 硬件故障（如 `CATERR`、致命 `MCE`、`CPER`、`EDAC UE`、过热跳闸或电源故障）死机，随后运维人员通过 BMC 下发硬复位/断电重启将其拉起时，`hwbox` 会将主根因裁决为 **P1/P2 硬件故障**，写入 `verdict.recovered_via = "remote_bmc_reset"`，并将 BMC 复位记录归入 `secondary_evidence_ids`。同样地，当存在带时间戳的 P2 硬件故障时，无时间戳的锁存标志 `IPMI_CHASSIS_AC_FAILED` 会被自动降级，避免掩盖真实硬件故障。
+- **杜绝用户会话退出导致的 P0 误判**：仅 PID-1（`systemd[1]:`）发出且时间落在上一次启动末尾窗口内的系统关机序列才会判定为 `graceful_shutdown`。非 PID-1 的 `user@<uid>.service`（`systemd[<pid!=1>]:`）会话停止日志以及陈旧关机日志（落后上次活动时间 `> 60 s` 或早于后续持续遥测 `> 15 s`）均会被自动过滤。
+- **AMD FCH `S5_RESET_STATUS` 精准解码（当前启动 `/dev/kmsg` 并回退 `journalctl -b 0 -k`，零 `/dev/mem`）**：严格对齐 Linux 内核 `arch/x86/kernel/cpu/amd.c` 位定义：
+
+  | 位号 | 掩码 | 内核符号 | `hwbox` 根因映射 |
+  | :--- | :--- | :--- | :--- |
+  | Bit 0 / Bit 9 | `0x0000_0001` / `0x0000_0200` | `THERMAL_TRIP` | **P1** `thermal_trip` |
+  | Bit 23 | `0x0080_0000` | `TRIPLE_FAULT` | **P2** `hw_mce_fatal` |
+  | Bit 24 | `0x0100_0000` | `PWR_GOOD_FAIL` | **P1** `power_loss` |
+  | Bit 27 | `0x0800_0000` | `SYNC_FLOOD` | **P2** `sync_flood` |
+  | Bit 29 | `0x2000_0000` | `WATCHDOG_RST` | **P3** `watchdog_timeout` |
+  | 其他非故障位（如 `0x00300800` `SW_CF9`/`ACPI_PWR_STATE`） | — | 常规复位信息 | 仅生成 `Info`（`CHIPSET_AMD_S5_RESET_INFO`），绝不误报故障 |
+
+- **Intel PCH 三分架构安全探测**：传统 LPC `00:1f.0`（C600/C610/6–9 系列）与独立 PMC `00:1f.2`（C620/100/200 系列）仅读取有界 256 字节 PCI 配置空间（C610 自动安全屏蔽 `GEN_PMCON_LOCK`）。现代 eSPI/MMIO-only PCH（如 W790 `0x7A80..=0x7A9F`、C741 `0x1B80..=0x1B9F`、Birch Stream/W890 `0x5780..=0x579F` 及 300–800 系列）**绝不**打开 `00:1f.0/config`，直接安全返回 `Skipped`，同时完整保留只读 `iTCO_wdt` 看门狗路径；SPI 控制器（`00:1f.5`，class `0x0c8000`）亦会被显式排除。
+- **BMC 双时钟 SEL 两态确定性有序对齐**：当 BMC 内部时钟与主机 UTC 偏差较大（`|delta_s| >= 1800`）且 SEL 历史记录横跨未同步本地时钟与 NTP 同步纪元（出现超前主机时间 `> 300 s` 的未来时间戳或与 `|delta|` 一致的 `> 1800 s` 回跳）时，`hwbox` 自动标记 `bmc_clock.dual_clock_detected = true`，并对 SEL 记录顺序执行确定性 `O(N)` 两态动态规划（`raw_utc_fallback` vs `delta_aligned`）。无论在启动后立即采集还是延迟数小时/数天重新采集，均输出完全一致且单调递增的 UTC 时间戳，零未来时间污染。
+- **同启动 `collect --force` 严格锚定上一次启动黑匣子**：在同一开机周期内执行 `hwbox collect --force` 重采时，保留独立的 `prev_boot_id`（标记 `same_boot_force = true`），将 `blackbox_tail_summary` 与 `raw/blackbox_prev_tail.ring` 严格锚定到上一次启动（优先级 1：匹配 `prev_boot_id` 哈希；优先级 2：多启动环形文件中的次新启动；优先级 3：仅在单启动环形文件时回退当前启动快照），并强制保证 `boot_continuity` 单调性（`prev_boot_end_s <= curr_boot_start_s`）。
+
+更多内部机制详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 [docs/BIOS-GUIDE.md](docs/BIOS-GUIDE.md)。
+
+---
+
+## 3. 安装部署
+
+每个发布版本均提供 `x86_64` Linux 预编译包及 `SHA256SUMS` 校验清单：
+- RPM 包：`hwbox-0.3.3-1.x86_64.rpm`（CentOS 7.9、Rocky Linux 8/9/10、RHEL 7–10、AlmaLinux）
+- DEB 包：`hwbox_0.3.3-1_amd64.deb`（Debian 12+、Ubuntu 22.04 / 24.04 / 26.04）
+- 静态二进制压缩包：`hwbox-0.3.3-x86_64-unknown-linux-musl.tar.gz`（任意 Linux `x86_64` 内核，零 `glibc` 依赖）
+
+安装前建议先校验 SHA-256：
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing
+```
+
+### 方式 A：RPM 安装（CentOS 7.9 / Rocky Linux 8–10 / RHEL）
+
+```bash
+# Rocky Linux 8/9/10 或 RHEL 8+
+sudo dnf install ./hwbox-0.3.3-1.x86_64.rpm
+
+# CentOS 7.9
+sudo yum localinstall ./hwbox-0.3.3-1.x86_64.rpm
+```
+
+### 方式 B：DEB 安装（Debian 12 / Ubuntu 22.04–26.04）
+
+```bash
+sudo apt install ./hwbox_0.3.3-1_amd64.deb
+# 或直接使用 dpkg（零外部运行时依赖）：
+sudo dpkg -i ./hwbox_0.3.3-1_amd64.deb
+```
+
+### 方式 C：静态 musl 压缩包（`install.sh` / `uninstall.sh`）
+
+```bash
+tar -xzf hwbox-0.3.3-x86_64-unknown-linux-musl.tar.gz
+cd hwbox-0.3.3-x86_64-unknown-linux-musl
+
+# 安装 /usr/bin/hwbox、/etc/hwbox 示例配置、状态目录及 systemd 单元
+# 加上 --enable 可立即启用 hwbox-collect.service 并启动 hwbox-watch.service
+sudo ./deploy/packaging/install.sh --enable
+```
+
+`install.sh` 支持的参数：
+- `--bin PATH`：指定 `hwbox` 二进制路径（默认自动探测解压目录或 `target/`）
+- `--prefix DIR`：安装前缀（默认 `/usr`）
+- `--enable`：启用 `hwbox-collect.service` 并启用且立即启动 `hwbox-watch.service`（`hwbox-receiver.service` 默认保持禁用）
+- `--no-systemd`：跳过安装 systemd 单元文件与调用 `systemctl`
+
+卸载压缩包安装：
+
+```bash
+sudo ./deploy/packaging/uninstall.sh          # 保留 /etc/hwbox 与 /var/lib/hwbox 数据
+sudo ./deploy/packaging/uninstall.sh --purge  # 同时彻底清理 /etc/hwbox 与 /var/lib/hwbox
+```
+
+### 方式 D：从源码编译（Rust 1.82+）
+
+```bash
+# 本机构建
+cargo build --release --locked -p hwbox-cli
+sudo ./deploy/packaging/install.sh --bin target/release/hwbox --enable
+
+# 静态 musl 发布构建（推荐用于跨发行版部署）
+rustup target add x86_64-unknown-linux-musl
+cargo build --release --locked --target x86_64-unknown-linux-musl -p hwbox-cli
+```
+
+### 启用核心 systemd 服务（RPM / DEB 安装后）
+
+RPM 与 DEB 安装包默认只安装 systemd 单元而不自动拉起服务，方便你在启用前先审阅 `/etc/hwbox/hwbox.toml.example`。按以下命令激活持续黑匣子记录与启动早期取证：
+
+```bash
+# 可选：按需复制并自定义主配置文件
+sudo cp /etc/hwbox/hwbox.toml.example /etc/hwbox/hwbox.toml
+
+# 启用启动早期取证服务（下次开机自动运行一次）
+sudo systemctl enable hwbox-collect.service
+
+# 启用并立即启动 1 Hz 持续遥测黑匣子守护进程
+sudo systemctl enable --now hwbox-watch.service
+
+# 检查服务状态
+systemctl status hwbox-watch.service
+```
+
+> **提示**：`hwbox-receiver.service` 仅需在集中接收远程 UDP 黑匣子镜像的汇聚节点上启用（见[第 7 节](#7-远程-udp-镜像与集中接收端hwbox-receiverservice)），普通计算节点保持默认禁用即可。
+
+---
+
+## 4. 3 分钟快速上手
+
+### 第一步：检查宿主机取证就绪度（`hwbox doctor`）
+
+启动 `hwbox-watch.service` 后立即运行 `hwbox doctor`，确认 IPMI、ACPI BERT、pstore、kdump、持久化 `journald`、EDAC、PCIe AER、watchdog、lockdown 以及遥测数据源链路的健康状态：
+
+```bash
+sudo hwbox doctor
+```
+
+如发现缺失项（例如未开启 `journald` 持久化存储或未加载 `ipmi_si` 模块），`doctor` 会直接给出可执行的修复建议。推荐的服务器 BIOS/UEFI RAS 配置请参考 [docs/BIOS-GUIDE.md](docs/BIOS-GUIDE.md)。
+
+### 第二步：确认黑匣子正在实时写入（`hwbox api status --api 1`）
+
+检查 `hwbox-watch.service` 是否已持续向 `/var/lib/hwbox/blackbox.ring` 写入有效帧：
+
+```bash
+sudo hwbox api status --api 1
+```
+
+关注输出中的 `"ok":true`、`"ring_exists":true`、递增的 `"last_seq"`、较小的 `"last_frame_age_s"`（通常为 `0`–`2` 秒）以及 `"provider_state":"ok"`。
+
+### 第三步：异常重启后的 2 步标准排查流程
+
+每当机器发生非预期重启，只需执行两条命令：
+
+```bash
+# 1. 在终端直接查看 6 大模块的一键根因诊断报告
+sudo hwbox triage
+
+# 2. 导出安全、自包含且默认脱敏的离线支持诊断包（.tar.gz）
+sudo hwbox bundle --redact
+```
+
+- `hwbox triage` 在当前启动尚未采集时会自动执行一次幂等采集（否则严格零写入只读），依次呈现根因裁决、启动连续性、硬件复位与 BMC 摘要、临终前 10 秒黑匣子遥测、上次启动尾部日志与 `doctor` 告警。
+- `hwbox bundle --redact` 将 `SUMMARY.txt`、`report.json`、有界 `raw/` 证据快照、`doctor.json`、`api_status.json` 及脱敏配置打包为确定性 `.tar.gz` 压缩包（例如 `hwbox-bundle-redacted-host-<incident_id>.tar.gz`），并在输出中附带 SHA-256 校验值与一键检视命令。
+
+---
+
+## 5. 完整命令手册
+
+所有子命令均支持 `-h` / `--help`，顶层命令支持 `hwbox --version`（`-V`）。
+
+### 5.1 `hwbox triage` — 一键宕机后根因诊断报告
+
+```bash
+sudo hwbox triage [OPTIONS]
+```
+
+| 选项 | 说明 |
+| :--- | :--- |
+| `--refresh`、`--force` | 先强制执行一次 `hwbox collect --force` 再渲染报告（同启动重采时严格保留上一次启动的黑匣子锚定）。 |
+| `--incident <ID>` | 查看指定历史事件 ID 而非最新事件（纯只读，跳过自动采集）。 |
+| `--frames [N]` | 附加打印临终前黑匣子逐帧遥测明细表（默认 `15` 帧，上限 `120` 帧）。 |
+| `--json` | 以格式化 JSON 输出完整诊断报告。 |
+| `--bundle [PATH]` | 在同一次执行中顺带生成默认脱敏的支持诊断包（可选指定输出 `.tar.gz` 路径）。 |
+| `--config <PATH>` | 指定配置文件路径（覆盖 `/etc/hwbox/hwbox.toml`）。 |
+| `--state-dir <DIR>` | 指定状态目录（覆盖 `/var/lib/hwbox`）。 |
+
+**运行行为与 6 大输出模块**：
+- 当本机当前启动尚未采集过事件（且未指定 `--incident` 或 `--refresh`）时，`triage` 自动执行一次幂等 `collect`；同一开机周期内的后续调用均为**零写入纯只读**。
+- 固定按顺序输出 6 个结构化模块：
+  1. **Verdict & Conflicts**：裁决优先级（`P0`–`P4`）、根因类别、置信度、`recovered_via`（当致命硬件故障由 BMC 复位拉起时）及证据冲突说明。
+  2. **Boot Continuity**：上一次启动 ID、当前启动 ID、上次启动最后活跃时间、本次启动起始时间及估算宕机间隔。
+  3. **Hardware Reset & BMC**：芯片组复位寄存器（AMD FCH `S5_RESET_STATUS` / Intel PCH / watchdog）、BMC SEL 摘要（若检测到双时钟对齐则会显式标注），以及当 `/dev/ipmi0`（`ipmi_si`）不可用时的带外排查提示。
+  4. **Pre-Death Blackbox (Last 10s)**：临终前 10 秒的功耗、CPU/DIMM/VRM 温度、频率、电压、利用率、降频告警标志（显式区分 `(none)` 与 `(not reported by provider)`）、缺失指标清单，以及启用 `--frames [N]` 时的逐帧表格。
+  5. **Prev Boot Last Words**：经过重复刷屏行折叠处理后的上次启动内核/系统日志遗言。
+  6. **Doctor Warnings**：零子进程方式检测出的宿主机取证能力告警。
+
+---
+
+### 5.2 `hwbox bundle` — 自包含离线支持诊断包
+
+```bash
+sudo hwbox bundle [latest|<incident_id>] [OPTIONS]
+```
+
+| 选项 | 说明 |
+| :--- | :--- |
+| `[latest\|<incident_id>]` | 目标事件（默认 `latest`）。除非指定 `--no-collect` 或显式事件 ID，否则当前启动未采集时会自动采集一次。 |
+| `-o`、`--output <PATH>` | 指定输出 `.tar.gz` 路径。缺省时在当前目录生成 `hwbox-bundle-redacted-host-<id>.tar.gz`（`--redact`）或 `hwbox-bundle-<host>-<id>.tar.gz`（`--raw-id`）；当前目录不可写时自动回退至 `/tmp/`。 |
+| `--redact` | **默认模式（安全优先）**。自动将 `report.json`、`SUMMARY.txt`、`raw/` 与配置文件中的主机名（替换为 `REDACTED-HOST`）、序列号等敏感标识脱敏。 |
+| `--raw-id` | 保留原始主机名与硬件序列号，便于内部机房排障（与 `--redact` 互斥）。 |
+| `--no-collect` | 禁止触发自动采集，仅对已落盘的历史事件打包。 |
+| `--config <PATH>` | 指定配置文件路径（覆盖 `/etc/hwbox/hwbox.toml`）。 |
+| `--state-dir <DIR>` | 指定状态目录（覆盖 `/var/lib/hwbox`）。 |
+
+**归档结构（确定性元数据 `mtime=0`、`uid=0`、`gid=0`，根目录为 `<incident_id>/`）**：
+- `SUMMARY.txt` — 无需 JSON 工具即可直接阅读的人类可读诊断摘要。
+- `report.json` — 完整事件报告，符合 [schemas/report-v1.schema.json](schemas/report-v1.schema.json)。
+- `raw/*` — 随事件保存的有界原始证据快照（`blackbox_prev_tail.ring`、`prev_boot_journal_tail.log`、`prev_boot_kernel_err.log`、`curr_boot_kernel_head.log`、`wtmp_recent.json`、`hwmon_snapshot.txt`）。
+- `doctor.json` — 零子进程宿主机诊断检查快照。
+- `api_status.json` — 实时环形文件与遥测数据源状态快照。
+- `config_redacted.toml` — 敏感目标地址与路径脱敏后的生效 `hwbox.toml`。
+- `providers_redacted/*.toml` — 敏感参数脱敏后的已加载 drop-in 配置。
+
+> **绝对零读取 PSK 密钥防泄漏保证**：无论传入何种选项（**包括 `--raw-id`**），`hwbox bundle` **绝不**打开或读取 `remote_udp.psk_file`。`config_redacted.toml` 与 `doctor.json` 仅通过 `symlink_metadata()` 检查密钥文件是否存在及权限位（如 `0600`），从机制上彻底杜绝预共享密钥进入支持包。
+
+打包完成后，`hwbox bundle` 会打印文件路径、字节大小、SHA-256 摘要以及即抄即用的查验命令（`tar -tzf <path> && tar -xOzf <path> <incident_id>/SUMMARY.txt`）。
+
+---
+
+### 5.3 `hwbox analyze` — 事件报告与离线环形文件深度分析
+
+`hwbox analyze` 提供两种严格只读模式：**事件报告分析** 与 **直接 `.ring` 环形文件离线解析**。
+
+#### 模式 1：事件报告分析
+
+```bash
+sudo hwbox analyze [latest|<incident_id>] [--state-dir DIR] [--config PATH] [--json]
+```
+
+输出完整根因裁决、置信度、冲突列表、多源相关性分析、时间线、主/次证据列表、`blackbox_tail_summary` 及 `SilentResetSummary`（如适用）。加 `--json` 输出结构化 JSON。
+
+#### 模式 2：离线黑匣子环形文件解析（`--ring`）
+
+可直接解析本机 `/var/lib/hwbox/blackbox.ring`、归档中的 `raw/blackbox_prev_tail.ring` 或集中接收端的 `/var/lib/hwbox/receiver/<host>/blackbox.ring`。全程严格只读（保证文件字节级不可变）：
+
+```bash
+# 列出环形文件中记录的所有启动周期（boot_hash、帧数及 UTC 起止时间）
+sudo hwbox analyze --ring /var/lib/hwbox/blackbox.ring --list-boots
+
+# 分析上一次启动最后 10 秒统计，并打印最后 20 帧明细
+sudo hwbox analyze --ring /var/lib/hwbox/blackbox.ring --prev-boot --tail-sec 10 --dump-frames 20
+
+# 按 64 位十六进制 boot_hash 指定分析某一次启动
+sudo hwbox analyze --ring /var/lib/hwbox/blackbox.ring --boot-hash 0x1a2b3c4d5e6f7081 --tail-sec 30 --json
+```
+
+| 选项 | 说明 |
+| :--- | :--- |
+| `--ring <PATH>` | 直接分析二进制 256 字节 `.ring` 文件（不可与位置参数 `<incident_id>` 同时使用）。 |
+| `--list-boots` | 按时间倒序（最新在前）枚举环形文件内所有独立启动周期（boot hash、帧数、标记帧及起止 UTC）。 |
+| `--prev-boot` | 选中多启动环形文件中的次新启动（非常适合宕机重启后直接回放上次启动临终数据）。 |
+| `--boot-hash <HEX>` | 按十六进制启动哈希选中特定启动（支持带或不带 `0x` 前缀）。 |
+| `--tail-sec <1..300>` | 尾部统计窗口时长（单位秒，默认 `10`）。 |
+| `--dump-frames [N]` | 以表格形式打印选中启动最后 `N` 帧的逐帧遥测（默认 `15`，最大 `120`）。 |
+| `--json` | 输出结构化 JSON 报告。 |
+
+**输出解读要点**：
+- 若当前遥测源未上报某项指标（`presence_mask` 对应位为 `0`），界面一律显示 `-`，绝不伪造 `0`。
+- `Throttle Flags` 严格区分 `0x00000000 (none)`（遥测源已上报降频状态且无告警）与 `0x00000000 (not reported by provider)`（`PRESENCE_THROTTLE` 未置位）。
+- `Missing Metrics` 会明确列出选中窗口内缺失的各项指标，方便运维一眼识别监控覆盖缺口。
+
+---
+
+### 5.4 `hwbox collect` — 启动早期取证采集器
+
+```bash
+sudo hwbox collect [--config PATH] [--force] [--no-raw-snapshots] [--state-dir DIR]
+```
+
+| 选项 | 说明 |
+| :--- | :--- |
+| `--force` | 即使当前 `/proc/sys/kernel/random/boot_id` 与上次已采集 ID 一致也强制重新采集。同启动 `--force` 会自动保留上一次启动的 `prev_boot_id`，并继续将 `blackbox_prev_tail.ring` 与 `blackbox_tail_summary` 锚定到上一次启动。 |
+| `--no-raw-snapshots` | 跳过保存 `incidents/<id>/raw/` 下的 6 份有界原始快照（仍正常写入 `report.json`）。 |
+| `--config <PATH>` | 指定配置文件路径（覆盖 `/etc/hwbox/hwbox.toml`）。 |
+| `--state-dir <DIR>` | 指定状态目录（覆盖 `/var/lib/hwbox`）。 |
+
+**采集范围**：
+- 宿主机信息（主机名、内核版本、架构、Kernel Lockdown 模式、Secure Boot 状态）、SMBIOS DMI、ACPI BERT 与 `data/BERT`（UEFI 2.10 深度 CPER 解码）、`pstore`（`erst-*`、`dmesg-*`、`console-*`、`*.enc.z`）、`kdump`（`/var/crash`）、`wtmp`、`journald -b -1` 与 `-b 0 -k`、`watchdog/bootstatus`、EDAC、PCIe AER、NVMe SMART 与 Error Log + 块设备 `ioerr_cnt`、BMC IPMI Device ID / Chassis Status / Restart Cause / SEL（内置 7 大服务器厂商 OEM PEN 字典与双时钟两态对齐）、芯片组复位状态（AMD FCH / Intel PCH）、上一次启动黑匣子尾部帧，以及 drop-in `baseline_command` 基线快照。
+- 最多附带保存 6 份有界原始快照（单事件总预算 `<= 512 KiB`）：
+  1. `blackbox_prev_tail.ring`（`<= 600` 帧 / `300 s`）
+  2. `prev_boot_journal_tail.log`（`120` 行 / `64 KiB`）
+  3. `prev_boot_kernel_err.log`（`100` 行 / `64 KiB`）
+  4. `curr_boot_kernel_head.log`（`250` 行 / `64 KiB`）
+  5. `wtmp_recent.json`（`10` 条记录 / `32 KiB`）
+  6. `hwmon_snapshot.txt`（`32 KiB`）
+- 强制执行 FIFO 事件留存配额（默认 `retention_max_incidents = 50`），防止重启风暴打满磁盘。
+
+---
+
+### 5.5 `hwbox doctor` — 宿主机就绪度与数据源验证
+
+```bash
+sudo hwbox doctor [--config PATH] [--json] [--state-dir DIR] [--test-providers]
+```
+
+| 选项 | 说明 |
+| :--- | :--- |
+| `--json` | 输出机器可读的 `DoctorReport` JSON。 |
+| `--test-providers` | 实际执行 `providers.d/*.toml` 中配置的命令（及 `baseline_command`），逐项校验 root 属主安全信任链、JSON 字段提取数量、超时余量告警与采样节奏提示。 |
+| `--config <PATH>` | 指定配置文件路径（覆盖 `/etc/hwbox/hwbox.toml`）。 |
+| `--state-dir <DIR>` | 指定状态目录（覆盖 `/var/lib/hwbox`）。 |
+
+- **默认零子进程**：不带 `--test-providers` 时不启动任何外部子进程，安全检查 `/dev/ipmi0`、ACPI `BERT`/`data/BERT`、`pstore`、`kdump`、持久化 `journald`、EDAC、PCIe AER（检测到 APEI/HEST Firmware-First 接管时自动将缺失内核 sysfs AER 降级为 `info`）、`watchdog`、`lockdown`、`blackbox_ring`、`remote_udp`（独立执行 `hwbox doctor` 时校验 `0600` 权限及 `>= 16` 字节 PSK 长度，而 `hwbox bundle` 内嵌检查严格仅走元数据，对 `psk_file` 零 `open()`/`read()` 系统调用）以及数据源注册链。
+- **耗时余量与采样节奏检测（`--test-providers`）**：当外部探针耗时达到 `timeout_ms` 的 `>= 55%` 或剩余余量 `< 1500 ms` 时给出 `latency_warning` 与建议 `recommended_timeout_ms`；当单次执行耗时 `>= 1400 ms` 时给出 `cadence_note` 提示。
+
+---
+
+### 5.6 `hwbox events` — 跨事件硬件告警检索
+
+```bash
+sudo hwbox events [--subsystem NAME] [--severity LEVEL] [--limit N] [--state-dir DIR] [--config PATH]
+```
+
+扫描历史事件目录并按条件过滤标准化硬件事件：
+- `--subsystem NAME`：`cpu_mca`、`memory_edac`、`pcie_aer`、`storage_nvme`、`storage_block`、`bmc_ipmi`、`acpi_cper`、`kernel_crash`、`watchdog`、`chipset_reset`、`thermal_power`、`os_shutdown`。
+- `--severity LEVEL`：`info`、`warning`、`error`、`fatal`。
+- `--limit N`：限制最大输出条数。
+
+示例：
+
+```bash
+sudo hwbox events --subsystem memory_edac --severity error --limit 20
+```
+
+---
+
+### 5.7 `hwbox api` — 稳定单行 JSON 自动化接口
+
+```bash
+sudo hwbox api <version|status|latest|list|report> --api <V> [OPTIONS]
+```
+
+专为监控 Agent、编排脚本与集群巡检平台设计（完整契约见 [docs/API.md](docs/API.md) 与 [schemas/hwbox-api-v1.schema.json](schemas/hwbox-api-v1.schema.json)）：
+- **全路径零 stderr**：包括非法参数、错误标志、未知事件 ID 或不支持的 API 版本在内，绝不向标准错误输出任何字节。
+- **单行 JSON 信封**：标准输出恒为单行 JSON，包含 `"ok"`、`"api_version"`、`"request_id"`、`"data"` / `"error"`。
+
+| Action | 必需/可选参数 | 返回内容 |
+| :--- | :--- | :--- |
+| `version` | `--api <V>`（接受任意正整数） | 支持的 API 版本列表（`{"api_versions":[1]}`）。 |
+| `status` | `--api 1` | `state_dir`、`incident_count`、`latest_incident_id`、`ring_exists`、`ring_valid_frames`、`last_seq`、`last_frame_age_s`、`active_provider_kind`、`provider_state`。 |
+| `latest` | `--api 1` | 最新一条事件的摘要与根因裁决。 |
+| `list` | `--api 1 [--limit N]` | 按时间倒序（最新在前）的事件 ID 列表。 |
+| `report` | `--api 1 --incident <ID\|latest>` | 完整的已落盘 `IncidentReport` JSON。 |
+
+通用可选参数：`--request-id <ID>`、`--state-dir <DIR>`、`--config <PATH>`。
+
+```bash
+sudo hwbox api status --api 1 --request-id req-001
+sudo hwbox api latest --api 1
+sudo hwbox api list --api 1 --limit 10
+sudo hwbox api report --api 1 --incident latest
+```
+
+---
+
+### 5.8 `hwbox watch` — 持续遥测黑匣子守护进程
+
+```bash
+sudo hwbox watch [--config PATH] [--once] [--state-dir DIR]
+```
+
+通常由 `hwbox-watch.service` 托管运行，传入 `--once` 可执行单周期采样调试：
+- 启动时写入 `MARKER_WATCH_START` 帧，按 `watch_interval_ms`（默认 `1000 ms`）通过 5 级数据源级联采样，写入 IEEE 802.3 CRC-32（`0xEDB88320`）保护的 256 字节帧至 `<state_dir>/blackbox.ring`，并按需向 `[remote_udp].targets` 发送 364 字节 HMAC-SHA256 镜像包。
+- 持续监视 `/dev/kmsg`、EDAC 增量、PCIe AER 增量、过热降频、BMC SEL 水位（每 60 秒）及 NVMe 健康（每 5 分钟，或在发生 NVMe/同 BDF 故障时立即触发）。一旦捕获严重硬件故障，立即写入 `FRAME_TYPE_FAULT_PULSE`（`MARKER_RUNTIME_FAULT`）帧并冻结生成不可变的 `RuntimeFault` 事件报告。
+- 收到退出信号（`SIGTERM`/`SIGINT`）时自动区分服务重启（`MARKER_SERVICE_STOP`）与主机关机/重启（`MARKER_SHUTDOWN_SIGNAL`）并干净落盘。
+
+---
+
+### 5.9 `hwbox receiver` — 多主机认证远程 UDP 接收端
+
+```bash
+sudo hwbox receiver [OPTIONS]
+```
+
+| 选项 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `--bind <ADDR:PORT>` | `127.0.0.1:51400` | 监听的本地 IP 与 UDP 端口。 |
+| `--data-dir <DIR>`、`--out <DIR>` | `/var/lib/hwbox/receiver` | 分主机环形文件存储根目录（`<data-dir>/<hostname>/blackbox.ring`）。 |
+| `--psk-file <PATH>` | *(无)* | 用于 HMAC-SHA256 验签的预共享密钥路径（`chmod 600`，`>= 16` 字节）。 |
+| `--require-auth` | `false` | 强制拒绝未认证包及旧版无签名 `HWBX` 包（绑定非回环地址时强烈建议开启）。 |
+| `--ring-size-mib <1..64>` | `4` | 每个远端主机分配的固定环形缓冲区大小（`1`–`64 MiB`）。 |
+| `--max-hosts <N>` | `256` | 允许追踪的最大远端主机数（在分配内存与磁盘前强制校验）。 |
+| `--rate-limit-pps <N>` | `20` | 单主机令牌桶限速（每秒包数）。 |
+| `--max-packets <N>` | *(不限)* | 收到 `N` 个有效包后干净退出（便于验证测试）。 |
+| `--timeout-ms <MS>` | *(不限)* | 运行 `MS` 毫秒后干净退出（便于冒烟测试）。 |
+| `--config <PATH>` | *(无)* | 可选配置文件路径（未显式指定 `--config <PATH>` 时默认采用 `4 MiB` 环形缓冲大小）。 |
+
+---
+
+## 6. 遥测数据源与自定义 `exec-json` 接入指南
+
+`hwbox watch` 通过 **5 级优先级级联**自动发现当前节点最丰富的遥测来源，并在高优先级源超时或失效时平滑降级（默认 `ingest_stale_timeout_ms = 3000`）：
+
+| 优先级 | 数据源类型 | 传输方式 / 来源 | 说明 |
+| :---: | :--- | :--- | :--- |
+| **1** | `PROVIDER_INGEST` | Unix `SOCK_DGRAM`（`/run/hwbox/ingest.sock`） | 外部常驻监控程序直接推送零拷贝 256 字节二进制 `IngestFrameV1`（通道 B）。超过 `ingest_stale_timeout_ms` 无新帧时自动降级。 |
+| **2** | `PROVIDER_EXEC_JSON` | `/etc/hwbox/providers.d/*.toml` 与 `/usr/lib/hwbox/providers.d/*.toml` | 受信任的 root 属主 CLI 探针输出 JSON（通道 A），按 `priority` 升序排列（数值越小优先级越高）。 |
+| **3** | `PROVIDER_TURBOSTAT` | 常驻 `turbostat --Summary --quiet` | 当 `PATH` 中存在 `turbostat` 且 `enable_turbostat = true` 时自动启用。 |
+| **4** | `PROVIDER_SENSORS` | `sensors -j` | `enable_sensors = true` 时作为非覆盖补充层，补全缺失的 CPU/DIMM/VRM 温度。 |
+| **5** | `PROVIDER_NATIVE` | 纯 Rust 读取 `/sys/class/hwmon`、`powercap`、`cpufreq`、`/proc/stat`、`/proc/meminfo` | 零外部依赖的保底数据源，始终可用。 |
+
+### 即抄即用的 Drop-in 配置示例（`/etc/hwbox/providers.d/10-monitor.toml`）
+
+如果你已有可输出 JSON 快照的硬件监控 CLI 工具（例如 `/usr/local/bin/hw-probe`），无需修改任何代码，只需创建 `/etc/hwbox/providers.d/10-monitor.toml` 即可无缝接入（另见模板 [deploy/providers.d.example/90-custom-json.toml.example](deploy/providers.d.example/90-custom-json.toml.example)）：
+
+```toml
+# /etc/hwbox/providers.d/10-monitor.toml
+name = "hw-probe"
+priority = 10
+enabled = true
+command = ["/usr/local/bin/hw-probe", "--json"]
+baseline_command = ["/usr/local/bin/hw-probe", "--info-json"]
+
+# 默认 timeout_ms 为 4000 ms（baseline_command 内置 5000 ms 最低保护下限）。
+# 若多路或经由 BMC 的探针在满载下超过 2000 ms，请按 doctor 建议适当调大。
+timeout_ms = 4000
+require_root_owned = true
+ok_pointer = "/ok"
+
+[map]
+# 功耗（W -> mW）
+pkg_power_w = ["sum:/data/sockets/*/pkg_power_w", "/metrics/cpu/package_power_w"]
+dram_power_w = ["sum:/data/sockets/*/dram_power_w", "/metrics/memory/dram_power_w"]
+psu_input_w = ["sum:/data/psus/*/input_power_w", "/metrics/psu/input_power_w"]
+ppt_limit_w = ["sum:/data/sockets/*/ppt_limit_w", "/metrics/cpu/ppt_limit_w"]
+
+# 温度（°C -> mC）
+cpu_temp_max_c = ["max:/data/sockets/*/temp_c", "/metrics/cpu/max_temp_c"]
+tjmax_c = ["min:/data/sockets/*/tjmax_c", "/metrics/cpu/tjmax_c"]
+dimm_temp_max_c = ["max:/data/dimms/*/temp_c", "/metrics/memory/max_temp_c"]
+vrm_temp_max_c = ["max:/data/vrms/*/temp_c", "/metrics/vrm/max_temp_c"]
+
+# 频率（MHz / MT/s）
+core_mhz_avg = ["avg:/data/sockets/*/core_mhz_avg", "/metrics/cpu/core_mhz_avg"]
+core_mhz_max = ["max:/data/sockets/*/core_mhz_max", "/metrics/cpu/core_mhz_max"]
+uncore_mhz = ["max:/data/sockets/*/uncore_mhz", "/metrics/cpu/uncore_mhz"]
+mem_mts = ["max:/data/memory/speed_mts", "/metrics/memory/speed_mts"]
+
+# 电压（V -> mV；若 vcore_v 为空，可选配置 vcore_mv 直接接收毫伏值）
+vcore_v = ["max:/data/sockets/*/vcore/*/v", "max:/data/sockets/*/vid_v"]
+# vcore_mv = ["max:/data/sockets/*/vcore_mv", "/metrics/cpu/vcore_mv"]
+
+# 利用率（0..100 % -> 0..10000 bp）
+cpu_busy_pct = ["avg:/data/sockets/*/busy_pct", "/metrics/cpu/busy_pct"]
+mem_used_pct = "/metrics/memory/used_pct"
+
+# 降频与硬件告警位（任意一项成功解析即置位 PRESENCE_THROTTLE）
+prochot_bool = ["any_true:/data/sockets/*/prochot", "/metrics/cpu/prochot_active"]
+throttle_text = "/metrics/cpu/throttle_status"
+throttle_bool = ["any_eq:throttling:/data/sockets/*/thermal_state", "any_true:/data/sockets/*/throttling"]
+power_limit_bool = ["any_true:/data/sockets/*/power_limited", "/metrics/cpu/power_limit_active"]
+psu_arrangement_kind = ["/data/psu/arrangement_kind", "/metrics/psu/redundancy_state"]
+vrm_alert_bool = ["any_true:/data/vrms/*/alert", "/metrics/vrm/alert_active"]
+fan_fault_bool = ["any_true:/data/fans/*/fault", "/metrics/fans/fault_active"]
+```
+
+### 可执行文件安全信任规则（`require_root_owned = true`）
+
+由于 `hwbox-watch.service` 以 `root` 身份运行，`require_root_owned = true`（默认开启）会在每次执行前严格校验 `command[0]`（以及可选的 `baseline_command[0]`）：
+1. 必须是**绝对路径**（例如 `/usr/local/bin/hw-probe`）。
+2. **禁止**符号链接（`lstat` 必须为常规文件）。
+3. 属主必须为 **`root:root`**（`uid == 0`）。
+4. 权限必须**禁止同组写入与全局写入**（`(mode & 0o022) == 0`，如 `chmod 0755`）。
+
+```bash
+sudo chown root:root /usr/local/bin/hw-probe
+sudo chmod 0755 /usr/local/bin/hw-probe
+```
+
+### `[map]` 表达式语法与物理量映射表
+
+每个 `[map]` 键均支持单个表达式字符串或按优先级顺序回退的字符串列表（`["expr1", "expr2"]`）。支持的表达式前缀如下：
+- `/a/b/c` — 标准 RFC 6901 JSON Pointer 直接取值。
+- `sum:/path/*/field`、`max:/path/*/field`、`min:/path/*/field`、`avg:/path/*/field` — 对匹配到的有限数值做聚合计算（支持多层嵌套 `*` 通配符，上限 4,096 个访问节点）。
+- `any_true:/path/*/flag` — 匹配到的布尔值中任意一个为 `true` 则返回真。
+- `any_eq:<lit>:/path/*/state` — 对匹配到的字符串执行大小写不敏感的等值比对。
+
+路径不存在或值为 `null` 时干净返回 `None` 并保持对应 `presence_mask` 位为 `0`，绝不伪造 `0`。
+
+| 分类 | `[map]` 键名 | 环形帧存储单位 / 行为 |
+| :--- | :--- | :--- |
+| **功耗** | `pkg_power_w`、`dram_power_w`、`psu_input_w`、`ppt_limit_w` | 瓦（W）-> 毫瓦（`mW`） |
+| **温度** | `cpu_temp_max_c`、`tjmax_c`、`dimm_temp_max_c`、`vrm_temp_max_c` | 摄氏度（°C）-> 毫摄氏度（`mC`） |
+| **频率** | `core_mhz_avg`、`core_mhz_max`、`uncore_mhz`、`mem_mts` | `MHz` / `MT/s` |
+| **电压** | `vcore_v`、`vcore_mv` | 伏（V）-> `mV`（或直接 `mV` 回退） |
+| **利用率** | `cpu_busy_pct`、`mem_used_pct` | `0..100 %` -> `0..10000 bp` |
+| **降频与告警** | `prochot_bool`、`throttle_text`、`throttle_bool`、`power_limit_bool`、`psu_arrangement_kind`、`vrm_alert_bool`、`fan_fault_bool` | 写入 `throttle_flags` 位掩码并置位 `PRESENCE_THROTTLE` |
+
+### 在线实测验证与超时调优
+
+新增或修改 drop-in 后，务必先执行 `hwbox doctor --test-providers` 实测再重启 `hwbox-watch.service`：
+
+```bash
+sudo hwbox doctor --test-providers
+sudo systemctl restart hwbox-watch.service
+```
+
+检查输出中的 `elapsed_ms`、`fields_populated` 以及是否存在 `latency_warning` / `cadence_note`。默认的 `timeout_ms = 4000` 已为多路或经由 BMC 的探针预留了充裕余量；若 `doctor --test-providers` 提示建议值，按建议调高 `timeout_ms` 即可。
+
+### 通道 B：高频 Unix 数据报零子进程直推（`/run/hwbox/ingest.sock`）
+
+如需亚秒级或零子进程开销地由常驻 C / Rust 监控程序直接推送二进制 256 字节帧，请接入 `hwbox-ingest-v1` 协议：
+- 协议规范：[docs/PROVIDER-PROTOCOL.md](docs/PROVIDER-PROTOCOL.md)
+- C ABI 头文件：[schemas/ingest-v1.h](schemas/ingest-v1.h)
+- 参考客户端示例：[examples/ingest_client_c.c](examples/ingest_client_c.c) 与 [examples/ingest_client_rust.rs](examples/ingest_client_rust.rs)
+
+---
+
+## 7. 远程 UDP 镜像与集中接收端（`hwbox-receiver.service`）
+
+当服务器发生瞬间掉电（例如 PSU 过流保护 OCP 跳闸或 VRM 保护动作）时，本地磁盘最后 1–2 秒的写入缓冲往往来不及落盘。启用远程 UDP 镜像后，每个 256 字节帧会被封装为 364 字节、带 HMAC-SHA256 认证的报文（`hwbox-udp-v1`，见 [schemas/udp-v1.h](schemas/udp-v1.h)）实时发往集中接收节点。
+
+> 下文示例 IP 均使用 **RFC 5737** 文档保留地址（`192.0.2.10`），实际部署时请替换为你的带内管理网接收机 IP。
+
+### 第一步：生成并安全分发 `0600` 预共享密钥（PSK）
+
+在集中接收节点生成至少 16 字节的随机密钥（推荐 32 字节随机值 / 64 位十六进制字符），并安全分发到各被监控节点：
+
+```bash
+# 在集中接收机（192.0.2.10）上执行
+sudo install -d -m 0755 /etc/hwbox
+sudo sh -c 'umask 077 && openssl rand -hex 32 > /etc/hwbox/remote_udp.psk'
+sudo chown root:root /etc/hwbox/remote_udp.psk
+sudo chmod 0600 /etc/hwbox/remote_udp.psk
+```
+
+将 `/etc/hwbox/remote_udp.psk` 复制到每台被监控节点，并保持相同的属主（`root:root`）与权限（`chmod 0600`）。
+
+### 第二步：配置并启用集中接收服务（`hwbox-receiver.service`）
+
+`hwbox-receiver.service` 安装后默认**禁用**且仅监听 `127.0.0.1:51400`。通过 systemd drop-in 覆盖以绑定管理网地址并强制开启 `--psk-file` 与 `--require-auth`：
+
+```bash
+sudo systemctl edit hwbox-receiver.service
+```
+
+写入如下配置片段：
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/bin/hwbox receiver --bind 192.0.2.10:51400 --data-dir /var/lib/hwbox/receiver --psk-file /etc/hwbox/remote_udp.psk --require-auth
+```
+
+仅对管理网段放行 UDP `51400` 端口并启动接收服务：
+
+```bash
+# 防火墙放行示例（EL8/9/10 firewalld）
+sudo firewall-cmd --permanent --add-port=51400/udp
+sudo firewall-cmd --reload
+
+# 重载并启动接收服务
+sudo systemctl daemon-reload
+sudo systemctl enable --now hwbox-receiver.service
+systemctl status hwbox-receiver.service
+```
+
+### 第三步：在被监控节点开启 `[remote_udp]`
+
+编辑各被监控节点（例如 `node-01`）的 `/etc/hwbox/hwbox.toml`：
+
+```toml
+[remote_udp]
+enabled = true
+targets = ["192.0.2.10:51400"]
+psk_file = "/etc/hwbox/remote_udp.psk"
+hostname_override = "node-01"
+send_every_n_frames = 1
+```
+
+重启 `hwbox-watch.service` 并通过 `hwbox doctor` 确认零告警：
+
+```bash
+sudo systemctl restart hwbox-watch.service
+sudo hwbox doctor
+```
+
+### 第四步：离线回放远端节点的临终黑匣子
+
+每个发送节点在接收机上都拥有独立的预分配环形文件 `/var/lib/hwbox/receiver/<hostname>/blackbox.ring`。即便 `node-01` 发生永久性硬件损坏再也无法开机，依然可以在接收机上直接回放它宕机前最后几秒的数据：
+
+```bash
+sudo hwbox analyze --ring /var/lib/hwbox/receiver/node-01/blackbox.ring --list-boots
+sudo hwbox analyze --ring /var/lib/hwbox/receiver/node-01/blackbox.ring --tail-sec 15 --dump-frames 20
+```
+
+---
+
+## 8. 故障排查与常见问题
+
+### `hwbox doctor --test-providers` 提示 `tight timeout headroom` 或 `cadence_note`
+
+**现象**：执行 `hwbox doctor --test-providers` 时出现延迟告警，提示探针耗时已占 `timeout_ms` 的 `>= 55%`（或剩余余量 `< 1500 ms`），或因耗时 `>= 1400 ms` 给出采样节奏提示。
+
+**原因与处理**：
+- 在满载 CPU 或繁忙 BMC 压力下，探针执行耗时可能翻倍。请将 `/etc/hwbox/providers.d/<name>.toml` 中的 `timeout_ms` 调高至不低于 `doctor` 给出的 `recommended_timeout_ms`（默认 `4000 ms`，较慢的 IPMI 探针通常建议设 `6000`–`8000 ms`）。
+- 若探针常态耗时持续 `> 1400 ms`，可精简探针采集参数，或改用通道 B（`/run/hwbox/ingest.sock`）由常驻守护进程异步推送。
+
+### `pcie_aer` 检查显示 `APEI/HEST firmware-first`（状态 `info`）
+
+**现象**：`hwbox doctor` 将 `pcie_aer` 报告为 `info` 而非 `ok`，并提及 APEI/HEST Firmware-First。
+
+**原因与处理**：这是企业级服务器上的**完全正常现象**。当 BIOS/UEFI 以 ACPI HEST Firmware-First 模式接管 PCIe AER（未设置 `pcie_ports=native`）时，内核不会填充 sysfs `aer_dev_*` 计数器，而是由固件将 PCIe 致命/非致命错误写入 ACPI BERT/GHES CPER 表与 BMC SEL——这两类数据源均已被 `hwbox` 深度解码。除非你明确希望切换为 OS 原生 AER 接管（参见 [docs/BIOS-GUIDE.md](docs/BIOS-GUIDE.md)），否则无需任何修改。
+
+### 报告或 `triage` 中出现 `bmc_sel_dual_clock_detected`
+
+**现象**：`report.json` 中 `bmc_clock.dual_clock_detected = true`，或 `triage` 提示已触发 BMC SEL 双时钟对齐。
+
+**原因与处理**：你的 BMC 内部 RTC 在部分 SEL 记录期间与主机 UTC 存在显著偏差（`|delta_s| >= 1800 s`，常见于 BMC 冷启时未同步时间、随后通过 NTP 校时，或反之）。`hwbox` 已自动使用确定性两态动态规划保持 SEL 记录严格单调有序且不产生未来时间戳。建议在 BMC 中配置 NTP 或主机时间同步以根除后续时钟漂移。
+
+### 输出显示 `Throttle Flags: 0x00000000 (not reported by provider)`
+
+**现象**：`hwbox analyze` 或 `hwbox triage` 显示 `Throttle Flags: 0x00000000 (not reported by provider)`，而不是 `(none)`。
+
+**原因与处理**：说明当前生效的遥测源未上报任何降频/硬件告警字段（`PRESENCE_THROTTLE` 位为 `0`）。`hwbox` 坚持绝不伪造"未降频"假象。如需采集降频状态，请安装/启用 `turbostat`，或在 `exec-json` 配置中至少映射一项降频/告警键（`prochot_bool`、`throttle_bool`、`throttle_text`、`power_limit_bool`、`vrm_alert_bool`、`fan_fault_bool`），或在通道 B 客户端中置位 `PRESENCE_THROTTLE`。
+
+### 提示 `/dev/ipmi0 not found` 与 `ipmi_si` 带外排查提示
+
+**现象**：`hwbox doctor` 报 `/dev/ipmi0 not found` 警告，或 `hwbox triage` 打印 IPMI/带外排查提示。
+
+**原因与处理**：
+- 对于带板载 BMC 的物理服务器，请加载 `ipmi_si` 与 `ipmi_devintf` 内核模块：
+  ```bash
+  sudo modprobe ipmi_si ipmi_devintf
+  ls -l /dev/ipmi0
+  ```
+- 如需开机自动加载，可将其写入 `/etc/modules-load.d/ipmi.conf`。
+- 对于无 BMC 的工作站或虚拟机，该提示无害——`hwbox` 仍会完整采集 ACPI BERT、pstore、EDAC、PCIe AER、NVMe、芯片组复位、watchdog、journald、wtmp 与黑匣子环形数据。
+
+### SELinux 与 CentOS 7.9（EL7）注意事项
+
+- **SELinux**：`hwbox` 严格遵循 FHS 标准路径（`/usr/bin/hwbox`、`/etc/hwbox`、`/var/lib/hwbox`、`/run/hwbox`）且仅对 sysfs/procfs/设备节点执行只读操作，Rocky Linux 8/9/10 默认 `targeted` 策略下开箱即用。若你将自定义 drop-in 可执行文件放在 `/usr/local/bin` 或 `/usr/bin` 之外的目录，请确保其具备 `bin_t` 上下文（例如 `chcon -t bin_t /path/to/probe` 或使用 `semanage fcontext` + `restorecon`）。
+- **CentOS 7.9（EL7）**：发布 RPM 使用兼容 EL7 的 `w2.xzdio` 载荷压缩格式（`AutoReqProv: no`，零 `rpmlib(PayloadIsZstd)` / `rpmlib(LargeFiles)` 依赖），内置全静态链接 musl 二进制，不依赖新版 `glibc`。注意低于 Linux `5.10` 的旧内核可能仅暴露 `/sys/firmware/acpi/tables/BERT` 而缺少 `/sys/firmware/acpi/tables/data/BERT`，`hwbox` 会安全标记为 `bert_data_unavailable_old_kernel` 而绝不触碰 `/dev/mem`。
+
+---
+
+## 9. 开发测试与许可证
+
+### 本地验证与测试套件
+
+```bash
+# 格式检查、Clippy（零警告策略）与全工作区单元测试 + 端到端集成测试
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --locked
+
+# 净室合规、unsafe 边界、依赖黑名单、打包/CI、双语 README 与纯 LF 门禁
+python3 tests/audit_cleanroom.py
+
+# JSON Schema 与 C 头文件 ABI 结构一致性门禁
+python3 tests/validate_schemas.py
+```
+
+### 技术文档与 Schema 参考
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 内部 Crate 架构、环形缓冲格式、关联规则与 P0–P4 分类器设计
+- [docs/BIOS-GUIDE.md](docs/BIOS-GUIDE.md) — 服务器 BIOS/UEFI RAS、WHEA/APEI BERT、pstore、watchdog 与 BMC SEL 推荐配置指南
+- [docs/API.md](docs/API.md) — 自动化 CLI API v1 协议规范与错误码定义
+- [docs/PROVIDER-PROTOCOL.md](docs/PROVIDER-PROTOCOL.md) — 通道 A（`exec-json`）与通道 B（`hwbox-ingest-v1` Unix 数据报）协议参考
+- [schemas/report-v1.schema.json](schemas/report-v1.schema.json)、[schemas/event-v1.schema.json](schemas/event-v1.schema.json)、[schemas/hwbox-api-v1.schema.json](schemas/hwbox-api-v1.schema.json) — JSON Schema 定义
+- [schemas/ingest-v1.h](schemas/ingest-v1.h)、[schemas/udp-v1.h](schemas/udp-v1.h) — C ABI 线协议头文件
+- [CHANGELOG.md](CHANGELOG.md) — 完整版本变更日志
+
+### 许可证
+
+本项目基于 [Apache License, Version 2.0](LICENSE) 开源发布。

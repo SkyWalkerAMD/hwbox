@@ -297,17 +297,18 @@ pub fn run_collect_with_options(
         &mut collectors_status,
     );
 
-    // 14. Blackbox ring frames (strictly filtered by boot_id to prevent cross-boot bleed)
+    // 14. Blackbox ring frames (3-tier previous-boot anchoring for boot_changed & same_boot_force)
     let ring_path = cfg.state_dir.join("blackbox.ring");
-    let blackbox_frames = if ring_path.is_file() {
+    let (blackbox_frames, anchored_to_prev_boot) = if ring_path.is_file() {
         match RingBuffer::read_valid_frames(&ring_path) {
             Ok(frames) => {
                 let total_valid = frames.len();
-                let matched = filter_blackbox_frames_for_collect(
+                let (matched, anchored) = select_blackbox_frames_for_collect(
                     frames,
                     effective_prev_boot_id.as_deref(),
                     &boot_id,
                     boot_changed,
+                    same_boot_force,
                 );
                 collectors_status.push(CollectorStatus {
                     name: "blackbox_ring".to_string(),
@@ -317,7 +318,7 @@ pub fn run_collect_with_options(
                         matched.len()
                     )),
                 });
-                matched
+                (matched, anchored)
             }
             Err(e) => {
                 collectors_status.push(CollectorStatus {
@@ -325,7 +326,7 @@ pub fn run_collect_with_options(
                     status: CollectorState::Degraded,
                     detail: Some(e),
                 });
-                Vec::new()
+                (Vec::new(), false)
             }
         }
     } else {
@@ -334,7 +335,7 @@ pub fn run_collect_with_options(
             status: CollectorState::Unavailable,
             detail: Some("blackbox.ring not found".to_string()),
         });
-        Vec::new()
+        (Vec::new(), false)
     };
 
     // 15. Optional drop-in baseline snapshot (read-only: never touch live watch ingest socket)
@@ -382,18 +383,30 @@ pub fn run_collect_with_options(
             .push("bmc_sel_dual_clock_detected".to_string());
     }
 
-    // Boot continuity summary (wtmp + blackbox/journal prev-boot tail)
-    let blackbox_tail_wall_s = blackbox_frames
-        .iter()
-        .max_by_key(|f| (f.seq, f.mono_ns))
-        .and_then(|f| (f.wall_ns > 0).then(|| f.wall_ns.div_euclid(1_000_000_000)));
-    let (prev_tail_s, prev_tail_src) = match (blackbox_tail_wall_s, last_journal_ts_s) {
+    // Boot continuity summary (wtmp + strictly anchored prev-boot blackbox/journal tail)
+    let created_at_s = clock.now_realtime_s();
+    let curr_boot_start_hint_s = wtmp_summary
+        .as_ref()
+        .and_then(|s| s.last_boot_s)
+        .or_else(|| read_proc_stat_btime(sysfs));
+    let curr_boot_fallback_s = read_proc_stat_btime(sysfs).or(Some(created_at_s));
+
+    let blackbox_tail_wall_s = if anchored_to_prev_boot {
+        blackbox_frames
+            .iter()
+            .max_by_key(|f| (f.seq, f.mono_ns))
+            .and_then(|f| (f.wall_ns > 0).then(|| f.wall_ns.div_euclid(1_000_000_000)))
+            .filter(|&ts| curr_boot_start_hint_s.is_none_or(|curr| ts <= curr))
+    } else {
+        None
+    };
+    let valid_journal_tail_s =
+        last_journal_ts_s.filter(|&ts| curr_boot_start_hint_s.is_none_or(|curr| ts <= curr));
+    let (prev_tail_s, prev_tail_src) = match (blackbox_tail_wall_s, valid_journal_tail_s) {
         (Some(ts), _) => (Some(ts), Some("blackbox_ring")),
         (None, Some(ts)) => (Some(ts), Some("journald")),
         (None, None) => (None, None),
     };
-    let created_at_s = clock.now_realtime_s();
-    let curr_boot_fallback_s = read_proc_stat_btime(sysfs).or(Some(created_at_s));
     let boot_continuity = if wtmp_summary.is_some() || prev_tail_s.is_some() {
         let empty = WtmpSummary::default();
         let wtmp_ref = wtmp_summary.as_ref().unwrap_or(&empty);
@@ -462,51 +475,122 @@ pub fn run_collect_with_options(
     })
 }
 
+fn group_ring_frames_by_boot_newest_first(
+    frames: Vec<IngestFrameV1>,
+) -> Vec<(u64, Vec<IngestFrameV1>)> {
+    let mut by_boot: BTreeMap<u64, Vec<IngestFrameV1>> = BTreeMap::new();
+    for frame in frames {
+        by_boot.entry(frame.boot_id_hash).or_default().push(frame);
+    }
+
+    let mut groups: Vec<(u64, Vec<IngestFrameV1>)> = by_boot
+        .into_iter()
+        .map(|(h, mut group)| {
+            group.sort_by_key(|f| (f.seq, f.mono_ns));
+            (h, group)
+        })
+        .collect();
+
+    // Sort newest-first by max (seq, mono_ns) in each boot group (consistent with `analyze.rs`).
+    groups.sort_by(|a, b| {
+        let key_a =
+            a.1.iter()
+                .map(|f| (f.seq, f.mono_ns))
+                .max()
+                .unwrap_or((0, 0));
+        let key_b =
+            b.1.iter()
+                .map(|f| (f.seq, f.mono_ns))
+                .max()
+                .unwrap_or((0, 0));
+        key_b.cmp(&key_a).then_with(|| a.0.cmp(&b.0))
+    });
+    groups
+}
+
+/// Select blackbox ring frames for `hwbox collect` with 3-tier previous-boot anchoring.
+///
+/// Returns `(selected_frames, anchored_to_prev_boot)`:
+/// - Priority 1: If `prev_boot_id` is distinct from `current_boot_id` and matches frames in the
+///   ring -> `(matched, true)`. On `boot_changed == true`, if `prev_boot_id` has 0 frames while
+///   the ring only holds `current_boot_id`, returns `(Vec::new(), false)` (strict zero-bleed).
+/// - Priority 2: If `prev_boot_id` is missing or unmatched in the ring and historical boot frames
+///   exist (`>= 2` distinct boots with newest == `current_boot_id`, or any non-current boot
+///   group) -> anchors the newest previous boot group and returns `(prev_group, true)`.
+/// - Priority 3: Only when the ring genuinely holds only `current_boot_id` (or caller explicitly
+///   passed `prev_boot_id == Some(current_boot_id)`) -> returns `(current_boot_frames, false)` as
+///   a snapshot reference only.
+pub(crate) fn select_blackbox_frames_for_collect(
+    frames: Vec<IngestFrameV1>,
+    prev_boot_id: Option<&str>,
+    current_boot_id: &str,
+    boot_changed: bool,
+    same_boot_force: bool,
+) -> (Vec<IngestFrameV1>, bool) {
+    if frames.is_empty() {
+        return (frames, false);
+    }
+
+    let cur_trimmed = current_boot_id.trim();
+    let cur_hash = boot_id_hash(cur_trimmed);
+    let prev_trimmed = prev_boot_id.map(str::trim).filter(|s| !s.is_empty());
+    let groups = group_ring_frames_by_boot_newest_first(frames);
+
+    if boot_changed || same_boot_force {
+        // Priority 1: Explicit distinct prev_boot_id matching frames in the ring.
+        if let Some(prev) = prev_trimmed.filter(|&p| p != cur_trimmed) {
+            let prev_hash = boot_id_hash(prev);
+            if let Some((_, matched)) = groups.iter().find(|(h, _)| *h == prev_hash) {
+                return (matched.clone(), true);
+            }
+            if boot_changed && groups.iter().all(|(h, _)| *h == cur_hash) {
+                return (Vec::new(), false);
+            }
+        }
+
+        // Priority 2: prev_boot_id missing or unmatched; anchor newest non-current boot group
+        // (second-newest boot when ring has >= 2 distinct boots with newest == current_boot_id).
+        if boot_changed {
+            if let Some((_, prev_group)) = groups.iter().find(|(h, _)| *h != cur_hash) {
+                return (prev_group.clone(), true);
+            }
+        } else if prev_trimmed != Some(cur_trimmed) {
+            if groups.len() >= 2 && groups[0].0 == cur_hash {
+                return (groups[1].1.clone(), true);
+            }
+            if let Some((_, prev_group)) = groups.iter().find(|(h, _)| *h != cur_hash) {
+                return (prev_group.clone(), true);
+            }
+        }
+
+        // Priority 3: Only current_boot_id frames exist (or explicit prev_boot_id == current).
+        if let Some((_, cur_group)) = groups.into_iter().find(|(h, _)| *h == cur_hash) {
+            return (cur_group, false);
+        }
+        return (Vec::new(), false);
+    }
+
+    if let Some((_, cur_group)) = groups.into_iter().find(|(h, _)| *h == cur_hash) {
+        return (cur_group, false);
+    }
+    (Vec::new(), false)
+}
+
+#[cfg(test)]
 pub(crate) fn filter_blackbox_frames_for_collect(
     frames: Vec<IngestFrameV1>,
     prev_boot_id: Option<&str>,
     current_boot_id: &str,
     boot_changed: bool,
 ) -> Vec<IngestFrameV1> {
-    if frames.is_empty() {
-        return frames;
-    }
-
-    if boot_changed {
-        if let Some(prev) = prev_boot_id.filter(|s| !s.trim().is_empty()) {
-            let prev_hash = boot_id_hash(prev);
-            return frames
-                .into_iter()
-                .filter(|f| f.boot_id_hash == prev_hash)
-                .collect();
-        }
-        let cur_hash = boot_id_hash(current_boot_id);
-        let non_current: Vec<IngestFrameV1> = frames
-            .iter()
-            .filter(|f| f.boot_id_hash != cur_hash)
-            .cloned()
-            .collect();
-        if let Some(target_hash) = non_current
-            .iter()
-            .max_by_key(|f| (f.seq, f.mono_ns))
-            .map(|f| f.boot_id_hash)
-        {
-            return non_current
-                .into_iter()
-                .filter(|f| f.boot_id_hash == target_hash)
-                .collect();
-        }
-        return frames
-            .into_iter()
-            .filter(|f| f.boot_id_hash == cur_hash)
-            .collect();
-    }
-
-    let cur_hash = boot_id_hash(current_boot_id);
-    frames
-        .into_iter()
-        .filter(|f| f.boot_id_hash == cur_hash)
-        .collect()
+    select_blackbox_frames_for_collect(
+        frames,
+        prev_boot_id,
+        current_boot_id,
+        boot_changed,
+        !boot_changed,
+    )
+    .0
 }
 
 pub(crate) fn read_boot_id(sysfs: &dyn SysfsAccess, clock: &dyn Clock) -> String {
@@ -3406,5 +3490,333 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn select_blackbox_frames_v033_three_tier_priority() {
+        let f_a1 =
+            IngestFrameV1::new_telemetry(1, "boot-a", 10_000_000_000, 1_700_000_010_000_000_000);
+        let f_a2 =
+            IngestFrameV1::new_telemetry(2, "boot-a", 20_000_000_000, 1_700_000_020_000_000_000);
+        let f_b1 =
+            IngestFrameV1::new_telemetry(3, "boot-b", 5_000_000_000, 1_700_000_105_000_000_000);
+        let f_c1 =
+            IngestFrameV1::new_telemetry(4, "boot-c", 8_000_000_000, 1_700_000_208_000_000_000);
+
+        // Priority 1 on same_boot_force: distinct prev_boot_id matches frames in ring -> anchored=true
+        let (p1, anchored1) = select_blackbox_frames_for_collect(
+            vec![f_a1.clone(), f_a2.clone(), f_b1.clone()],
+            Some("boot-a"),
+            "boot-b",
+            false,
+            true,
+        );
+        assert!(anchored1);
+        assert_eq!(p1.len(), 2);
+        assert!(p1.iter().all(|f| f.boot_id_hash == boot_id_hash("boot-a")));
+
+        // Priority 2 on same_boot_force: prev_boot_id missing -> 2nd newest boot (boot-b) in 3-boot ring
+        let (p2_none, anchored2a) = select_blackbox_frames_for_collect(
+            vec![f_a1.clone(), f_b1.clone(), f_c1.clone()],
+            None,
+            "boot-c",
+            false,
+            true,
+        );
+        assert!(anchored2a);
+        assert_eq!(p2_none.len(), 1);
+        assert_eq!(p2_none[0].boot_id_hash, boot_id_hash("boot-b"));
+
+        // Priority 2 on same_boot_force: prev_boot_id unmatched -> falls back to 2nd newest boot (boot-a)
+        let (p2_unmatched, anchored2b) = select_blackbox_frames_for_collect(
+            vec![f_a1.clone(), f_a2.clone(), f_b1.clone()],
+            Some("boot-evicted"),
+            "boot-b",
+            false,
+            true,
+        );
+        assert!(anchored2b);
+        assert_eq!(p2_unmatched.len(), 2);
+        assert!(p2_unmatched
+            .iter()
+            .all(|f| f.boot_id_hash == boot_id_hash("boot-a")));
+
+        // Priority 3 on same_boot_force: single-boot ring holding ONLY current_boot_id -> anchored=false
+        let (p3, anchored3) = select_blackbox_frames_for_collect(
+            vec![f_b1.clone()],
+            Some("boot-a"),
+            "boot-b",
+            false,
+            true,
+        );
+        assert!(!anchored3);
+        assert_eq!(p3.len(), 1);
+        assert_eq!(p3[0].boot_id_hash, boot_id_hash("boot-b"));
+
+        // Strict zero-bleed preserved when boot_changed=true & prev_boot_id has 0 frames while ring only has current
+        let (zero_bleed, anchored_zb) =
+            select_blackbox_frames_for_collect(vec![f_b1], Some("boot-a"), "boot-b", true, false);
+        assert!(!anchored_zb);
+        assert!(zero_bleed.is_empty());
+    }
+
+    #[test]
+    fn collect_v033_same_boot_force_anchors_prev_boot_and_guards_monotonic_continuity() {
+        let make_wtmp = |boots: &[i32]| -> Vec<u8> {
+            let mut out = vec![0u8; 384 * boots.len()];
+            for (idx, &ts) in boots.iter().enumerate() {
+                let off = idx * 384;
+                out[off..off + 4].copy_from_slice(&2i32.to_le_bytes()); // BOOT_TIME
+                out[off + 8..off + 10].copy_from_slice(b"~~");
+                out[off + 44..off + 50].copy_from_slice(b"reboot");
+                out[off + 340..off + 344].copy_from_slice(&ts.to_le_bytes());
+            }
+            out
+        };
+
+        // Case A (Priority 1): boot_a -> boot_b collect -> watch writes boot_b frames -> collect --force
+        // MUST anchor boot_a (355W) in both blackbox_tail_summary & raw/blackbox_prev_tail.ring,
+        // and keep prev_boot_end_s <= curr_boot_start_s!
+        {
+            let base = temp_dir("v033-force-p1");
+            let sysroot = base.join("sysroot");
+            let state_dir = base.join("state");
+            let run_dir = base.join("run");
+            fs::create_dir_all(&sysroot).unwrap();
+            fs::create_dir_all(&state_dir).unwrap();
+
+            let boot_a = "aaaa0330-1111-2222-3333-444455556666";
+            let boot_b = "bbbb0330-1111-2222-3333-444455556666";
+            write_fixture(&sysroot, "proc/sys/kernel/hostname", b"node-sim-amd\n");
+            write_fixture(
+                &sysroot,
+                "proc/sys/kernel/random/boot_id",
+                format!("{boot_b}\n").as_bytes(),
+            );
+            write_fixture(&sysroot, "proc/stat", b"cpu 0 0 0 0\nbtime 1700001000\n");
+            write_fixture(
+                &sysroot,
+                "var/log/wtmp",
+                &make_wtmp(&[1_700_000_100, 1_700_001_000]),
+            );
+            fs::write(state_dir.join("last_boot_id"), format!("{boot_a}\n")).unwrap();
+
+            let ring_path = state_dir.join("blackbox.ring");
+            let mut ring = RingBuffer::open_or_create(&ring_path, 64 * 1024).unwrap();
+            for i in 0..3u64 {
+                let mut fa = IngestFrameV1::new_telemetry(
+                    1 + i,
+                    boot_a,
+                    (100 + i) * 1_000_000_000,
+                    (1_700_000_800 + i as i64) * 1_000_000_000,
+                );
+                fa.set_pkg_power_mw(Some(355_000));
+                ring.write_frame(&fa).unwrap();
+            }
+            for i in 0..4u64 {
+                let mut fb = IngestFrameV1::new_telemetry(
+                    10 + i,
+                    boot_b,
+                    (20 + i) * 1_000_000_000,
+                    (1_700_005_000 + i as i64) * 1_000_000_000,
+                );
+                fb.set_pkg_power_mw(Some(95_000));
+                ring.write_frame(&fb).unwrap();
+            }
+            drop(ring);
+
+            let cfg = HwboxConfig {
+                state_dir: state_dir.clone(),
+                run_dir,
+                providers_dirs: Vec::new(),
+                enable_turbostat: false,
+                enable_sensors: false,
+                ..HwboxConfig::default()
+            };
+            let sysfs = RealSysfs::with_root(&sysroot);
+            let clock: Arc<dyn Clock> = Arc::new(MockClock::from_secs(1_700_005_100, 120));
+
+            let CollectOutcome::Saved { .. } =
+                run_collect_with_options(&cfg, &sysfs, clock.clone(), false, false).unwrap()
+            else {
+                panic!("expected initial collect Saved");
+            };
+
+            let CollectOutcome::Saved { report, path } =
+                run_collect_with_options(&cfg, &sysfs, clock, true, false).unwrap()
+            else {
+                panic!("expected force collect Saved");
+            };
+
+            assert!(report.same_boot_force);
+            assert_eq!(report.prev_boot_id.as_deref(), Some(boot_a));
+            let tail = report
+                .blackbox_tail_summary
+                .as_ref()
+                .expect("blackbox_tail_summary");
+            assert_eq!(tail.boot_id_hash, boot_id_hash(boot_a));
+            assert!((tail.pkg_power_w.unwrap_or(0.0) - 355.0).abs() < 0.1);
+
+            let snap_frames =
+                RingBuffer::read_valid_frames(&path.join("raw/blackbox_prev_tail.ring")).unwrap();
+            assert_eq!(snap_frames.len(), 3);
+            assert!(snap_frames
+                .iter()
+                .all(|f| f.boot_id_hash == boot_id_hash(boot_a)));
+
+            let bc = report.boot_continuity.as_ref().expect("boot_continuity");
+            assert_eq!(bc.prev_boot_end_s, Some(1_700_000_802));
+            assert_eq!(bc.curr_boot_start_s, Some(1_700_001_000));
+            assert_eq!(bc.downtime_s, Some(198));
+            assert!(bc.prev_boot_end_s.unwrap() <= bc.curr_boot_start_s.unwrap());
+
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        // Case B (Priority 2): same_boot_force with missing prev_boot_id + 2-boot ring -> anchors 2nd newest boot
+        {
+            let base = temp_dir("v033-force-p2");
+            let sysroot = base.join("sysroot");
+            let state_dir = base.join("state");
+            let run_dir = base.join("run");
+            fs::create_dir_all(&sysroot).unwrap();
+            fs::create_dir_all(&state_dir).unwrap();
+
+            let boot_a = "aaaa0332-1111-2222-3333-444455556666";
+            let boot_b = "bbbb0332-1111-2222-3333-444455556666";
+            write_fixture(&sysroot, "proc/sys/kernel/hostname", b"node-sim-amd\n");
+            write_fixture(
+                &sysroot,
+                "proc/sys/kernel/random/boot_id",
+                format!("{boot_b}\n").as_bytes(),
+            );
+            write_fixture(&sysroot, "proc/stat", b"cpu 0 0 0 0\nbtime 1700002000\n");
+            write_fixture(
+                &sysroot,
+                "var/log/wtmp",
+                &make_wtmp(&[1_700_001_000, 1_700_002_000]),
+            );
+            // last_boot_id == boot_b, no prev_boot_id file, no prior incidents -> same_boot_force with prev_boot_id=None
+            fs::write(state_dir.join("last_boot_id"), format!("{boot_b}\n")).unwrap();
+
+            let ring_path = state_dir.join("blackbox.ring");
+            let mut ring = RingBuffer::open_or_create(&ring_path, 64 * 1024).unwrap();
+            let mut fa =
+                IngestFrameV1::new_telemetry(1, boot_a, 50_000_000_000, 1_700_001_900_000_000_000);
+            fa.set_pkg_power_mw(Some(410_000));
+            ring.write_frame(&fa).unwrap();
+            let mut fb =
+                IngestFrameV1::new_telemetry(2, boot_b, 50_000_000_000, 1_700_006_000_000_000_000);
+            fb.set_pkg_power_mw(Some(85_000));
+            ring.write_frame(&fb).unwrap();
+            drop(ring);
+
+            let cfg = HwboxConfig {
+                state_dir: state_dir.clone(),
+                run_dir,
+                providers_dirs: Vec::new(),
+                enable_turbostat: false,
+                enable_sensors: false,
+                ..HwboxConfig::default()
+            };
+            let sysfs = RealSysfs::with_root(&sysroot);
+            let clock: Arc<dyn Clock> = Arc::new(MockClock::from_secs(1_700_006_100, 120));
+
+            let CollectOutcome::Saved { report, path } =
+                run_collect_with_options(&cfg, &sysfs, clock, true, false).unwrap()
+            else {
+                panic!("expected force collect Saved");
+            };
+            assert!(report.same_boot_force);
+            assert_eq!(report.prev_boot_id, None);
+            let tail = report
+                .blackbox_tail_summary
+                .as_ref()
+                .expect("Priority 2 blackbox_tail_summary");
+            assert_eq!(tail.boot_id_hash, boot_id_hash(boot_a));
+            assert!((tail.pkg_power_w.unwrap_or(0.0) - 410.0).abs() < 0.1);
+            let snap_frames =
+                RingBuffer::read_valid_frames(&path.join("raw/blackbox_prev_tail.ring")).unwrap();
+            assert_eq!(snap_frames.len(), 1);
+            assert_eq!(snap_frames[0].boot_id_hash, boot_id_hash(boot_a));
+
+            let bc = report.boot_continuity.as_ref().expect("boot_continuity");
+            assert_eq!(bc.prev_boot_end_s, Some(1_700_001_900));
+            assert_eq!(bc.curr_boot_start_s, Some(1_700_002_000));
+            assert_eq!(bc.downtime_s, Some(100));
+
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        // Case C (Priority 3): single-boot ring holding ONLY current_boot_id -> current frames as
+        // snapshot reference only, and boot_continuity.prev_boot_end_s NEVER > curr_boot_start_s!
+        {
+            let base = temp_dir("v033-force-p3");
+            let sysroot = base.join("sysroot");
+            let state_dir = base.join("state");
+            let run_dir = base.join("run");
+            fs::create_dir_all(&sysroot).unwrap();
+            fs::create_dir_all(&state_dir).unwrap();
+
+            let boot_b = "bbbb0333-1111-2222-3333-444455556666";
+            write_fixture(&sysroot, "proc/sys/kernel/hostname", b"node-sim-amd\n");
+            write_fixture(
+                &sysroot,
+                "proc/sys/kernel/random/boot_id",
+                format!("{boot_b}\n").as_bytes(),
+            );
+            write_fixture(&sysroot, "proc/stat", b"cpu 0 0 0 0\nbtime 1700002000\n");
+            write_fixture(
+                &sysroot,
+                "var/log/wtmp",
+                &make_wtmp(&[1_700_001_000, 1_700_002_000]),
+            );
+            fs::write(state_dir.join("last_boot_id"), format!("{boot_b}\n")).unwrap();
+
+            let ring_path = state_dir.join("blackbox.ring");
+            let mut ring = RingBuffer::open_or_create(&ring_path, 64 * 1024).unwrap();
+            // Current boot frame timestamp (1_700_010_000) is way AFTER curr_boot_start_s (1_700_002_000)
+            let mut fb =
+                IngestFrameV1::new_telemetry(1, boot_b, 80_000_000_000, 1_700_010_000_000_000_000);
+            fb.set_pkg_power_mw(Some(120_000));
+            ring.write_frame(&fb).unwrap();
+            drop(ring);
+
+            let cfg = HwboxConfig {
+                state_dir: state_dir.clone(),
+                run_dir,
+                providers_dirs: Vec::new(),
+                enable_turbostat: false,
+                enable_sensors: false,
+                ..HwboxConfig::default()
+            };
+            let sysfs = RealSysfs::with_root(&sysroot);
+            let clock: Arc<dyn Clock> = Arc::new(MockClock::from_secs(1_700_010_100, 120));
+
+            let CollectOutcome::Saved { report, path } =
+                run_collect_with_options(&cfg, &sysfs, clock, true, false).unwrap()
+            else {
+                panic!("expected force collect Saved");
+            };
+            assert!(report.same_boot_force);
+            let snap_frames =
+                RingBuffer::read_valid_frames(&path.join("raw/blackbox_prev_tail.ring")).unwrap();
+            assert_eq!(snap_frames.len(), 1);
+            assert_eq!(snap_frames[0].boot_id_hash, boot_id_hash(boot_b));
+
+            let bc = report.boot_continuity.as_ref().expect("boot_continuity");
+            assert_eq!(bc.curr_boot_start_s, Some(1_700_002_000));
+            assert!(
+                bc.prev_boot_end_s
+                    .is_none_or(|end| end <= bc.curr_boot_start_s.unwrap()),
+                "prev_boot_end_s ({:?}) must NEVER exceed curr_boot_start_s ({:?})",
+                bc.prev_boot_end_s,
+                bc.curr_boot_start_s
+            );
+            assert_eq!(bc.prev_boot_end_s, None);
+            assert_eq!(bc.prev_boot_end_source, None);
+
+            let _ = fs::remove_dir_all(&base);
+        }
     }
 }

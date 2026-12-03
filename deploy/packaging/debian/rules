@@ -23,6 +23,7 @@ override_dh_auto_install:
 	install -D -m 0644 deploy/providers.d.example/90-custom-json.toml.example debian/hwbox/etc/hwbox/providers.d/90-custom-json.toml.example
 	install -D -m 0644 LICENSE debian/hwbox/usr/share/doc/hwbox/LICENSE
 	install -D -m 0644 README.md debian/hwbox/usr/share/doc/hwbox/README.md
+	install -D -m 0644 README.zh-CN.md debian/hwbox/usr/share/doc/hwbox/README.zh-CN.md
 	install -D -m 0644 CHANGELOG.md debian/hwbox/usr/share/doc/hwbox/CHANGELOG.md
 	install -d -m 0755 debian/hwbox/var/lib/hwbox
 	install -d -m 0750 debian/hwbox/var/lib/hwbox/receiver

@@ -117,7 +117,7 @@ jobs:
           STAGE="hwbox-${VERSION}-x86_64-unknown-linux-musl"
           mkdir -p "${STAGE}"
           cp "${BIN_PATH}" "${STAGE}/hwbox"
-          cp LICENSE README.md CHANGELOG.md "${STAGE}/"
+          cp LICENSE README.md README.zh-CN.md CHANGELOG.md "${STAGE}/"
           cp -r docs schemas deploy examples "${STAGE}/"
           tar -czf "release-assets/${STAGE}.tar.gz" "${STAGE}"
           rm -rf "${STAGE}"
@@ -183,7 +183,7 @@ jobs:
           install -m 0644 deploy/hwbox.toml.example "${DEB_STAGE}/etc/hwbox/hwbox.toml.example"
           install -m 0644 deploy/providers.d.example/90-custom-json.toml.example \
             "${DEB_STAGE}/etc/hwbox/providers.d/90-custom-json.toml.example"
-          install -m 0644 LICENSE README.md CHANGELOG.md "${DEB_STAGE}/usr/share/doc/hwbox/"
+          install -m 0644 LICENSE README.md README.zh-CN.md CHANGELOG.md "${DEB_STAGE}/usr/share/doc/hwbox/"
           install -m 0755 deploy/packaging/debian/postinst "${DEB_STAGE}/DEBIAN/postinst"
           install -m 0755 deploy/packaging/debian/prerm "${DEB_STAGE}/DEBIAN/prerm"
           cat > "${DEB_STAGE}/DEBIAN/control" <<EOF
