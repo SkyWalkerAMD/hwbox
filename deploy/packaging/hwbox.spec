@@ -1,5 +1,5 @@
 Name:           hwbox
-Version:        0.3.0
+Version:        0.3.1
 Release:        1%{?dist}
 Summary:        Read-only Linux hardware fault blackbox and reboot root-cause analyzer
 
@@ -81,6 +81,16 @@ fi
 %dir %attr(0750, root, root) %{_sharedstatedir}/hwbox/receiver
 
 %changelog
+* Thu Dec 03 2026 hwbox Maintainers <maintainers@example.invalid> - 0.3.1-1
+- Split Intel PCH chipset reset whitelist strictly by architecture and PCI
+  function (IntelLegacyLpcPciConfig func 0, IntelPmcPciConfig func 2,
+  IntelModernEspiMmioOnly func 0) to eliminate false GLOBAL_RST_OR_THERMTRIP
+  verdicts on modern Intel eSPI platforms (such as W790 0x8086:0x7a8a) and
+  explicitly reject SPI controllers on 00:1f.5 (class 0x0c8000).
+- Preserve safe read-only iTCO_wdt bootstatus fallback without fabricating
+  GEN_PMCON register values, mask GEN_PMCON_LOCK on legacy C610 LPC, and add
+  unit + E2E regression tests.
+
 * Thu Dec 03 2026 hwbox Maintainers <maintainers@example.invalid> - 0.3.0-1
 - Add UEFI 2.10 deep CPER decoding for IA32/X64 Processor (Cache/TLB/Bus/MS
   Check, CPUID signature, bounded Context Info), Platform Memory 1/2 (all 16

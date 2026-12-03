@@ -1,3 +1,17 @@
+hwbox (0.3.1-1) unstable; urgency=medium
+
+  * Release v0.3.1:
+    - Split Intel PCH chipset reset whitelist strictly by architecture and PCI
+      function (IntelLegacyLpcPciConfig func == 0, IntelPmcPciConfig func == 2,
+      IntelModernEspiMmioOnly func == 0) so modern Intel eSPI 00:1f.0 (including
+      W790 0x8086:0x7a8a) never reads eSPI I/O decode registers at 0xA0/0xA4 as
+      GEN_PMCON_A/B, and 00:1f.5 SPI controllers (class 0x0c8000) are ignored.
+    - Preserve non-fabricating read-only iTCO_wdt bootstatus fallback on modern
+      eSPI platforms, mask GEN_PMCON_LOCK on legacy C610 LPC, and add unit/E2E
+      regression tests.
+
+ -- hwbox Maintainers <maintainers@example.invalid>  Thu, 03 Dec 2026 12:10:00 +0900
+
 hwbox (0.3.0-1) unstable; urgency=medium
 
   * Release v0.3.0:

@@ -2139,10 +2139,10 @@ mod tests {
         // 1. CHIPSET_THERMAL_TRIP -> P1 ThermalTrip
         let intel_tt = decode_intel_gen_pmcon(0, 1 << 18);
         let tt_events = intel_chipset_reset_to_fault_events(
-            "0000:00:1f.0",
+            "0000:00:1f.2",
             0x8086,
-            0x7A84,
-            &intel_tt,
+            0xA1A1,
+            Some(&intel_tt),
             None,
             None,
         );
@@ -2154,10 +2154,10 @@ mod tests {
         // 2. CHIPSET_PWR_FLR -> P1 PowerLoss
         let intel_pf = decode_intel_gen_pmcon(0, 1 << 1);
         let pf_events = intel_chipset_reset_to_fault_events(
-            "0000:00:1f.0",
+            "0000:00:1f.2",
             0x8086,
-            0xA1C1,
-            &intel_pf,
+            0xA1A1,
+            Some(&intel_pf),
             None,
             None,
         );
@@ -2277,8 +2277,8 @@ mod tests {
         let intel_wdt_only = intel_chipset_reset_to_fault_events(
             "0000:00:1f.0",
             0x8086,
-            0x7A84,
-            &decode_intel_gen_pmcon(0, 0),
+            0x7A8A,
+            None,
             Some("iTCO_wdt"),
             Some(0x20),
         );

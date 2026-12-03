@@ -224,27 +224,28 @@ fn chipset_reset_skips_on_integrity_and_confidentiality_lockdown() {
         );
     }
 
-    // When lockdown is [none], whitelisted Intel PCH config space decodes cleanly.
+    // When lockdown is [none], standalone Intel C620 PMC (00:1f.2, 0xA1A1) config decodes cleanly.
     let mut sysfs = MockSysfs::default();
     sysfs.put_text(
         "sys/kernel/security/lockdown",
         "[none] integrity confidentiality\n",
     );
-    sysfs.put_dir("sys/bus/pci/devices", &["0000:00:1f.0"]);
-    sysfs.put_text("sys/bus/pci/devices/0000:00:1f.0/vendor", "0x8086\n");
-    sysfs.put_text("sys/bus/pci/devices/0000:00:1f.0/device", "0x1bc8\n");
+    sysfs.put_dir("sys/bus/pci/devices", &["0000:00:1f.2"]);
+    sysfs.put_text("sys/bus/pci/devices/0000:00:1f.2/vendor", "0x8086\n");
+    sysfs.put_text("sys/bus/pci/devices/0000:00:1f.2/device", "0xa1a1\n");
+    sysfs.put_text("sys/bus/pci/devices/0000:00:1f.2/class", "0x058000\n");
     let mut cfg = vec![0u8; 256];
     let reg: u32 = (1 << 1) | (1 << 17);
     cfg[0xA4..0xA8].copy_from_slice(&reg.to_le_bytes());
-    sysfs.put_bytes("sys/bus/pci/devices/0000:00:1f.0/config", cfg);
+    sysfs.put_bytes("sys/bus/pci/devices/0000:00:1f.2/config", cfg);
 
     assert_eq!(
         probe_chipset_reset(&sysfs),
         ChipsetResetStatus::Ok(ChipsetResetReading {
             platform: ChipsetPlatform::IntelPch,
-            bdf: "0000:00:1f.0".to_string(),
+            bdf: "0000:00:1f.2".to_string(),
             vendor_id: 0x8086,
-            device_id: 0x1BC8,
+            device_id: 0xA1A1,
             status_reg: reg,
             gen_pmcon_a: Some(0),
             gen_pmcon_b: Some(reg),
@@ -255,6 +256,27 @@ fn chipset_reset_skips_on_integrity_and_confidentiality_lockdown() {
             flags: vec!["PWR_FLR".to_string(), "SYSPWR_FLR".to_string()],
         })
     );
+
+    // Modern Intel eSPI 00:1f.0 (W790 0x7A8A, C741 Emmitsburg 0x1B81, Birch Stream 0x5795)
+    // returns SkippedRequiresKernelInterface.
+    for did in ["0x7a8a\n", "0x1b81\n", "0x5795\n"] {
+        let mut espi = MockSysfs::default();
+        espi.put_text(
+            "sys/kernel/security/lockdown",
+            "[none] integrity confidentiality\n",
+        );
+        espi.put_dir("sys/bus/pci/devices", &["0000:00:1f.0", "0000:00:1f.5"]);
+        espi.put_text("sys/bus/pci/devices/0000:00:1f.0/vendor", "0x8086\n");
+        espi.put_text("sys/bus/pci/devices/0000:00:1f.0/device", did);
+        espi.put_text("sys/bus/pci/devices/0000:00:1f.0/class", "0x060100\n");
+        espi.put_text("sys/bus/pci/devices/0000:00:1f.5/vendor", "0x8086\n");
+        espi.put_text("sys/bus/pci/devices/0000:00:1f.5/device", "0x7aa4\n");
+        espi.put_text("sys/bus/pci/devices/0000:00:1f.5/class", "0x0c8000\n");
+        assert!(matches!(
+            probe_chipset_reset(&espi),
+            ChipsetResetStatus::SkippedRequiresKernelInterface { .. }
+        ));
+    }
 
     // AMD FCH MMIO-only device returns SkippedRequiresKernelInterface.
     let mut amd = MockSysfs::default();

@@ -1464,14 +1464,17 @@ fn collect_chipset_reset(
         ChipsetResetStatus::Ok(reading) => {
             let emitted = match reading.platform {
                 ChipsetPlatform::IntelPch => {
-                    let pmcon_a = reading.gen_pmcon_a.unwrap_or(0);
-                    let pmcon_b = reading.gen_pmcon_b.unwrap_or(reading.status_reg);
-                    let decoded = decode_intel_gen_pmcon(pmcon_a, pmcon_b);
+                    let decoded = match (reading.gen_pmcon_a, reading.gen_pmcon_b) {
+                        (Some(pmcon_a), Some(pmcon_b)) => {
+                            Some(decode_intel_gen_pmcon(pmcon_a, pmcon_b))
+                        }
+                        _ => None,
+                    };
                     intel_chipset_reset_to_fault_events(
                         &reading.bdf,
                         reading.vendor_id,
                         reading.device_id,
-                        &decoded,
+                        decoded.as_ref(),
                         reading.watchdog_identity.as_deref(),
                         reading.watchdog_bootstatus,
                     )
@@ -1967,8 +1970,8 @@ mod tests {
 
     #[test]
     fn collect_chipset_reset_intel_pch_and_amd_fch_end_to_end() {
-        // 1. Intel PCH (600-series 0x7A84) with GEN_PMCON_B PWR_FLR -> P1 PowerLoss
-        let base_intel = temp_dir("chipset-intel-pwrflr");
+        // 1a. Intel C620 PMC (00:1f.2, 0xA1A1, class 0x058000) with GEN_PMCON_B PWR_FLR -> P1 PowerLoss
+        let base_intel = temp_dir("chipset-intel-c620-pwrflr");
         let sysroot = base_intel.join("sysroot");
         write_fixture(
             &sysroot,
@@ -1983,24 +1986,24 @@ mod tests {
         );
         write_fixture(
             &sysroot,
-            "sys/bus/pci/devices/0000_00_1f.0/vendor",
+            "sys/bus/pci/devices/0000_00_1f.2/vendor",
             b"0x8086\n",
         );
         write_fixture(
             &sysroot,
-            "sys/bus/pci/devices/0000_00_1f.0/device",
-            b"0x7a84\n",
+            "sys/bus/pci/devices/0000_00_1f.2/device",
+            b"0xa1a1\n",
         );
         write_fixture(
             &sysroot,
-            "sys/bus/pci/devices/0000_00_1f.0/class",
-            b"0x060100\n",
+            "sys/bus/pci/devices/0000_00_1f.2/class",
+            b"0x058000\n",
         );
         let mut cfg_space = vec![0u8; 256];
         cfg_space[0xA4..0xA8].copy_from_slice(&(1u32 << 1).to_le_bytes()); // PWR_FLR
         write_fixture(
             &sysroot,
-            "sys/bus/pci/devices/0000_00_1f.0/config",
+            "sys/bus/pci/devices/0000_00_1f.2/config",
             &cfg_space,
         );
 
@@ -2015,9 +2018,9 @@ mod tests {
         let sysfs = RealSysfs::with_root(&sysroot);
         let clock: Arc<dyn Clock> = Arc::new(MockClock::from_secs(1_700_000_000, 100));
         let CollectOutcome::Saved { report, .. } =
-            run_collect_with(&cfg, &sysfs, clock, false).expect("intel collect")
+            run_collect_with(&cfg, &sysfs, clock, false).expect("intel c620 collect")
         else {
-            panic!("expected Saved for Intel PCH");
+            panic!("expected Saved for Intel C620 PMC");
         };
         assert_eq!(report.verdict.priority, VerdictPriority::P1);
         assert_eq!(report.verdict.category, RebootCategory::PowerLoss);
@@ -2027,6 +2030,153 @@ mod tests {
             .iter()
             .any(|c| c.name == "chipset_reset" && c.status == CollectorState::Ok));
         let _ = fs::remove_dir_all(&base_intel);
+
+        // 1b. Intel Legacy C610 (00:1f.0, 0x8D44, class 0x060100) with PWR_FLR -> P1 PowerLoss
+        let base_c610 = temp_dir("chipset-intel-c610-pwrflr");
+        let sysroot_c610 = base_c610.join("sysroot");
+        write_fixture(
+            &sysroot_c610,
+            "proc/sys/kernel/random/boot_id",
+            b"44444444-5555-6666-7777-888888888889\n",
+        );
+        write_fixture(&sysroot_c610, "proc/sys/kernel/hostname", b"node-sim-01\n");
+        write_fixture(
+            &sysroot_c610,
+            "sys/kernel/security/lockdown",
+            b"[none] integrity confidentiality\n",
+        );
+        write_fixture(
+            &sysroot_c610,
+            "sys/bus/pci/devices/0000_00_1f.0/vendor",
+            b"0x8086\n",
+        );
+        write_fixture(
+            &sysroot_c610,
+            "sys/bus/pci/devices/0000_00_1f.0/device",
+            b"0x8d44\n",
+        );
+        write_fixture(
+            &sysroot_c610,
+            "sys/bus/pci/devices/0000_00_1f.0/class",
+            b"0x060100\n",
+        );
+        let mut c610_cfg = vec![0u8; 256];
+        c610_cfg[0xA4..0xA6].copy_from_slice(&0x0002u16.to_le_bytes()); // PWR_FLR
+        c610_cfg[0xA6..0xA8].copy_from_slice(&0x0006u16.to_le_bytes()); // GEN_PMCON_LOCK
+        write_fixture(
+            &sysroot_c610,
+            "sys/bus/pci/devices/0000_00_1f.0/config",
+            &c610_cfg,
+        );
+        let cfg_c610 = HwboxConfig {
+            state_dir: base_c610.join("state"),
+            run_dir: base_c610.join("run"),
+            providers_dirs: Vec::new(),
+            enable_turbostat: false,
+            enable_sensors: false,
+            ..HwboxConfig::default()
+        };
+        let sysfs_c610 = RealSysfs::with_root(&sysroot_c610);
+        let clock_c610: Arc<dyn Clock> = Arc::new(MockClock::from_secs(1_700_000_000, 100));
+        let CollectOutcome::Saved {
+            report: c610_report,
+            ..
+        } = run_collect_with(&cfg_c610, &sysfs_c610, clock_c610, false)
+            .expect("intel c610 collect")
+        else {
+            panic!("expected Saved for Intel C610");
+        };
+        assert_eq!(c610_report.verdict.priority, VerdictPriority::P1);
+        assert_eq!(c610_report.verdict.category, RebootCategory::PowerLoss);
+        assert!(c610_report
+            .events
+            .iter()
+            .any(|e| e.code == "CHIPSET_PWR_FLR"));
+        assert!(!c610_report
+            .events
+            .iter()
+            .any(|e| e.code == "CHIPSET_THERMAL_TRIP"));
+        let _ = fs::remove_dir_all(&base_c610);
+
+        // 1c. Modern Intel W790 eSPI (00:1f.0, 0x7A8A) + SPI (00:1f.5, 0x7AA4) -> Skipped, 0 events
+        let base_w790 = temp_dir("chipset-intel-w790-espi-skip");
+        let sysroot_w790 = base_w790.join("sysroot");
+        write_fixture(
+            &sysroot_w790,
+            "proc/sys/kernel/random/boot_id",
+            b"44444444-5555-6666-7777-88888888888a\n",
+        );
+        write_fixture(&sysroot_w790, "proc/sys/kernel/hostname", b"node-sim-01\n");
+        write_fixture(
+            &sysroot_w790,
+            "sys/kernel/security/lockdown",
+            b"[none] integrity confidentiality\n",
+        );
+        write_fixture(
+            &sysroot_w790,
+            "sys/bus/pci/devices/0000_00_1f.0/vendor",
+            b"0x8086\n",
+        );
+        write_fixture(
+            &sysroot_w790,
+            "sys/bus/pci/devices/0000_00_1f.0/device",
+            b"0x7a8a\n",
+        );
+        write_fixture(
+            &sysroot_w790,
+            "sys/bus/pci/devices/0000_00_1f.0/class",
+            b"0x060100\n",
+        );
+        let mut w790_cfg = vec![0u8; 256];
+        w790_cfg[0x84..0x88].copy_from_slice(&0x00fc_0a01u32.to_le_bytes());
+        w790_cfg[0x88..0x8C].copy_from_slice(&0x000c_0291u32.to_le_bytes());
+        w790_cfg[0xA4..0xA8].copy_from_slice(&0x000c_0ca1u32.to_le_bytes());
+        write_fixture(
+            &sysroot_w790,
+            "sys/bus/pci/devices/0000_00_1f.0/config",
+            &w790_cfg,
+        );
+        write_fixture(
+            &sysroot_w790,
+            "sys/bus/pci/devices/0000_00_1f.5/vendor",
+            b"0x8086\n",
+        );
+        write_fixture(
+            &sysroot_w790,
+            "sys/bus/pci/devices/0000_00_1f.5/device",
+            b"0x7aa4\n",
+        );
+        write_fixture(
+            &sysroot_w790,
+            "sys/bus/pci/devices/0000_00_1f.5/class",
+            b"0x0c8000\n",
+        );
+        let cfg_w790 = HwboxConfig {
+            state_dir: base_w790.join("state"),
+            run_dir: base_w790.join("run"),
+            providers_dirs: Vec::new(),
+            enable_turbostat: false,
+            enable_sensors: false,
+            ..HwboxConfig::default()
+        };
+        let sysfs_w790 = RealSysfs::with_root(&sysroot_w790);
+        let clock_w790: Arc<dyn Clock> = Arc::new(MockClock::from_secs(1_700_000_000, 100));
+        let CollectOutcome::Saved {
+            report: w790_report,
+            ..
+        } = run_collect_with(&cfg_w790, &sysfs_w790, clock_w790, false)
+            .expect("intel w790 collect")
+        else {
+            panic!("expected Saved for Intel W790 eSPI");
+        };
+        assert!(w790_report.events.is_empty());
+        assert_ne!(w790_report.verdict.priority, VerdictPriority::P1);
+        assert_ne!(w790_report.verdict.category, RebootCategory::ThermalTrip);
+        assert!(w790_report
+            .collectors_status
+            .iter()
+            .any(|c| c.name == "chipset_reset" && c.status == CollectorState::Skipped));
+        let _ = fs::remove_dir_all(&base_w790);
 
         // 2. AMD FCH (0x790B) with SyncFlood via journal_prev.log -> P2 SyncFlood
         let base_amd = temp_dir("chipset-amd-syncflood");
@@ -2151,10 +2301,10 @@ mod tests {
                     "sys/kernel/security/lockdown" => {
                         Ok(b"[none] integrity confidentiality\n".to_vec())
                     }
-                    "sys/bus/pci/devices/0000:00:1f.0/vendor" => Ok(b"0x8086\n".to_vec()),
-                    "sys/bus/pci/devices/0000:00:1f.0/device" => Ok(b"0x7a84\n".to_vec()),
-                    "sys/bus/pci/devices/0000:00:1f.0/class" => Ok(b"0x060100\n".to_vec()),
-                    "sys/bus/pci/devices/0000:00:1f.0/config" => {
+                    "sys/bus/pci/devices/0000:00:1f.2/vendor" => Ok(b"0x8086\n".to_vec()),
+                    "sys/bus/pci/devices/0000:00:1f.2/device" => Ok(b"0xa1a1\n".to_vec()),
+                    "sys/bus/pci/devices/0000:00:1f.2/class" => Ok(b"0x058000\n".to_vec()),
+                    "sys/bus/pci/devices/0000:00:1f.2/config" => {
                         Err(OsError::PermissionDenied(rel_path.to_string()))
                     }
                     _ => Err(OsError::NotFound(rel_path.to_string())),
@@ -2167,7 +2317,7 @@ mod tests {
 
             fn list_dir(&self, rel_path: &str) -> Result<Vec<String>, OsError> {
                 match rel_path {
-                    "sys/bus/pci/devices" => Ok(vec!["0000:00:1f.0".to_string()]),
+                    "sys/bus/pci/devices" => Ok(vec!["0000:00:1f.2".to_string()]),
                     _ => Err(OsError::NotFound(rel_path.to_string())),
                 }
             }
@@ -2177,10 +2327,10 @@ mod tests {
                     rel_path,
                     "sys/kernel/security/lockdown"
                         | "sys/bus/pci/devices"
-                        | "sys/bus/pci/devices/0000:00:1f.0/vendor"
-                        | "sys/bus/pci/devices/0000:00:1f.0/device"
-                        | "sys/bus/pci/devices/0000:00:1f.0/class"
-                        | "sys/bus/pci/devices/0000:00:1f.0/config"
+                        | "sys/bus/pci/devices/0000:00:1f.2/vendor"
+                        | "sys/bus/pci/devices/0000:00:1f.2/device"
+                        | "sys/bus/pci/devices/0000:00:1f.2/class"
+                        | "sys/bus/pci/devices/0000:00:1f.2/config"
                 )
             }
         }

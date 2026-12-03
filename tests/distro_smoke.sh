@@ -10,7 +10,7 @@ if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
 fi
 
 PKG="$1"
-EXPECTED_VERSION="${2:-0.3.0}"
+EXPECTED_VERSION="${2:-0.3.1}"
 
 if [ ! -f "$PKG" ]; then
     echo "error: package file not found: $PKG" >&2

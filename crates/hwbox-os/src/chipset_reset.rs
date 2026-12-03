@@ -12,6 +12,30 @@ use crate::traits::{OsError, SysfsAccess};
 const VENDOR_INTEL: u16 = 0x8086;
 const VENDOR_AMD: u16 = 0x1022;
 
+/// Linux `WDIOF_CARDRESET` bit indicating a hardware watchdog timeout reset.
+const WDIOF_CARDRESET_BIT: u32 = 0x0020;
+
+/// PCI class base/subclass masks used to validate Intel PCH function roles.
+const PCI_CLASS_ISA_BRIDGE: u32 = 0x060100;
+const PCI_CLASS_MEMORY_CTRL: u32 = 0x058000;
+const PCI_CLASS_SERIAL_OTHER: u32 = 0x0C8000;
+
+/// Classification of a recognized Intel PCH LPC/eSPI or PMC PCI function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntelPchKind {
+    /// Legacy Intel PCH LPC bridge (`00:1f.0`, `func == 0`, class `0x0601xx`) where
+    /// `GEN_PMCON_1/2/3` reside directly in PCI configuration space (`0xA0..0xA6`).
+    IntelLegacyLpcPciConfig,
+    /// Standalone Intel PCH Power Management Controller (`00:1f.2`, `func == 2`, class `0x0580xx`
+    /// or `0x0C80xx`) where `GEN_PMCON_A`/`GEN_PMCON_B` reside in PCI config (`0xA0..0xA8`).
+    IntelPmcPciConfig,
+    /// Modern Intel PCH eSPI/LPC controller (`00:1f.0`, `func == 0`, class `0x0601xx`) whose
+    /// PCI config offsets `0xA0`/`0xA4` hold eSPI/LPC I/O decode registers rather than
+    /// `GEN_PMCON_A/B`; PMC reset status is MMIO-only (or exposed on a separate `00:1f.2` PMC).
+    IntelModernEspiMmioOnly,
+}
+
 /// Bounded read cap for Intel PCH PCI configuration space (`GEN_PMCON_A`/`GEN_PMCON_B` reside at
 /// offsets `0xA0..0xA8`).
 pub const PCI_CONFIG_BOUNDED_READ_BYTES: usize = 256;
@@ -112,29 +136,163 @@ fn parse_u32_hex_or_dec(text: &str) -> Option<u32> {
     }
 }
 
-/// Return `true` when `(vendor_id, device_id, pci_class)` matches a whitelisted Intel PCH LPC/eSPI
-/// or PMC device whose `GEN_PMCON_A`/`GEN_PMCON_B` registers are safely readable from PCI config
-/// space (`0xA0..0xA8`).
-pub fn is_whitelisted_intel_pch(vendor_id: u16, device_id: u16, pci_class: Option<u32>) -> bool {
-    if vendor_id != VENDOR_INTEL {
-        return false;
+/// Extract the PCI function number (`0..=7`) from the trailing `.f` of a PCI BDF
+/// (supporting canonical Linux `"0000:00:1f.2"` / `"00:1f.2"` and Windows fixture
+/// `"0000_00_1f.2"` / `"00_1f.2"` formats while rejecting malformed strings).
+pub fn parse_pci_function(bdf: &str) -> Option<u8> {
+    let trimmed = bdf.trim();
+    let (prefix, func_str) = trimmed.rsplit_once('.')?;
+    if func_str.len() != 1 {
+        return None;
     }
-    if let Some(cls) = pci_class {
-        let base_sub = cls & 0xFFFF00;
-        if base_sub != 0x060100 && base_sub != 0x0C8000 {
-            return false;
+    let func_byte = func_str.as_bytes()[0];
+    if !(b'0'..=b'7').contains(&func_byte) {
+        return None;
+    }
+
+    let sep = if prefix.contains(':') && !prefix.contains('_') {
+        ':'
+    } else if prefix.contains('_') && !prefix.contains(':') {
+        '_'
+    } else {
+        return None;
+    };
+
+    let mut parts = prefix.split(sep);
+    let p0 = parts.next()?;
+    let p1 = parts.next()?;
+    let (bus, dev) = match (parts.next(), parts.next()) {
+        (None, _) => (p0, p1),
+        (Some(p2), None) => {
+            if !(1..=8).contains(&p0.len()) || !p0.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            (p1, p2)
         }
+        (Some(_), Some(_)) => return None,
+    };
+
+    if bus.len() != 2
+        || dev.len() != 2
+        || !bus.bytes().all(|b| b.is_ascii_hexdigit())
+        || !dev.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
     }
+    let dev_num = u8::from_str_radix(dev, 16).ok()?;
+    if dev_num > 0x1F {
+        return None;
+    }
+
+    Some(func_byte - b'0')
+}
+
+/// Strictly classify an Intel PCH PCI device by `vendor_id == 0x8086`, exact PCI function number
+/// parsed from `bdf`, exact `device_id`, and compatible PCI class.
+///
+/// Never grants PCI config access based solely on `class == 0x060100` or `class == 0x0C8000`.
+pub fn classify_intel_pch(
+    bdf: &str,
+    vendor_id: u16,
+    device_id: u16,
+    pci_class: Option<u32>,
+) -> Option<IntelPchKind> {
+    if vendor_id != VENDOR_INTEL {
+        return None;
+    }
+    let func = parse_pci_function(bdf)?;
+    let base_sub = pci_class.map(|cls| cls & 0xFFFF00);
+
+    match func {
+        0 => {
+            if let Some(cls) = base_sub {
+                if cls != PCI_CLASS_ISA_BRIDGE {
+                    return None;
+                }
+            }
+            if matches!(
+                device_id,
+                0x1C40..=0x1C5F         // 6-series / C200 Cougar Point
+                    | 0x1D40..=0x1D5F   // C600/X79 Patsburg
+                    | 0x1E40..=0x1E5F   // 7-series / C216 Panther Point
+                    | 0x8C40..=0x8C5F   // 8-series Lynx Point
+                    | 0x8CC0..=0x8CCF   // 9-series Wildcat Point
+                    | 0x8D40..=0x8D5F   // C610/X99 Wellsburg
+                    | 0x9C40..=0x9C5F   // 8-series Lynx Point-LP
+                    | 0x9CC0..=0x9CCF   // 9-series Wildcat Point-LP
+            ) {
+                return Some(IntelPchKind::IntelLegacyLpcPciConfig);
+            }
+            if matches!(
+                device_id,
+                0xA140..=0xA15F         // 100-series / C230 Sunrise Point-H LPC
+                    | 0x9D40..=0x9D5F   // 100/200-series Sunrise Point-LP LPC
+                    | 0xA2C0..=0xA2DF   // 200-series / Z370 / C422 Union Point LPC
+                    | 0xA1C0..=0xA1DF   // C620 Lewisburg LPC/eSPI
+                    | 0xA240..=0xA25F   // C620 Lewisburg SuperSKU LPC/eSPI
+                    | 0xA300..=0xA31F   // 300-series / C240 Cannon Point-H eSPI
+                    | 0x9D80..=0x9D9F   // 300-series Cannon Point-LP eSPI
+                    | 0xA3C0..=0xA3DF   // 300-series Cannon Point-V eSPI
+                    | 0x0680..=0x069F   // 400-series / C250 Comet Point-H eSPI
+                    | 0x0280..=0x029F   // 400-series Comet Point-LP eSPI
+                    | 0xA380..=0xA39F   // 400-series Comet Point-V eSPI
+                    | 0x4380..=0x439F   // 500-series Tiger Point-H eSPI
+                    | 0xA080..=0xA09F   // 500-series Tiger Point-LP eSPI
+                    | 0xF080..=0xF09F   // 500-series Rocket Lake / W580 eSPI
+                    | 0x7A80..=0x7A9F   // 600-series Alder Point-S & W790 (incl. 0x7A8A, 0x7A84)
+                    | 0x5180..=0x519F   // 600-series Alder Point-P/M eSPI
+                    | 0x5480..=0x549F   // 600-series Alder Point-N eSPI
+                    | 0x7A00..=0x7A1F   // 700-series Raptor Point-S / C260 (incl. 0x7A13, 0x7A14) eSPI
+                    | 0xAE00..=0xAE1F   // 800-series Arrow Point / Alder-N eSPI
+                    | 0x7F00..=0x7F1F   // 800-series Arrow Lake-S (Z890 0x7F04, W880 0x7F08) eSPI
+                    | 0x7E00..=0x7E1F   // Meteor Lake-P eSPI
+                    | 0x1B80..=0x1B9F   // C740/C741 Emmitsburg / Eagle Stream eSPI (incl. 0x1B81)
+                    | 0x1BC0..=0x1BDF   // C741 Emmitsburg alternate eSPI range
+                    | 0x5780..=0x579F   // Birch Stream / Granite Rapids / W890 eSPI (incl. 0x5795)
+                    | 0xE400..=0xE41F   // Birch Stream alternate eSPI range
+            ) {
+                return Some(IntelPchKind::IntelModernEspiMmioOnly);
+            }
+            None
+        }
+        2 => {
+            // Standalone PMC at 00:1f.2 exposes class 0x0580xx (Memory controller) on real
+            // hardware (and occasionally 0x0C80xx on custom/virtual platforms). Requiring both
+            // func == 2 and exact PMC Device ID ensures 00:1f.5 SPI (0x0C8000) and 00:1f.0
+            // LPC/eSPI (0x060100) are never matched.
+            if let Some(cls) = base_sub {
+                if cls != PCI_CLASS_MEMORY_CTRL && cls != PCI_CLASS_SERIAL_OTHER {
+                    return None;
+                }
+            }
+            if matches!(
+                device_id,
+                0xA1A1      // C620 Lewisburg PMC
+                    | 0xA221 // C620 Lewisburg SuperSKU PMC
+                    | 0xA121 // 100-series / C230 Sunrise Point-H PMC
+                    | 0x9D21 // 100/200-series Sunrise Point-LP PMC
+                    | 0xA2A1 // 200-series / Z370 / C422 Union Point PMC
+            ) {
+                Some(IntelPchKind::IntelPmcPciConfig)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Return `true` ONLY when `(bdf, vendor_id, device_id, pci_class)` matches an Intel PCH device
+/// whose `GEN_PMCON` reset registers are safely readable from PCI config space (`0xA0..0xA8`).
+pub fn is_whitelisted_intel_pch(
+    bdf: &str,
+    vendor_id: u16,
+    device_id: u16,
+    pci_class: Option<u32>,
+) -> bool {
     matches!(
-        device_id,
-        0x8D40..=0x8D5F                                             // C610/X99 Wellsburg
-            | 0xA1C0..=0xA1DF | 0xA1A1                              // C620 Lewisburg
-            | 0x1BC0..=0x1BDF | 0x1B81 | 0x1BA1                     // C741 Emmitsburg / Eagle Stream
-            | 0xE400..=0xE41F | 0xE421                              // Birch Stream
-            | 0x4380..=0x439F | 0x43A1                              // 500-series
-            | 0x7A80..=0x7A9F | 0x7AA1 | 0x5180..=0x519F | 0x51A1   // 600-series (includes 0x7A84)
-            | 0x7A00..=0x7A1F | 0x7A21                              // 700-series / W790
-            | 0xAE00..=0xAE1F | 0xAE21 | 0x7F00..=0x7F1F | 0x7F21   // 800-series / W890
+        classify_intel_pch(bdf, vendor_id, device_id, pci_class),
+        Some(IntelPchKind::IntelLegacyLpcPciConfig | IntelPchKind::IntelPmcPciConfig)
     )
 }
 
@@ -309,6 +467,7 @@ pub fn probe_chipset_reset_with_logs(
     };
 
     let watchdogs = probe_watchdog_devices(sysfs);
+    let mut deferred_intel_espi: Option<(String, u16, u16)> = None;
     let mut fallback_kernel_interface_reason: Option<String> = None;
 
     for bdf in devices {
@@ -330,7 +489,17 @@ pub fn probe_chipset_reset_with_logs(
             .ok()
             .and_then(|s| parse_hex_u32(&s));
 
-        if is_whitelisted_intel_pch(vendor_id, device_id, pci_class) {
+        if let Some(pch_kind) = classify_intel_pch(&bdf, vendor_id, device_id, pci_class) {
+            if pch_kind == IntelPchKind::IntelModernEspiMmioOnly {
+                // Never read 0xA0/0xA4 PCI config on modern eSPI 00:1f.0 (holds eSPI I/O decode
+                // registers). Defer reporting Skipped until the full PCI scan completes so a
+                // co-located 00:1f.2 PMC (e.g. C620) can still be matched if present.
+                if deferred_intel_espi.is_none() {
+                    deferred_intel_espi = Some((bdf, vendor_id, device_id));
+                }
+                continue;
+            }
+
             let cfg_path = format!("sys/bus/pci/devices/{bdf}/config");
             let config = match sysfs.read_bytes_bounded(&cfg_path, PCI_CONFIG_BOUNDED_READ_BYTES) {
                 Ok(bytes) => bytes,
@@ -360,14 +529,34 @@ pub fn probe_chipset_reset_with_logs(
 
             let gen_pmcon_a =
                 u32::from_le_bytes([config[0xA0], config[0xA1], config[0xA2], config[0xA3]]);
-            let gen_pmcon_b =
+            let raw_a4_u32 =
                 u32::from_le_bytes([config[0xA4], config[0xA5], config[0xA6], config[0xA7]]);
-
-            if gen_pmcon_b == u32::MAX {
-                return ChipsetResetStatus::Unavailable {
-                    reason: format!("invalid PCI config register value 0xffffffff for {bdf}"),
-                };
-            }
+            let gen_pmcon_b = match pch_kind {
+                IntelPchKind::IntelLegacyLpcPciConfig => {
+                    // Legacy LPC 00:1f.0 stores 16-bit GEN_PMCON_3 at 0xA4..0xA6 and
+                    // GEN_PMCON_LOCK at 0xA6..0xA8. Mask off 0xA6..0xA8 so BIOS lock bits
+                    // never masquerade as GEN_PMCON_B upper status bits.
+                    let gen_pmcon_3 = u16::from_le_bytes([config[0xA4], config[0xA5]]);
+                    if gen_pmcon_a == u32::MAX || gen_pmcon_3 == u16::MAX || raw_a4_u32 == u32::MAX
+                    {
+                        return ChipsetResetStatus::Unavailable {
+                            reason: format!("invalid PCI config register value 0xffff for {bdf}"),
+                        };
+                    }
+                    u32::from(gen_pmcon_3)
+                }
+                IntelPchKind::IntelPmcPciConfig => {
+                    if gen_pmcon_a == u32::MAX || raw_a4_u32 == u32::MAX {
+                        return ChipsetResetStatus::Unavailable {
+                            reason: format!(
+                                "invalid PCI config register value 0xffffffff for {bdf}"
+                            ),
+                        };
+                    }
+                    raw_a4_u32
+                }
+                IntelPchKind::IntelModernEspiMmioOnly => continue,
+            };
 
             let itco = watchdogs
                 .iter()
@@ -442,6 +631,35 @@ pub fn probe_chipset_reset_with_logs(
                 ));
             }
         }
+    }
+
+    if let Some((bdf, vendor_id, device_id)) = deferred_intel_espi {
+        let itco = watchdogs
+            .iter()
+            .find(|w| w.identity.to_ascii_lowercase().contains("itco"));
+        let watchdog_identity = itco.map(|w| w.identity.clone());
+        let watchdog_bootstatus = itco.and_then(|w| w.bootstatus);
+        if watchdog_bootstatus.is_some_and(|bs| (bs & WDIOF_CARDRESET_BIT) != 0) {
+            return ChipsetResetStatus::Ok(ChipsetResetReading {
+                platform: ChipsetPlatform::IntelPch,
+                bdf,
+                vendor_id,
+                device_id,
+                status_reg: 0,
+                gen_pmcon_a: None,
+                gen_pmcon_b: None,
+                amd_s5_reset_status: None,
+                watchdog_identity,
+                watchdog_bootstatus,
+                source: "watchdog_bootstatus".to_string(),
+                flags: Vec::new(),
+            });
+        }
+        return ChipsetResetStatus::SkippedRequiresKernelInterface {
+            reason: format!(
+                "Intel modern PCH eSPI device {bdf} ({vendor_id:#06x}:{device_id:#06x}) exposes PMC GEN_PMCON via MMIO only; PCI config 0xA0/0xA4 holds eSPI I/O decode registers"
+            ),
+        };
     }
 
     if let Some(reason) = fallback_kernel_interface_reason {
@@ -533,20 +751,126 @@ mod tests {
     }
 
     #[test]
-    fn whitelist_checks_intel_families_and_amd_fch_strictly() {
-        // Intel C610/C620/C741/Birch/500/600/700/800 families
-        for did in [
-            0x8D44, 0xA1C1, 0xA1A1, 0x1BC8, 0x1B81, 0x1BA1, 0xE401, 0xE421, 0x4385, 0x43A1, 0x7A84,
-            0x7AA1, 0x51A1, 0x7A04, 0x7A21, 0xAE01, 0x7F21,
-        ] {
-            assert!(is_whitelisted_intel_pch(0x8086, did, Some(0x060100)));
-            assert!(is_whitelisted_intel_pch(0x8086, did, Some(0x0C8000)));
-            assert!(is_whitelisted_intel_pch(0x8086, did, None));
-            // Wrong PCI class (e.g. Ethernet controller 0x020000) must be rejected
-            assert!(!is_whitelisted_intel_pch(0x8086, did, Some(0x020000)));
+    fn whitelist_checks_intel_three_way_classification_func_guards_and_amd_fch() {
+        // PCI function parsing from both Linux (:) and Windows fixture (_) BDF strings
+        assert_eq!(parse_pci_function("0000:00:1f.0"), Some(0));
+        assert_eq!(parse_pci_function("0000:00:1f.2"), Some(2));
+        assert_eq!(parse_pci_function("0000:00:1f.5"), Some(5));
+        assert_eq!(parse_pci_function("0000:80:1f.2"), Some(2));
+        assert_eq!(parse_pci_function("0000_00_1f.2"), Some(2));
+        assert_eq!(parse_pci_function("00:1f.7"), Some(7));
+        assert_eq!(parse_pci_function("00_1f.0"), Some(0));
+        assert_eq!(parse_pci_function("0000:00:1f"), None);
+        assert_eq!(parse_pci_function("0000:00:1f.8"), None);
+        assert_eq!(parse_pci_function("0000:00:1f.02"), None);
+        assert_eq!(parse_pci_function("bad.2"), None);
+        assert_eq!(parse_pci_function("not_a_bdf.2"), None);
+        assert_eq!(parse_pci_function("0000:00:zz.2"), None);
+        assert_eq!(parse_pci_function("0000_00:1f.2"), None);
+        assert_eq!(parse_pci_function("0000:00:20.0"), None);
+        assert_eq!(parse_pci_function(":.0"), None);
+
+        // 1. IntelLegacyLpcPciConfig: func == 0 only, class 0x060100 (or None), legacy LPC IDs
+        for did in [0x8D44, 0x8D5F, 0x8C44, 0x8CC4, 0x1D41] {
+            assert_eq!(
+                classify_intel_pch("0000:00:1f.0", 0x8086, did, Some(0x060100)),
+                Some(IntelPchKind::IntelLegacyLpcPciConfig)
+            );
+            assert!(is_whitelisted_intel_pch(
+                "0000:00:1f.0",
+                0x8086,
+                did,
+                Some(0x060100)
+            ));
+            assert!(is_whitelisted_intel_pch("0000:00:1f.0", 0x8086, did, None));
+            // Wrong PCI class or wrong function must be rejected
+            assert_eq!(
+                classify_intel_pch("0000:00:1f.0", 0x8086, did, Some(0x0C8000)),
+                None
+            );
+            assert_eq!(
+                classify_intel_pch("0000:00:1f.0", 0x8086, did, Some(0x020000)),
+                None
+            );
+            assert_eq!(
+                classify_intel_pch("0000:00:1f.2", 0x8086, did, Some(0x060100)),
+                None
+            );
+            assert_eq!(
+                classify_intel_pch("0000:00:1f.5", 0x8086, did, Some(0x060100)),
+                None
+            );
         }
-        assert!(!is_whitelisted_intel_pch(0x8086, 0x1234, Some(0x060100)));
-        assert!(!is_whitelisted_intel_pch(0x1022, 0x7A84, Some(0x060100)));
+
+        // 2. IntelPmcPciConfig: strictly func == 2, class 0x058000 or 0x0C8000, exact PMC IDs
+        for did in [0xA1A1, 0xA221, 0xA121, 0x9D21, 0xA2A1] {
+            assert_eq!(
+                classify_intel_pch("0000:00:1f.2", 0x8086, did, Some(0x058000)),
+                Some(IntelPchKind::IntelPmcPciConfig)
+            );
+            assert_eq!(
+                classify_intel_pch("0000:00:1f.2", 0x8086, did, Some(0x0C8000)),
+                Some(IntelPchKind::IntelPmcPciConfig)
+            );
+            assert!(is_whitelisted_intel_pch(
+                "0000:00:1f.2",
+                0x8086,
+                did,
+                Some(0x058000)
+            ));
+            // Must reject func == 0 (LPC/eSPI) and func == 5 (SPI) even with valid PMC ID
+            assert_eq!(
+                classify_intel_pch("0000:00:1f.0", 0x8086, did, Some(0x058000)),
+                None
+            );
+            assert_eq!(
+                classify_intel_pch("0000:00:1f.5", 0x8086, did, Some(0x0C8000)),
+                None
+            );
+            assert_eq!(
+                classify_intel_pch("0000:00:1f.2", 0x8086, did, Some(0x060100)),
+                None
+            );
+            assert_eq!(
+                classify_intel_pch("0000:00:1f.2", 0x8086, did, Some(0x020000)),
+                None
+            );
+        }
+
+        // 3. IntelModernEspiMmioOnly: func == 0 modern eSPI controllers -> NEVER PCI-config whitelisted
+        for did in [
+            0xA1C1, 0xA309, 0x0685, 0x4385, 0x7A8A, 0x7A84, 0x5182, 0x7A04, 0x7A13, 0x7A14, 0xAE01,
+            0x7F04, 0x7F08, 0x1B81, 0x5795, 0xE401,
+        ] {
+            assert_eq!(
+                classify_intel_pch("0000:00:1f.0", 0x8086, did, Some(0x060100)),
+                Some(IntelPchKind::IntelModernEspiMmioOnly)
+            );
+            assert!(
+                !is_whitelisted_intel_pch("0000:00:1f.0", 0x8086, did, Some(0x060100)),
+                "modern eSPI device {did:#06x} must never be whitelisted for PCI config read"
+            );
+        }
+
+        // 4. SPI controller 0000:00:1f.5 (0x7aa4, class 0x0c8000) and unknown devices rejected
+        assert_eq!(
+            classify_intel_pch("0000:00:1f.5", 0x8086, 0x7AA4, Some(0x0C8000)),
+            None
+        );
+        assert!(!is_whitelisted_intel_pch(
+            "0000:00:1f.5",
+            0x8086,
+            0x7AA4,
+            Some(0x0C8000)
+        ));
+        assert_eq!(
+            classify_intel_pch("0000:00:1f.0", 0x8086, 0x1234, Some(0x060100)),
+            None
+        );
+        assert_eq!(
+            classify_intel_pch("0000:00:1f.2", 0x1022, 0xA1A1, Some(0x058000)),
+            None
+        );
 
         // AMD FCH SMBus/LPC IDs
         for did in [0x790B, 0x790E, 0x780B, 0x780E] {
@@ -563,9 +887,10 @@ mod tests {
             "sys/kernel/security/lockdown",
             "none [integrity] confidentiality\n",
         );
-        fs.insert_dir("sys/bus/pci/devices", &["0000:00:1f.0"]);
-        fs.insert_text("sys/bus/pci/devices/0000:00:1f.0/vendor", "0x8086\n");
-        fs.insert_text("sys/bus/pci/devices/0000:00:1f.0/device", "0x7a84\n");
+        fs.insert_dir("sys/bus/pci/devices", &["0000:00:1f.2"]);
+        fs.insert_text("sys/bus/pci/devices/0000:00:1f.2/vendor", "0x8086\n");
+        fs.insert_text("sys/bus/pci/devices/0000:00:1f.2/device", "0xa1a1\n");
+        fs.insert_text("sys/bus/pci/devices/0000:00:1f.2/class", "0x058000\n");
 
         assert_eq!(detect_lockdown_mode(&fs), "integrity");
         assert!(is_lockdown_enforced("integrity"));
@@ -577,40 +902,60 @@ mod tests {
                 mode: "integrity".to_string()
             }
         );
-        assert!(!fs.was_opened("sys/bus/pci/devices/0000:00:1f.0/config"));
+        assert!(!fs.was_opened("sys/bus/pci/devices/0000:00:1f.2/config"));
     }
 
     #[test]
-    fn decodes_intel_c620_c741_700_series_disb_pwr_flr_and_itco_wdt() {
+    fn decodes_intel_c620_pmc_func2_and_legacy_c610_func0_safely() {
+        // 1. Intel C620 Lewisburg layout: 00:1f.0 (LPC 0xA1C1 with poisoned 0xA4),
+        //    00:1f.2 (PMC 0xA1A1, class 0x058000), and 00:1f.5 (SPI 0xA1A4, class 0x0C8000).
+        //    Must read ONLY 00:1f.2/config and never touch 00:1f.0/config or 00:1f.5/config.
         let mut fs = MemSysfs::default();
         fs.insert_text(
             "sys/kernel/security/lockdown",
             "[none] integrity confidentiality\n",
         );
-        fs.insert_dir("sys/bus/pci/devices", &["0000:00:1f.0"]);
+        fs.insert_dir(
+            "sys/bus/pci/devices",
+            &["0000:00:1f.0", "0000:00:1f.2", "0000:00:1f.5"],
+        );
         fs.insert_text("sys/bus/pci/devices/0000:00:1f.0/vendor", "0x8086\n");
-        fs.insert_text("sys/bus/pci/devices/0000:00:1f.0/device", "0x1bc8\n");
+        fs.insert_text("sys/bus/pci/devices/0000:00:1f.0/device", "0xa1c1\n");
         fs.insert_text("sys/bus/pci/devices/0000:00:1f.0/class", "0x060100\n");
+        let mut lpc_poison = vec![0u8; 256];
+        lpc_poison[0xA4..0xA8].copy_from_slice(&0x000c_0ca1u32.to_le_bytes());
+        fs.insert_bytes("sys/bus/pci/devices/0000:00:1f.0/config", lpc_poison);
 
+        fs.insert_text("sys/bus/pci/devices/0000:00:1f.2/vendor", "0x8086\n");
+        fs.insert_text("sys/bus/pci/devices/0000:00:1f.2/device", "0xa1a1\n");
+        fs.insert_text("sys/bus/pci/devices/0000:00:1f.2/class", "0x058000\n");
         let mut cfg = vec![0u8; 4096];
         let pmcon_a: u32 = 1 << 23; // DISB
         let pmcon_b: u32 = (1 << 1) | (1 << 16); // PWR_FLR | HOST_RST_STS
         cfg[0xA0..0xA4].copy_from_slice(&pmcon_a.to_le_bytes());
         cfg[0xA4..0xA8].copy_from_slice(&pmcon_b.to_le_bytes());
-        fs.insert_bytes("sys/bus/pci/devices/0000:00:1f.0/config", cfg);
+        fs.insert_bytes("sys/bus/pci/devices/0000:00:1f.2/config", cfg);
+
+        fs.insert_text("sys/bus/pci/devices/0000:00:1f.5/vendor", "0x8086\n");
+        fs.insert_text("sys/bus/pci/devices/0000:00:1f.5/device", "0xa1a4\n");
+        fs.insert_text("sys/bus/pci/devices/0000:00:1f.5/class", "0x0c8000\n");
+        fs.insert_bytes("sys/bus/pci/devices/0000:00:1f.5/config", vec![0xFFu8; 256]);
 
         fs.insert_dir("sys/class/watchdog", &["watchdog0"]);
         fs.insert_text("sys/class/watchdog/watchdog0/identity", "iTCO_wdt\n");
         fs.insert_text("sys/class/watchdog/watchdog0/bootstatus", "0x20\n");
 
         let status = probe_chipset_reset(&fs);
+        assert!(!fs.was_opened("sys/bus/pci/devices/0000:00:1f.0/config"));
+        assert!(fs.was_opened("sys/bus/pci/devices/0000:00:1f.2/config"));
+        assert!(!fs.was_opened("sys/bus/pci/devices/0000:00:1f.5/config"));
         assert_eq!(
             status,
             ChipsetResetStatus::Ok(ChipsetResetReading {
                 platform: ChipsetPlatform::IntelPch,
-                bdf: "0000:00:1f.0".to_string(),
+                bdf: "0000:00:1f.2".to_string(),
                 vendor_id: 0x8086,
-                device_id: 0x1BC8,
+                device_id: 0xA1A1,
                 status_reg: pmcon_b,
                 gen_pmcon_a: Some(pmcon_a),
                 gen_pmcon_b: Some(pmcon_b),
@@ -625,6 +970,209 @@ mod tests {
                 ],
             })
         );
+
+        // 2. Legacy Intel C610/Wellsburg (00:1f.0, 0x8D44, class 0x060100):
+        //    GEN_PMCON_3 (0xA4..0xA6) has PWR_FLR (bit 1); GEN_PMCON_LOCK (0xA6..0xA8) has
+        //    BIOS lock bits 0x0006 (would be bits 17..18 in 32-bit view -> must be masked off).
+        let mut legacy = MemSysfs::default();
+        legacy.insert_text(
+            "sys/kernel/security/lockdown",
+            "[none] integrity confidentiality\n",
+        );
+        legacy.insert_dir("sys/bus/pci/devices", &["0000:00:1f.0"]);
+        legacy.insert_text("sys/bus/pci/devices/0000:00:1f.0/vendor", "0x8086\n");
+        legacy.insert_text("sys/bus/pci/devices/0000:00:1f.0/device", "0x8d44\n");
+        legacy.insert_text("sys/bus/pci/devices/0000:00:1f.0/class", "0x060100\n");
+        let mut legacy_cfg = vec![0u8; 256];
+        legacy_cfg[0xA0..0xA4].copy_from_slice(&(1u32 << 23).to_le_bytes()); // DISB
+        legacy_cfg[0xA4..0xA6].copy_from_slice(&0x0002u16.to_le_bytes()); // GEN_PMCON_3 PWR_FLR
+        legacy_cfg[0xA6..0xA8].copy_from_slice(&0x0006u16.to_le_bytes()); // GEN_PMCON_LOCK
+        legacy.insert_bytes("sys/bus/pci/devices/0000:00:1f.0/config", legacy_cfg);
+
+        let ChipsetResetStatus::Ok(legacy_reading) = probe_chipset_reset(&legacy) else {
+            panic!("expected Ok for legacy C610 00:1f.0");
+        };
+        assert_eq!(legacy_reading.bdf, "0000:00:1f.0");
+        assert_eq!(legacy_reading.device_id, 0x8D44);
+        assert_eq!(legacy_reading.gen_pmcon_b, Some(0x0002));
+        assert!(legacy_reading.flags.contains(&"PWR_FLR".to_string()));
+        assert!(legacy_reading.flags.contains(&"DISB".to_string()));
+        assert!(
+            !legacy_reading
+                .flags
+                .contains(&"GLOBAL_RST_OR_THERMTRIP".to_string()),
+            "GEN_PMCON_LOCK bits at 0xA6 must never decode as GLOBAL_RST_OR_THERMTRIP"
+        );
+        assert!(!legacy_reading.flags.contains(&"SYSPWR_FLR".to_string()));
+    }
+
+    #[test]
+    fn w790_modern_espi_and_spi_1f5_skip_cleanly_and_preserve_itco_wdt_path() {
+        // Real Intel W790 server motherboard PCI layout:
+        // - 0000:00:1f.0 (0x8086:0x7a8a, class 0x060100): eSPI Generic I/O Decode registers at
+        //   0x84..0xA8 (0x00fc0a01, 0x000c0291, 0x000c0ca1 -> bit 18 set in 0xA4!)
+        // - 0000:00:1f.2 PMC hidden by firmware
+        // - 0000:00:1f.5 (0x8086:0x7aa4, class 0x0c8000): SPI Flash controller
+        let mut fs = MemSysfs::default();
+        fs.insert_text(
+            "sys/kernel/security/lockdown",
+            "[none] integrity confidentiality\n",
+        );
+        fs.insert_dir("sys/bus/pci/devices", &["0000:00:1f.0", "0000:00:1f.5"]);
+        fs.insert_text("sys/bus/pci/devices/0000:00:1f.0/vendor", "0x8086\n");
+        fs.insert_text("sys/bus/pci/devices/0000:00:1f.0/device", "0x7a8a\n");
+        fs.insert_text("sys/bus/pci/devices/0000:00:1f.0/class", "0x060100\n");
+        let mut espi_cfg = vec![0u8; 256];
+        espi_cfg[0x84..0x88].copy_from_slice(&0x00fc_0a01u32.to_le_bytes());
+        espi_cfg[0x88..0x8C].copy_from_slice(&0x000c_0291u32.to_le_bytes());
+        espi_cfg[0xA4..0xA8].copy_from_slice(&0x000c_0ca1u32.to_le_bytes());
+        fs.insert_bytes("sys/bus/pci/devices/0000:00:1f.0/config", espi_cfg);
+
+        fs.insert_text("sys/bus/pci/devices/0000:00:1f.5/vendor", "0x8086\n");
+        fs.insert_text("sys/bus/pci/devices/0000:00:1f.5/device", "0x7aa4\n");
+        fs.insert_text("sys/bus/pci/devices/0000:00:1f.5/class", "0x0c8000\n");
+        let mut spi_cfg = vec![0u8; 256];
+        spi_cfg[0xA4..0xA8].copy_from_slice(&((1u32 << 18) | (1u32 << 1)).to_le_bytes());
+        fs.insert_bytes("sys/bus/pci/devices/0000:00:1f.5/config", spi_cfg);
+
+        // 1. Without watchdog timeout -> SkippedRequiresKernelInterface, zero PCI config opens
+        let status = probe_chipset_reset(&fs);
+        match status {
+            ChipsetResetStatus::SkippedRequiresKernelInterface { ref reason } => {
+                assert!(
+                    reason.contains("0000:00:1f.0") && reason.contains("0x7a8a"),
+                    "unexpected skip reason: {reason}"
+                );
+                assert!(
+                    reason.contains("MMIO only") && reason.contains("eSPI"),
+                    "skip reason should explain MMIO-only eSPI layout: {reason}"
+                );
+            }
+            other => panic!("expected SkippedRequiresKernelInterface for W790 eSPI, got {other:?}"),
+        }
+        assert!(
+            !fs.was_opened("sys/bus/pci/devices/0000:00:1f.0/config"),
+            "modern W790 eSPI 00:1f.0 config must NEVER be opened"
+        );
+        assert!(
+            !fs.was_opened("sys/bus/pci/devices/0000:00:1f.5/config"),
+            "SPI controller 00:1f.5 config must NEVER be opened"
+        );
+
+        // 2. With iTCO_wdt bootstatus == 0 (normal boot) -> still SkippedRequiresKernelInterface
+        fs.insert_dir("sys/class/watchdog", &["watchdog0"]);
+        fs.insert_text("sys/class/watchdog/watchdog0/identity", "iTCO_wdt\n");
+        fs.insert_text("sys/class/watchdog/watchdog0/bootstatus", "0x0\n");
+        assert!(matches!(
+            probe_chipset_reset(&fs),
+            ChipsetResetStatus::SkippedRequiresKernelInterface { .. }
+        ));
+        assert!(!fs.was_opened("sys/bus/pci/devices/0000:00:1f.0/config"));
+
+        // 3. With iTCO_wdt bootstatus == 0x20 (WDIOF_CARDRESET) -> safe read-only watchdog path
+        fs.insert_text("sys/class/watchdog/watchdog0/bootstatus", "0x20\n");
+        let ChipsetResetStatus::Ok(wdt_reading) = probe_chipset_reset(&fs) else {
+            panic!("expected Ok from iTCO_wdt cardreset on modern eSPI host");
+        };
+        assert_eq!(wdt_reading.platform, ChipsetPlatform::IntelPch);
+        assert_eq!(wdt_reading.source, "watchdog_bootstatus");
+        assert_eq!(wdt_reading.gen_pmcon_a, None);
+        assert_eq!(wdt_reading.gen_pmcon_b, None);
+        assert_eq!(wdt_reading.watchdog_identity.as_deref(), Some("iTCO_wdt"));
+        assert_eq!(wdt_reading.watchdog_bootstatus, Some(0x20));
+        assert!(wdt_reading.flags.is_empty());
+        assert!(!fs.was_opened("sys/bus/pci/devices/0000:00:1f.0/config"));
+        assert!(!fs.was_opened("sys/bus/pci/devices/0000:00:1f.5/config"));
+
+        // 4. Real C741 Emmitsburg (0x1B81) and Birch Stream / Granite Rapids (0x5795) eSPI
+        //    must classify as IntelModernEspiMmioOnly -> Skipped (and preserve iTCO_wdt fallback).
+        for (did_str, did_val) in [("0x1b81\n", 0x1B81u16), ("0x5795\n", 0x5795u16)] {
+            let mut srv = MemSysfs::default();
+            srv.insert_text(
+                "sys/kernel/security/lockdown",
+                "[none] integrity confidentiality\n",
+            );
+            srv.insert_dir("sys/bus/pci/devices", &["0000:00:1f.0"]);
+            srv.insert_text("sys/bus/pci/devices/0000:00:1f.0/vendor", "0x8086\n");
+            srv.insert_text("sys/bus/pci/devices/0000:00:1f.0/device", did_str);
+            srv.insert_text("sys/bus/pci/devices/0000:00:1f.0/class", "0x060100\n");
+            srv.insert_bytes("sys/bus/pci/devices/0000:00:1f.0/config", vec![0xFFu8; 256]);
+            assert!(matches!(
+                probe_chipset_reset(&srv),
+                ChipsetResetStatus::SkippedRequiresKernelInterface { ref reason }
+                    if reason.contains(&format!("{did_val:#06x}")) && reason.contains("MMIO only")
+            ));
+            assert!(!srv.was_opened("sys/bus/pci/devices/0000:00:1f.0/config"));
+
+            srv.insert_dir("sys/class/watchdog", &["watchdog0"]);
+            srv.insert_text("sys/class/watchdog/watchdog0/identity", "iTCO_wdt\n");
+            srv.insert_text("sys/class/watchdog/watchdog0/bootstatus", "0x20\n");
+            let ChipsetResetStatus::Ok(wdt_srv) = probe_chipset_reset(&srv) else {
+                panic!("expected iTCO_wdt fallback Ok for {did_val:#06x}");
+            };
+            assert_eq!(wdt_srv.device_id, did_val);
+            assert_eq!(wdt_srv.source, "watchdog_bootstatus");
+            assert_eq!(wdt_srv.gen_pmcon_a, None);
+            assert_eq!(wdt_srv.gen_pmcon_b, None);
+            assert!(!srv.was_opened("sys/bus/pci/devices/0000:00:1f.0/config"));
+        }
+
+        // 5. Multi-socket bus 0x80 PMC (0000:80:1f.2) still matches when 0000:00:1f.0 is deferred,
+        //    and Master Abort 0xFFFF_FFFF in GEN_PMCON_A (0xA0..0xA4) is rejected as Unavailable.
+        let mut bus80 = MemSysfs::default();
+        bus80.insert_dir("sys/bus/pci/devices", &["0000:00:1f.0", "0000:80:1f.2"]);
+        bus80.insert_text("sys/bus/pci/devices/0000:00:1f.0/vendor", "0x8086\n");
+        bus80.insert_text("sys/bus/pci/devices/0000:00:1f.0/device", "0xa1c1\n");
+        bus80.insert_text("sys/bus/pci/devices/0000:00:1f.0/class", "0x060100\n");
+        bus80.insert_text("sys/bus/pci/devices/0000:80:1f.2/vendor", "0x8086\n");
+        bus80.insert_text("sys/bus/pci/devices/0000:80:1f.2/device", "0xa1a1\n");
+        bus80.insert_text("sys/bus/pci/devices/0000:80:1f.2/class", "0x058000\n");
+        let mut bus80_cfg = vec![0u8; 256];
+        bus80_cfg[0xA4..0xA8].copy_from_slice(&(1u32 << 1).to_le_bytes());
+        bus80.insert_bytes("sys/bus/pci/devices/0000:80:1f.2/config", bus80_cfg);
+        let ChipsetResetStatus::Ok(bus80_reading) = probe_chipset_reset(&bus80) else {
+            panic!("expected Ok from bus 0x80 C620 PMC");
+        };
+        assert_eq!(bus80_reading.bdf, "0000:80:1f.2");
+        assert!(bus80_reading.flags.contains(&"PWR_FLR".to_string()));
+
+        // Master Abort 0xFFFFFFFF in GEN_PMCON_A (0xA0..0xA4) must return Unavailable
+        let mut abort_cfg = vec![0u8; 256];
+        abort_cfg[0xA0..0xA4].copy_from_slice(&u32::MAX.to_le_bytes());
+        bus80.insert_bytes("sys/bus/pci/devices/0000:80:1f.2/config", abort_cfg);
+        assert!(matches!(
+            probe_chipset_reset(&bus80),
+            ChipsetResetStatus::Unavailable { ref reason } if reason.contains("0xffffffff")
+        ));
+    }
+
+    #[test]
+    fn misplaced_c620_pmc_id_on_func0_or_func5_is_rejected() {
+        for (bdf, cls) in [
+            ("0000:00:1f.0", "0x058000\n"),
+            ("0000:00:1f.5", "0x0c8000\n"),
+        ] {
+            let mut fs = MemSysfs::default();
+            fs.insert_dir("sys/bus/pci/devices", &[bdf]);
+            fs.insert_text(&format!("sys/bus/pci/devices/{bdf}/vendor"), "0x8086\n");
+            fs.insert_text(&format!("sys/bus/pci/devices/{bdf}/device"), "0xa1a1\n");
+            fs.insert_text(&format!("sys/bus/pci/devices/{bdf}/class"), cls);
+            let mut cfg = vec![0u8; 256];
+            cfg[0xA4..0xA8].copy_from_slice(&((1u32 << 1) | (1u32 << 18)).to_le_bytes());
+            fs.insert_bytes(&format!("sys/bus/pci/devices/{bdf}/config"), cfg);
+
+            assert!(
+                matches!(
+                    probe_chipset_reset(&fs),
+                    ChipsetResetStatus::Unavailable { .. }
+                ),
+                "C620 PMC ID misplaced on {bdf} must be rejected"
+            );
+            assert!(
+                !fs.was_opened(&format!("sys/bus/pci/devices/{bdf}/config")),
+                "PCI config for misplaced C620 PMC ID on {bdf} must NEVER be opened"
+            );
+        }
     }
 
     #[test]
@@ -645,17 +1193,17 @@ mod tests {
             "non-whitelisted PCI config must NEVER be opened"
         );
 
-        // Whitelisted Intel PCH with EACCES -> PermissionDenied
+        // Whitelisted Intel C620 PMC (00:1f.2) with EACCES -> PermissionDenied
         let mut denied = MemSysfs::default();
-        denied.insert_dir("sys/bus/pci/devices", &["0000:00:1f.0"]);
-        denied.insert_text("sys/bus/pci/devices/0000:00:1f.0/vendor", "0x8086\n");
-        denied.insert_text("sys/bus/pci/devices/0000:00:1f.0/device", "0xa1c1\n");
-        denied.insert_text("sys/bus/pci/devices/0000:00:1f.0/class", "0x060100\n");
-        denied.deny("sys/bus/pci/devices/0000:00:1f.0/config");
+        denied.insert_dir("sys/bus/pci/devices", &["0000:00:1f.2"]);
+        denied.insert_text("sys/bus/pci/devices/0000:00:1f.2/vendor", "0x8086\n");
+        denied.insert_text("sys/bus/pci/devices/0000:00:1f.2/device", "0xa1a1\n");
+        denied.insert_text("sys/bus/pci/devices/0000:00:1f.2/class", "0x058000\n");
+        denied.deny("sys/bus/pci/devices/0000:00:1f.2/config");
 
         assert!(matches!(
             probe_chipset_reset(&denied),
-            ChipsetResetStatus::PermissionDenied { ref bdf, .. } if bdf == "0000:00:1f.0"
+            ChipsetResetStatus::PermissionDenied { ref bdf, .. } if bdf == "0000:00:1f.2"
         ));
     }
 

@@ -1870,8 +1870,14 @@ fn deterministic_1000_iterations_chipset_reset_registers_and_logs_never_panic() 
             None
         };
 
-        let intel_evs =
-            intel_chipset_reset_to_fault_events(bdf, 0x8086, 0x7A84, &intel, wdt_id, wdt_bs);
+        let intel_evs = intel_chipset_reset_to_fault_events(
+            bdf,
+            0x8086,
+            0xA1A1,
+            if iter % 8 == 0 { None } else { Some(&intel) },
+            wdt_id,
+            wdt_bs,
+        );
         let amd_evs = amd_chipset_reset_to_fault_events(
             bdf,
             0x1022,
@@ -1911,8 +1917,14 @@ fn deterministic_1000_iterations_chipset_reset_registers_and_logs_never_panic() 
     // Explicit invariants for key Intel PCH & AMD FCH fault codes through `classify_incident`:
     // 1. Intel PWR_FLR -> P1 PowerLoss.
     let intel_pwr = decode_intel_gen_pmcon(0, 1 << 1);
-    let pwr_evs =
-        intel_chipset_reset_to_fault_events("0000:00:1f.0", 0x8086, 0x7A84, &intel_pwr, None, None);
+    let pwr_evs = intel_chipset_reset_to_fault_events(
+        "0000:00:1f.2",
+        0x8086,
+        0xA1A1,
+        Some(&intel_pwr),
+        None,
+        None,
+    );
     assert!(pwr_evs.iter().any(|e| e.code == CODE_CHIPSET_PWR_FLR));
     let pwr_out = classify_incident(&ClassificationInput {
         kind: IncidentKind::BootCollect,

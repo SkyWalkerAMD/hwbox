@@ -170,7 +170,7 @@ def make_valid_api_ok() -> dict[str, Any]:
         "action": "version",
         "ok": True,
         "product": "hwbox",
-        "product_version": "0.3.0",
+        "product_version": "0.3.1",
         "request_id": "req-01.abc_XYZ",
         "mode": "ro",
         "data": {
@@ -185,7 +185,7 @@ def make_valid_api_status_no_ring() -> dict[str, Any]:
         "action": "status",
         "ok": True,
         "product": "hwbox",
-        "product_version": "0.3.0",
+        "product_version": "0.3.1",
         "request_id": "status-no-ring",
         "mode": "ro",
         "data": {
@@ -208,7 +208,7 @@ def make_valid_api_status_active_turbostat() -> dict[str, Any]:
         "action": "status",
         "ok": True,
         "product": "hwbox",
-        "product_version": "0.3.0",
+        "product_version": "0.3.1",
         "request_id": "status-active-1",
         "mode": "ro",
         "data": {
@@ -231,7 +231,7 @@ def make_valid_api_status_degraded_native() -> dict[str, Any]:
         "action": "status",
         "ok": True,
         "product": "hwbox",
-        "product_version": "0.3.0",
+        "product_version": "0.3.1",
         "request_id": None,
         "mode": "ro",
         "data": {
@@ -254,7 +254,7 @@ def make_valid_api_err() -> dict[str, Any]:
         "action": "report",
         "ok": False,
         "product": "hwbox",
-        "product_version": "0.3.0",
+        "product_version": "0.3.1",
         "request_id": None,
         "mode": "ro",
         "error": {

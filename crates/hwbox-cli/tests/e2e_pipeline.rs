@@ -4328,7 +4328,7 @@ fn e2e_24_udp_receiver_adversarial_security_and_limits() {
 
 #[test]
 fn e2e_25_chipset_reset_intel_pch_amd_fch_and_non_whitelist_e2e() {
-    // (a) Intel whitelisted PCH (0x8086:0x7A84, class 0x060100, GEN_PMCON_B bit 1 PWR_FLR=1)
+    // (a) Intel whitelisted C620 PMC (00:1f.2, 0x8086:0xA1A1, class 0x058000, GEN_PMCON_B bit 1 PWR_FLR=1)
     //     -> P1 + power_loss + CHIPSET_PWR_FLR.
     {
         let env = TestEnv::new("25a-v020-intel-pch-pwrflr");
@@ -4342,13 +4342,13 @@ fn e2e_25_chipset_reset_intel_pch_amd_fch_and_non_whitelist_e2e() {
             b"[none] integrity confidentiality\n",
         );
 
-        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.0/vendor", b"0x8086\n");
-        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.0/device", b"0x7a84\n");
-        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.0/class", b"0x060100\n");
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.2/vendor", b"0x8086\n");
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.2/device", b"0xa1a1\n");
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.2/class", b"0x058000\n");
         let mut pci_cfg = vec![0u8; 256];
         pci_cfg[0xA0..0xA4].copy_from_slice(&0u32.to_le_bytes());
         pci_cfg[0xA4..0xA8].copy_from_slice(&(1u32 << 1).to_le_bytes()); // PWR_FLR = 1
-        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.0/config", &pci_cfg);
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.2/config", &pci_cfg);
 
         env.run_collect();
         let (_inc_dir, report) = env.load_latest_report();
@@ -4995,5 +4995,293 @@ fn e2e_28_multi_vendor_oem_sel_and_unknown_safe_fallback() {
         assert_eq!(events[0]["severity"], "info");
         assert_eq!(events[0]["details"]["iana_id"], 99_999);
         assert_eq!(events[0]["details"]["vendor"], "Unknown(iana=99999)");
+    }
+}
+
+#[test]
+fn e2e_29_intel_w790_espi_skip_c620_c610_and_func_guard() {
+    // (a) Real Intel W790 server motherboard PCI layout (neutral hostname):
+    //     - 0000:00:1f.0 (0x8086:0x7a8a, class 0x060100): eSPI Generic I/O Decode registers at
+    //       0x84..0xA8 containing 0x00fc0a01, 0x000c0291, and 0x000c0ca1 (bit 18 set at 0xA4!).
+    //     - 0000:00:1f.5 (0x8086:0x7aa4, class 0x0c8000): SPI Flash controller with poisoned 0xA4.
+    //     Must return chipset_reset=skipped, ZERO fault events, and NO false P1 thermal_trip /
+    //     GLOBAL_RST_OR_THERMTRIP.
+    {
+        let env = TestEnv::new("29a-v031-w790-espi-skip");
+        let prev_boot = "b2900000-0000-0000-0000-000000000001";
+        let curr_boot = "b2900000-0000-0000-0000-000000000002";
+        env.write_base_host(curr_boot, "node-sim-w790");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+        env.write_sysfs(
+            "sys/kernel/security/lockdown",
+            b"[none] integrity confidentiality\n",
+        );
+
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.0/vendor", b"0x8086\n");
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.0/device", b"0x7a8a\n");
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.0/class", b"0x060100\n");
+        let mut espi_cfg = vec![0u8; 256];
+        espi_cfg[0x84..0x88].copy_from_slice(&0x00fc_0a01u32.to_le_bytes());
+        espi_cfg[0x88..0x8C].copy_from_slice(&0x000c_0291u32.to_le_bytes());
+        espi_cfg[0xA4..0xA8].copy_from_slice(&0x000c_0ca1u32.to_le_bytes());
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.0/config", &espi_cfg);
+
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.5/vendor", b"0x8086\n");
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.5/device", b"0x7aa4\n");
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.5/class", b"0x0c8000\n");
+        let mut spi_cfg = vec![0u8; 256];
+        spi_cfg[0xA4..0xA8].copy_from_slice(&((1u32 << 18) | (1u32 << 1)).to_le_bytes());
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.5/config", &spi_cfg);
+
+        env.run_collect();
+        let (_inc_dir, report) = env.load_latest_report();
+        let chipset_status = report["collectors_status"]
+            .as_array()
+            .expect("collectors_status array")
+            .iter()
+            .find(|c| c["name"] == "chipset_reset")
+            .expect("chipset_reset status entry");
+        assert_eq!(
+            chipset_status["status"], "skipped",
+            "W790 eSPI + SPI 1f.5 must report chipset_reset as skipped: {chipset_status}"
+        );
+        let detail = chipset_status["detail"].as_str().unwrap_or_default();
+        assert!(
+            detail.contains("0x7a8a") && detail.contains("MMIO only"),
+            "expected clear MMIO-only eSPI explanation in detail: {detail}"
+        );
+
+        let events = report["events"].as_array().expect("events array");
+        assert!(
+            events.is_empty(),
+            "W790 eSPI must emit ZERO fault events, got: {events:?}"
+        );
+        assert_ne!(report["verdict"]["priority"], "P1");
+        assert_ne!(report["verdict"]["category"], "thermal_trip");
+        let report_str = serde_json::to_string(&report).expect("serialize report");
+        assert!(
+            !report_str.contains("GLOBAL_RST_OR_THERMTRIP")
+                && !report_str.contains("CHIPSET_THERMAL_TRIP"),
+            "W790 eSPI report must never contain false GLOBAL_RST_OR_THERMTRIP: {report_str}"
+        );
+    }
+
+    // (b) W790 modern eSPI + active iTCO_wdt WDIOF_CARDRESET (0x20) -> P3 watchdog_timeout
+    //     without reading 00:1f.0 PCI config or emitting false CHIPSET_THERMAL_TRIP.
+    {
+        let env = TestEnv::new("29b-v031-w790-espi-itco-wdt");
+        let prev_boot = "b2900000-0000-0000-0000-000000000003";
+        let curr_boot = "b2900000-0000-0000-0000-000000000004";
+        env.write_base_host(curr_boot, "node-sim-w790");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+        env.write_sysfs(
+            "sys/kernel/security/lockdown",
+            b"[none] integrity confidentiality\n",
+        );
+
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.0/vendor", b"0x8086\n");
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.0/device", b"0x7a8a\n");
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.0/class", b"0x060100\n");
+        let mut espi_cfg = vec![0u8; 256];
+        espi_cfg[0xA4..0xA8].copy_from_slice(&0x000c_0ca1u32.to_le_bytes());
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.0/config", &espi_cfg);
+
+        env.write_sysfs("sys/class/watchdog/watchdog0/identity", b"iTCO_wdt\n");
+        env.write_sysfs("sys/class/watchdog/watchdog0/bootstatus", b"0x20\n");
+
+        env.run_collect();
+        let (_inc_dir, report) = env.load_latest_report();
+        assert_eq!(report["verdict"]["priority"], "P3");
+        assert_eq!(report["verdict"]["category"], "watchdog_timeout");
+        let events = report["events"].as_array().expect("events array");
+        assert!(
+            !events.iter().any(|e| e["code"] == "CHIPSET_THERMAL_TRIP"),
+            "W790 eSPI + iTCO_wdt must never emit false CHIPSET_THERMAL_TRIP: {events:?}"
+        );
+        let wdt_ev = events
+            .iter()
+            .find(|e| e["code"] == "CHIPSET_WATCHDOG_RESET")
+            .expect("expected CHIPSET_WATCHDOG_RESET from iTCO_wdt path");
+        assert!(wdt_ev["details"]["gen_pmcon_a"].is_null());
+        assert!(wdt_ev["details"]["gen_pmcon_b"].is_null());
+    }
+
+    // (c) Valid Intel C620 layout: 00:1f.0 (0xA1C1 LPC with poisoned 0xA4=0x000c0ca1),
+    //     00:1f.2 (0xA1A1 PMC, class 0x058000, PWR_FLR=1), 00:1f.5 (0xA1A4 SPI, class 0x0c8000)
+    //     -> P1 power_loss + CHIPSET_PWR_FLR and ZERO false CHIPSET_THERMAL_TRIP.
+    {
+        let env = TestEnv::new("29c-v031-c620-pmc-func2");
+        let prev_boot = "b2900000-0000-0000-0000-000000000005";
+        let curr_boot = "b2900000-0000-0000-0000-000000000006";
+        env.write_base_host(curr_boot, "node-sim-c620");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+        env.write_sysfs(
+            "sys/kernel/security/lockdown",
+            b"[none] integrity confidentiality\n",
+        );
+
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.0/vendor", b"0x8086\n");
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.0/device", b"0xa1c1\n");
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.0/class", b"0x060100\n");
+        let mut lpc_cfg = vec![0u8; 256];
+        lpc_cfg[0xA4..0xA8].copy_from_slice(&0x000c_0ca1u32.to_le_bytes());
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.0/config", &lpc_cfg);
+
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.2/vendor", b"0x8086\n");
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.2/device", b"0xa1a1\n");
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.2/class", b"0x058000\n");
+        let mut pmc_cfg = vec![0u8; 256];
+        pmc_cfg[0xA4..0xA8].copy_from_slice(&(1u32 << 1).to_le_bytes()); // PWR_FLR
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.2/config", &pmc_cfg);
+
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.5/vendor", b"0x8086\n");
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.5/device", b"0xa1a4\n");
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.5/class", b"0x0c8000\n");
+
+        env.run_collect();
+        let (_inc_dir, report) = env.load_latest_report();
+        assert_eq!(report["verdict"]["priority"], "P1");
+        assert_eq!(report["verdict"]["category"], "power_loss");
+        let events = report["events"].as_array().expect("events array");
+        let pwr_ev = events
+            .iter()
+            .find(|e| e["code"] == "CHIPSET_PWR_FLR")
+            .expect("expected CHIPSET_PWR_FLR event for C620 PMC");
+        assert_eq!(pwr_ev["details"]["bdf"], "0000:00:1f.2");
+        assert!(pwr_ev["correlation_keys"]
+            .as_array()
+            .expect("correlation_keys")
+            .iter()
+            .any(|k| k["kind"] == "pcie_bdf" && k["value"] == "0000:00:1f.2"));
+        assert!(!events.iter().any(|e| e["code"] == "CHIPSET_THERMAL_TRIP"));
+    }
+
+    // (d) Valid Legacy Intel C610 (00:1f.0, 0x8086:0x8d44, class 0x060100) with PWR_FLR=1 and
+    //     GEN_PMCON_LOCK=0x0006 at 0xA6 -> P1 power_loss + CHIPSET_PWR_FLR, no false thermtrip.
+    {
+        let env = TestEnv::new("29d-v031-c610-legacy-func0");
+        let prev_boot = "b2900000-0000-0000-0000-000000000007";
+        let curr_boot = "b2900000-0000-0000-0000-000000000008";
+        env.write_base_host(curr_boot, "node-sim-c610");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+        env.write_sysfs(
+            "sys/kernel/security/lockdown",
+            b"[none] integrity confidentiality\n",
+        );
+
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.0/vendor", b"0x8086\n");
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.0/device", b"0x8d44\n");
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.0/class", b"0x060100\n");
+        let mut legacy_cfg = vec![0u8; 256];
+        legacy_cfg[0xA4..0xA6].copy_from_slice(&0x0002u16.to_le_bytes()); // PWR_FLR
+        legacy_cfg[0xA6..0xA8].copy_from_slice(&0x0006u16.to_le_bytes()); // GEN_PMCON_LOCK
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.0/config", &legacy_cfg);
+
+        env.run_collect();
+        let (_inc_dir, report) = env.load_latest_report();
+        assert_eq!(report["verdict"]["priority"], "P1");
+        assert_eq!(report["verdict"]["category"], "power_loss");
+        let events = report["events"].as_array().expect("events array");
+        let pwr_ev = events
+            .iter()
+            .find(|e| e["code"] == "CHIPSET_PWR_FLR")
+            .expect("expected CHIPSET_PWR_FLR event for Legacy C610");
+        assert_eq!(pwr_ev["details"]["bdf"], "0000:00:1f.0");
+        assert!(pwr_ev["correlation_keys"]
+            .as_array()
+            .expect("correlation_keys")
+            .iter()
+            .any(|k| k["kind"] == "pcie_bdf" && k["value"] == "0000:00:1f.0"));
+        assert!(!events.iter().any(|e| e["code"] == "CHIPSET_THERMAL_TRIP"));
+    }
+
+    // (f) Real C741 Emmitsburg (0x1b81) & Birch Stream / Granite Rapids (0x5795) modern eSPI
+    //     at 00:1f.0 -> chipset_reset=skipped and ZERO fault events.
+    for (tag, did_str, did_hex) in [
+        ("29f1-v031-c741-espi-skip", "0x1b81\n", "0x1b81"),
+        ("29f2-v031-birchstream-espi-skip", "0x5795\n", "0x5795"),
+    ] {
+        let env = TestEnv::new(tag);
+        let prev_boot = "b2900000-0000-0000-0000-00000000000b";
+        let curr_boot = "b2900000-0000-0000-0000-00000000000c";
+        env.write_base_host(curr_boot, "node-sim-srv");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+        env.write_sysfs(
+            "sys/kernel/security/lockdown",
+            b"[none] integrity confidentiality\n",
+        );
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.0/vendor", b"0x8086\n");
+        env.write_sysfs(
+            "sys/bus/pci/devices/0000_00_1f.0/device",
+            did_str.as_bytes(),
+        );
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.0/class", b"0x060100\n");
+        let mut espi_cfg = vec![0u8; 256];
+        espi_cfg[0xA4..0xA8].copy_from_slice(&0x000c_0ca1u32.to_le_bytes());
+        env.write_sysfs("sys/bus/pci/devices/0000_00_1f.0/config", &espi_cfg);
+
+        env.run_collect();
+        let (_inc_dir, report) = env.load_latest_report();
+        let chipset_status = report["collectors_status"]
+            .as_array()
+            .expect("collectors_status array")
+            .iter()
+            .find(|c| c["name"] == "chipset_reset")
+            .expect("chipset_reset status entry");
+        assert_eq!(chipset_status["status"], "skipped");
+        let detail = chipset_status["detail"].as_str().unwrap_or_default();
+        assert!(
+            detail.contains(did_hex) && detail.contains("MMIO only"),
+            "unexpected detail for {did_hex}: {detail}"
+        );
+        assert!(report["events"].as_array().expect("events").is_empty());
+    }
+
+    // (e) Misplaced C620 PMC Device ID (0x8086:0xa1a1) on 00:1f.0 and 00:1f.5 -> rejected by
+    //     strict func == 2 guard (chipset_reset=unavailable, ZERO fault events).
+    for (tag, bdf, cls) in [
+        ("29e0-v031-misplaced-pmc-f0", "0000_00_1f.0", "0x058000\n"),
+        ("29e5-v031-misplaced-pmc-f5", "0000_00_1f.5", "0x0c8000\n"),
+    ] {
+        let env = TestEnv::new(tag);
+        let prev_boot = "b2900000-0000-0000-0000-000000000009";
+        let curr_boot = "b2900000-0000-0000-0000-00000000000a";
+        env.write_base_host(curr_boot, "node-sim-guard");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+        env.write_sysfs(
+            "sys/kernel/security/lockdown",
+            b"[none] integrity confidentiality\n",
+        );
+
+        env.write_sysfs(&format!("sys/bus/pci/devices/{bdf}/vendor"), b"0x8086\n");
+        env.write_sysfs(&format!("sys/bus/pci/devices/{bdf}/device"), b"0xa1a1\n");
+        env.write_sysfs(&format!("sys/bus/pci/devices/{bdf}/class"), cls.as_bytes());
+        let mut fake_cfg = vec![0u8; 256];
+        fake_cfg[0xA4..0xA8].copy_from_slice(&((1u32 << 1) | (1u32 << 18)).to_le_bytes());
+        env.write_sysfs(&format!("sys/bus/pci/devices/{bdf}/config"), &fake_cfg);
+
+        env.run_collect();
+        let (_inc_dir, report) = env.load_latest_report();
+        let chipset_status = report["collectors_status"]
+            .as_array()
+            .expect("collectors_status array")
+            .iter()
+            .find(|c| c["name"] == "chipset_reset")
+            .expect("chipset_reset status entry");
+        assert_eq!(
+            chipset_status["status"], "unavailable",
+            "misplaced PMC ID on {bdf} must be rejected: {chipset_status}"
+        );
+        let events = report["events"].as_array().expect("events array");
+        assert!(
+            events.is_empty(),
+            "misplaced PMC ID on {bdf} must emit ZERO fault events: {events:?}"
+        );
     }
 }

@@ -3,6 +3,20 @@
 All notable changes to `hwbox` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [0.3.1] - 2026-12-03
+
+Intel PCH chipset reset whitelist hardening against modern eSPI (`00:1f.0`) and SPI (`00:1f.5`) false-positive `GLOBAL_RST_OR_THERMTRIP` verdicts.
+
+### Fixed
+- **Three-Way Architecture & PCI Function Whitelist Split for Intel PCH (`hwbox-os/src/chipset_reset.rs`, `hwbox-decode/src/chipset_reset.rs`, `hwbox-cli/src/commands/collect.rs`)**:
+  - Replaced the flat Intel PCH whitelist with strict 3-way classification (`IntelPchKind`) validating `vendor_id == 0x8086`, exact PCI function number parsed from the trailing `.f` of the BDF (`parse_pci_function`), exact `device_id`, and compatible PCI class (never allowing PCI config reads based solely on `class == 0x060100` or `class == 0x0C8000`):
+    1. **`IntelLegacyLpcPciConfig` (`func == 0` only, class `0x0601xx`)**: Legacy Intel PCH platforms where `GEN_PMCON_1/2/3` genuinely reside at `00:1f.0` PCI config `0xA0..0xA6` (C600/X79 Patsburg, C610/X99 Wellsburg `0x8D40..=0x8D5F`, 6/7/8/9-series Cougar/Panther/Lynx/Wildcat Point). Masks off `0xA6..0xA8` (`GEN_PMCON_LOCK`) so BIOS lock bits never masquerade as `SYSPWR_FLR` or `GLOBAL_RST_OR_THERMTRIP`.
+    2. **`IntelPmcPciConfig` (`func == 2` only, class `0x0580xx` or `0x0C80xx`)**: Standalone Intel PMC devices exposing `GEN_PMCON_A/B` at `00:1f.2` PCI config `0xA0..0xA8` (C620 Lewisburg `0xA1A1`/`0xA221`, 100-series/C230 `0xA121`, 100/200-LP `0x9D21`, 200-series/Z370/C422 `0xA2A1`). Strictly enforces `func == 2` so `00:1f.0` (LPC/eSPI) and `00:1f.5` (SPI Flash controllers such as `0x7AA4`, even when `class == 0x0C8000`) are completely ignored and never opened.
+    3. **`IntelModernEspiMmioOnly` (`func == 0` only, class `0x0601xx`)**: Modern Intel 100/200/C620/300/C240/400/500/600/700/800-series, W790 (including `0x7A8A` and `0x7A80..=0x7A9F`), C260 (`0x7A13`/`0x7A14`), C741 Emmitsburg / Eagle Stream (`0x1B80..=0x1B9F`, including `0x1B81`), and Birch Stream / Granite Rapids / W890 (`0x5780..=0x579F`, including `0x5795`) eSPI/LPC controllers on `00:1f.0` where PCI config `0xA0`/`0xA4` holds eSPI Generic I/O Decode registers (e.g., `0x000c0ca1` for IPMI KCS ports `0xCA0–0xCAF`) rather than `GEN_PMCON_B`. Never opens `00:1f.0/config`; defers reporting so a co-located `00:1f.2` PMC can still match, preserves the read-only `iTCO_wdt` `WDIOF_CARDRESET` watchdog path without fabricating `gen_pmcon_a`/`gen_pmcon_b` (`Option<&IntelGenPmconDecoded>`), and otherwise returns `SkippedRequiresKernelInterface` (`CollectorState::Skipped`) with a clear diagnostic explanation.
+  - Hardened `parse_pci_function` to validate full `[domain:]bus:dev.func` hex BDF syntax (`dev <= 0x1F`, no mixed separators), rejected `0xFFFF_FFFF` Master Abort values in `GEN_PMCON_A` (`0xA0..0xA4`), and normalized Windows fixture underscore BDFs (`0000_00_1f.2` -> `0000:00:1f.2`) in `hwbox-decode/src/chipset_reset.rs` for consistent `PcieBdf` correlation.
+- **Regression Coverage (`hwbox-os`, `hwbox-decode`, `hwbox-cli`)**:
+  - Added unit and end-to-end regression tests covering modern Intel W790 eSPI (`0000:00:1f.0` `0x8086:0x7a8a` with real eSPI I/O decode words + `0000:00:1f.5` `0x8086:0x7aa4` SPI), W790 + `iTCO_wdt` watchdog fallback, co-located C620 `0000:00:1f.2` (`0xA1A1`), Legacy C610 `0000:00:1f.0` (`0x8D44`), and misplaced C620 PMC ID rejection on `func == 0` and `func == 5`.
+
 ## [0.3.0] - 2026-12-03
 
 Deep UEFI 2.10 CPER decoding, multi-vendor server motherboard OEM SEL dictionary, and 8-distro cross-Linux RPM/DEB container smoke verification.

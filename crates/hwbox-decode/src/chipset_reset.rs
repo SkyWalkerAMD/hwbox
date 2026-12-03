@@ -218,7 +218,26 @@ fn is_tco_watchdog_cardreset(wdt_identity: Option<&str>, wdt_bootstatus: Option<
 }
 
 fn normalize_bdf(bdf: &str) -> String {
-    sanitize_control_chars(bdf).trim().to_ascii_lowercase()
+    let clean = sanitize_control_chars(bdf).trim().to_ascii_lowercase();
+    let bytes = clean.as_bytes();
+    if bytes.len() == 12
+        && bytes[4] == b'_'
+        && bytes[7] == b'_'
+        && bytes[10] == b'.'
+        && bytes[0..4].iter().all(u8::is_ascii_hexdigit)
+        && bytes[5..7].iter().all(u8::is_ascii_hexdigit)
+        && bytes[8..10].iter().all(u8::is_ascii_hexdigit)
+        && bytes[11].is_ascii_hexdigit()
+    {
+        return format!(
+            "{}:{}:{}.{}",
+            &clean[0..4],
+            &clean[5..7],
+            &clean[8..10],
+            &clean[11..12]
+        );
+    }
+    clean
 }
 
 fn bdf_slug(bdf: &str) -> String {
@@ -233,13 +252,18 @@ fn bdf_slug(bdf: &str) -> String {
     }
 }
 
-/// Convert decoded Intel PCH `GEN_PMCON_A`/`GEN_PMCON_B` and optional `iTCO_wdt` bootstatus
-/// into canonical `FaultEvent` records.
+/// Convert decoded Intel PCH `GEN_PMCON_A`/`GEN_PMCON_B` (when safely readable from legacy LPC
+/// `00:1f.0` or standalone PMC `00:1f.2`) and optional `iTCO_wdt` bootstatus into canonical
+/// `FaultEvent` records.
+///
+/// Passing `decoded = None` supports MMIO-only modern Intel eSPI platforms where PCI config
+/// `0xA0`/`0xA4` must never be read, emitting only `CHIPSET_WATCHDOG_RESET` when `iTCO_wdt`
+/// reports `WDIOF_CARDRESET` without fabricating `gen_pmcon_a`/`gen_pmcon_b` register values.
 pub fn intel_chipset_reset_to_fault_events(
     bdf: &str,
     vendor_id: u16,
     device_id: u16,
-    decoded: &IntelGenPmconDecoded,
+    decoded: Option<&IntelGenPmconDecoded>,
     wdt_identity: Option<&str>,
     wdt_bootstatus: Option<u32>,
 ) -> Vec<FaultEvent> {
@@ -257,46 +281,48 @@ pub fn intel_chipset_reset_to_fault_events(
         "bdf": norm_bdf,
         "vendor_id": format!("0x{vendor_id:04x}"),
         "device_id": format!("0x{device_id:04x}"),
-        "gen_pmcon_a": format!("0x{:08x}", decoded.gen_pmcon_a),
-        "gen_pmcon_b": format!("0x{:08x}", decoded.gen_pmcon_b),
-        "flags": decoded.flags,
+        "gen_pmcon_a": decoded.map(|d| format!("0x{:08x}", d.gen_pmcon_a)),
+        "gen_pmcon_b": decoded.map(|d| format!("0x{:08x}", d.gen_pmcon_b)),
+        "flags": decoded.map(|d| d.flags.clone()).unwrap_or_default(),
         "watchdog_identity": wdt_identity.map(sanitize_control_chars),
         "watchdog_bootstatus": wdt_bootstatus,
     });
 
     let mut events = Vec::new();
 
-    if decoded.global_rst_or_thermtrip {
-        let mut ev = FaultEvent::new(
-            format!("chipset-intel-thermtrip-{slug}"),
-            Subsystem::ChipsetReset,
-            Severity::Fatal,
-            CODE_CHIPSET_THERMAL_TRIP,
-            format!(
-                "Intel PCH {norm_bdf} ({vendor_id:04x}:{device_id:04x}) reported GLOBAL_RST_OR_THERMTRIP (GEN_PMCON_B=0x{:08x})",
-                decoded.gen_pmcon_b
-            ),
-        );
-        ev.correlation_keys = corr_keys.clone();
-        ev.details = base_details.clone();
-        events.push(ev);
-    }
+    if let Some(dec) = decoded {
+        if dec.global_rst_or_thermtrip {
+            let mut ev = FaultEvent::new(
+                format!("chipset-intel-thermtrip-{slug}"),
+                Subsystem::ChipsetReset,
+                Severity::Fatal,
+                CODE_CHIPSET_THERMAL_TRIP,
+                format!(
+                    "Intel PCH {norm_bdf} ({vendor_id:04x}:{device_id:04x}) reported GLOBAL_RST_OR_THERMTRIP (GEN_PMCON_B=0x{:08x})",
+                    dec.gen_pmcon_b
+                ),
+            );
+            ev.correlation_keys = corr_keys.clone();
+            ev.details = base_details.clone();
+            events.push(ev);
+        }
 
-    if decoded.pwr_flr || decoded.syspwr_flr {
-        let mut ev = FaultEvent::new(
-            format!("chipset-intel-pwrflr-{slug}"),
-            Subsystem::ChipsetReset,
-            Severity::Error,
-            CODE_CHIPSET_PWR_FLR,
-            format!(
-                "Intel PCH {norm_bdf} ({vendor_id:04x}:{device_id:04x}) reported power failure (GEN_PMCON_B=0x{:08x}, flags=[{}])",
-                decoded.gen_pmcon_b,
-                decoded.flags.join(",")
-            ),
-        );
-        ev.correlation_keys = corr_keys.clone();
-        ev.details = base_details.clone();
-        events.push(ev);
+        if dec.pwr_flr || dec.syspwr_flr {
+            let mut ev = FaultEvent::new(
+                format!("chipset-intel-pwrflr-{slug}"),
+                Subsystem::ChipsetReset,
+                Severity::Error,
+                CODE_CHIPSET_PWR_FLR,
+                format!(
+                    "Intel PCH {norm_bdf} ({vendor_id:04x}:{device_id:04x}) reported power failure (GEN_PMCON_B=0x{:08x}, flags=[{}])",
+                    dec.gen_pmcon_b,
+                    dec.flags.join(",")
+                ),
+            );
+            ev.correlation_keys = corr_keys.clone();
+            ev.details = base_details.clone();
+            events.push(ev);
+        }
     }
 
     if is_tco_watchdog_cardreset(wdt_identity, wdt_bootstatus) {
@@ -317,7 +343,14 @@ pub fn intel_chipset_reset_to_fault_events(
             // Derived from the same Linux watchdog sysfs interface as `watchdog` collector;
             // keep canonical source `"watchdog"` so classifier confidence is not double-counted.
             obj.insert("source".to_string(), json!("watchdog"));
-            obj.insert("chipset_probe_source".to_string(), json!("chipset_reset"));
+            obj.insert(
+                "chipset_probe_source".to_string(),
+                json!(if decoded.is_some() {
+                    "chipset_reset"
+                } else {
+                    "watchdog_bootstatus"
+                }),
+            );
         }
         ev.details = details;
         events.push(ev);
@@ -500,10 +533,10 @@ mod tests {
         );
 
         let evs = intel_chipset_reset_to_fault_events(
-            "0000:00:1F.0",
+            "0000:00:1F.2",
             0x8086,
-            0xA1C1,
-            &dec,
+            0xA1A1,
+            Some(&dec),
             Some("iTCO_wdt"),
             Some(0x20),
         );
@@ -521,7 +554,55 @@ mod tests {
         assert_eq!(evs[2].severity, Severity::Error);
         assert!(evs[0]
             .correlation_keys
+            .contains(&CorrelationKey::PcieBdf("0000:00:1f.2".to_string())));
+
+        // Legacy C610 00:1f.0 (0x8D44) PWR_FLR -> CODE_CHIPSET_PWR_FLR only;
+        // Windows fixture underscore BDF "0000_00_1f.0" normalizes to canonical "0000:00:1f.0".
+        let legacy_dec = decode_intel_gen_pmcon(1 << 23, 1 << 1);
+        let legacy_evs = intel_chipset_reset_to_fault_events(
+            "0000_00_1F.0",
+            0x8086,
+            0x8D44,
+            Some(&legacy_dec),
+            None,
+            None,
+        );
+        assert_eq!(legacy_evs.len(), 1);
+        assert_eq!(legacy_evs[0].code, CODE_CHIPSET_PWR_FLR);
+        assert_eq!(legacy_evs[0].details["bdf"], "0000:00:1f.0");
+        assert!(legacy_evs[0]
+            .correlation_keys
             .contains(&CorrelationKey::PcieBdf("0000:00:1f.0".to_string())));
+
+        // Modern Intel W790 eSPI (00:1f.0, 0x7A8A) watchdog-only path (decoded = None):
+        // must never fabricate gen_pmcon_a/gen_pmcon_b and emits ONLY watchdog reset when set.
+        let wdt_only = intel_chipset_reset_to_fault_events(
+            "0000:00:1f.0",
+            0x8086,
+            0x7A8A,
+            None,
+            Some("iTCO_wdt"),
+            Some(0x20),
+        );
+        assert_eq!(wdt_only.len(), 1);
+        assert_eq!(wdt_only[0].code, CODE_CHIPSET_WATCHDOG_RESET);
+        assert!(wdt_only[0].details["gen_pmcon_a"].is_null());
+        assert!(wdt_only[0].details["gen_pmcon_b"].is_null());
+        assert_eq!(wdt_only[0].details["source"], "watchdog");
+        assert_eq!(
+            wdt_only[0].details["chipset_probe_source"],
+            "watchdog_bootstatus"
+        );
+
+        let no_wdt = intel_chipset_reset_to_fault_events(
+            "0000:00:1f.0",
+            0x8086,
+            0x7A8A,
+            None,
+            Some("iTCO_wdt"),
+            Some(0x00),
+        );
+        assert!(no_wdt.is_empty());
     }
 
     #[test]

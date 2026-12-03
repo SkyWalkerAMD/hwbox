@@ -296,4 +296,4 @@ For surviving instant PSU/VRM power loss before local disks flush, `hwbox watch`
    - `--ring-size-mib <N>` (default `4`, valid range `1..=64`) caps per-host ring allocation size.
 4. **Offline Inspection**: Mirrored per-host ring files at `<data-dir>/<hostname>/blackbox.ring` can be inspected strictly read-only via `hwbox analyze --ring <data-dir>/<hostname>/blackbox.ring [--json]` or `hwbox api status --api 1 --state-dir <data-dir>/<hostname>`.
 
-*(Protocol wire layouts `hwbox-ingest-v1` [256B] and `hwbox-udp-v1` [364B] remain frozen and 100% backward-compatible in `v0.3.0`.)*
+*(Protocol wire layouts `hwbox-ingest-v1` [256B] and `hwbox-udp-v1` [364B] remain frozen and 100% backward-compatible in `v0.3.1`.)*
