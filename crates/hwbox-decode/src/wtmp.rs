@@ -2,6 +2,7 @@
 
 use hwbox_proto::api::sanitize_control_chars;
 use hwbox_proto::fault::{FaultEvent, Severity, Subsystem};
+use hwbox_proto::report::{format_utc_iso8601, BootContinuity};
 use serde::{Deserialize, Serialize};
 
 /// Size of a single Linux x86_64 `struct utmp` record in bytes.
@@ -361,6 +362,137 @@ pub fn wtmp_to_fault_events(summary: &WtmpSummary) -> Vec<FaultEvent> {
     vec![ev]
 }
 
+/// Return up to the most recent `limit` boot/shutdown/runlevel lifecycle records from `summary`
+/// in chronological order (falling back to trailing records when no lifecycle records exist).
+pub fn recent_wtmp_records(summary: &WtmpSummary, limit: usize) -> Vec<WtmpRecord> {
+    if limit == 0 || summary.records.is_empty() {
+        return Vec::new();
+    }
+    let lifecycle: Vec<&WtmpRecord> = summary
+        .records
+        .iter()
+        .filter(|r| {
+            r.ut_type == UT_BOOT_TIME
+                || r.ut_type == UT_RUN_LVL
+                || r.ut_user == "reboot"
+                || r.ut_user == "shutdown"
+        })
+        .collect();
+    if !lifecycle.is_empty() {
+        let start = lifecycle.len().saturating_sub(limit);
+        return lifecycle[start..].iter().map(|r| (*r).clone()).collect();
+    }
+    let start = summary.records.len().saturating_sub(limit);
+    summary.records[start..].to_vec()
+}
+
+/// Compute boot-to-boot uptime, downtime, previous-boot end anchor, and consecutive unclean boot
+/// streak from parsed `wtmp` records plus optional previous-boot blackbox/journal tail anchor.
+pub fn compute_boot_continuity(
+    summary: &WtmpSummary,
+    prev_boot_tail_s: Option<i64>,
+    prev_boot_tail_source: Option<&str>,
+    curr_boot_fallback_s: Option<i64>,
+) -> BootContinuity {
+    let lifecycle: Vec<(LifecycleKind, Option<i64>)> = summary
+        .records
+        .iter()
+        .filter_map(|r| {
+            let kind = classify_record(r)?;
+            let ts = (r.tv_sec > 0).then(|| i64::from(r.tv_sec));
+            Some((kind, ts))
+        })
+        .collect();
+
+    let boot_indices: Vec<usize> = lifecycle
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (k, _))| (*k == LifecycleKind::Boot).then_some(i))
+        .collect();
+
+    let recent_boots_examined = boot_indices.len();
+
+    let curr_boot_idx = boot_indices.last().copied();
+    let prev_boot_idx = if boot_indices.len() >= 2 {
+        Some(boot_indices[boot_indices.len() - 2])
+    } else {
+        None
+    };
+
+    let curr_boot_start_s = curr_boot_idx
+        .and_then(|idx| lifecycle[idx].1)
+        .or_else(|| curr_boot_fallback_s.filter(|&ts| ts > 0));
+    let prev_boot_start_s = prev_boot_idx.and_then(|idx| lifecycle[idx].1);
+
+    // Locate an intervening shutdown record immediately before curr_boot (or trailing shutdown
+    // when no subsequent boot is logged yet).
+    let shutdown_before_curr_s = match (prev_boot_idx, curr_boot_idx) {
+        (Some(p_idx), Some(c_idx)) => lifecycle[p_idx + 1..c_idx]
+            .iter()
+            .rev()
+            .find_map(|(k, ts)| (*k == LifecycleKind::Shutdown).then_some(*ts).flatten()),
+        (None, Some(c_idx)) => lifecycle[..c_idx]
+            .iter()
+            .rev()
+            .find_map(|(k, ts)| (*k == LifecycleKind::Shutdown).then_some(*ts).flatten()),
+        (_, None) => lifecycle
+            .iter()
+            .rev()
+            .find_map(|(k, ts)| (*k == LifecycleKind::Shutdown).then_some(*ts).flatten()),
+    };
+
+    let (prev_boot_end_s, prev_boot_end_source) = if let Some(sd_s) = shutdown_before_curr_s {
+        (Some(sd_s), Some("wtmp_shutdown".to_string()))
+    } else if let Some(tail_s) = prev_boot_tail_s.filter(|&ts| ts > 0) {
+        let src = prev_boot_tail_source
+            .map(sanitize_control_chars)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "blackbox_tail".to_string());
+        (Some(tail_s), Some(src))
+    } else {
+        (None, None)
+    };
+
+    let prev_boot_uptime_s = match (prev_boot_start_s, prev_boot_end_s) {
+        (Some(start), Some(end)) if end >= start => Some(end.saturating_sub(start)),
+        _ => None,
+    };
+
+    let downtime_s = match (prev_boot_end_s, curr_boot_start_s) {
+        (Some(end), Some(curr)) if curr >= end => Some(curr.saturating_sub(end)),
+        _ => None,
+    };
+
+    // Count consecutive boot->boot transitions without an intervening shutdown at tail of lifecycle.
+    let mut consecutive_unclean_boots: u32 = 0;
+    if lifecycle.last().map(|(k, _)| *k) == Some(LifecycleKind::Boot) {
+        let mut i = lifecycle.len() - 1;
+        while i > 0 {
+            if lifecycle[i - 1].0 == LifecycleKind::Boot {
+                consecutive_unclean_boots = consecutive_unclean_boots.saturating_add(1);
+                i -= 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    BootContinuity {
+        prev_boot_start_s,
+        prev_boot_start_utc: prev_boot_start_s.map(format_utc_iso8601),
+        prev_boot_end_s,
+        prev_boot_end_utc: prev_boot_end_s.map(format_utc_iso8601),
+        prev_boot_end_source,
+        prev_boot_uptime_s,
+        curr_boot_start_s,
+        curr_boot_start_utc: curr_boot_start_s.map(format_utc_iso8601),
+        downtime_s,
+        consecutive_unclean_boots,
+        recent_boots_examined,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -567,5 +699,117 @@ shutdown system down  6.8.0-sim Wed Dec  2 15:58:30 2026 - Wed Dec  2 16:00:00 2
             assert_eq!(s.records.len(), 1);
             assert_eq!(s.records[0].tv_sec, 0);
         }
+    }
+
+    #[test]
+    fn recent_wtmp_records_and_boot_continuity_clean_and_unclean_streaks() {
+        // Boot(1000) -> Shutdown(2000) -> Boot(2060) -> crash -> Boot(3000) -> crash -> Boot(3500)
+        // plus noisy user login records (ut_type=7) that must not crowd out lifecycle records.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&make_utmp_chunk(
+            UT_BOOT_TIME,
+            0,
+            "~",
+            "reboot",
+            "6.8",
+            1_700_001_000,
+        ));
+        raw.extend_from_slice(&make_utmp_chunk(
+            UT_RUN_LVL,
+            0,
+            "~",
+            "shutdown",
+            "6.8",
+            1_700_002_000,
+        ));
+        raw.extend_from_slice(&make_utmp_chunk(
+            UT_BOOT_TIME,
+            0,
+            "~",
+            "reboot",
+            "6.8",
+            1_700_002_060,
+        ));
+        raw.extend_from_slice(&make_utmp_chunk(
+            UT_BOOT_TIME,
+            0,
+            "~",
+            "reboot",
+            "6.8",
+            1_700_003_000,
+        ));
+        raw.extend_from_slice(&make_utmp_chunk(
+            UT_BOOT_TIME,
+            0,
+            "~",
+            "reboot",
+            "6.8",
+            1_700_003_500,
+        ));
+        for i in 0..12 {
+            raw.extend_from_slice(&make_utmp_chunk(
+                7,
+                1000 + i,
+                "pts/0",
+                "admin",
+                "192.0.2.10",
+                1_700_003_510 + i,
+            ));
+        }
+
+        let summary = parse_wtmp_binary(&raw);
+        let recent = recent_wtmp_records(&summary, 10);
+        assert_eq!(recent.len(), 5);
+        assert_eq!(recent_wtmp_records(&summary, 2).len(), 2);
+
+        let cont =
+            compute_boot_continuity(&summary, Some(1_700_003_440), Some("blackbox_tail"), None);
+        assert_eq!(cont.prev_boot_start_s, Some(1_700_003_000));
+        assert_eq!(cont.prev_boot_end_s, Some(1_700_003_440));
+        assert_eq!(cont.prev_boot_end_source.as_deref(), Some("blackbox_tail"));
+        assert_eq!(cont.prev_boot_uptime_s, Some(440));
+        assert_eq!(cont.curr_boot_start_s, Some(1_700_003_500));
+        assert_eq!(cont.downtime_s, Some(60));
+        assert_eq!(cont.consecutive_unclean_boots, 2);
+        assert_eq!(cont.recent_boots_examined, 4);
+        assert!(cont.prev_boot_start_utc.as_deref().unwrap().ends_with('Z'));
+
+        // Clean shutdown before boot resets consecutive_unclean_boots to 0 and prefers wtmp_shutdown.
+        let mut clean_raw = Vec::new();
+        clean_raw.extend_from_slice(&make_utmp_chunk(
+            UT_BOOT_TIME,
+            0,
+            "~",
+            "reboot",
+            "6.8",
+            1_700_000_000,
+        ));
+        clean_raw.extend_from_slice(&make_utmp_chunk(
+            UT_RUN_LVL,
+            0,
+            "~",
+            "shutdown",
+            "6.8",
+            1_700_001_000,
+        ));
+        clean_raw.extend_from_slice(&make_utmp_chunk(
+            UT_BOOT_TIME,
+            0,
+            "~",
+            "reboot",
+            "6.8",
+            1_700_001_050,
+        ));
+        let clean_sum = parse_wtmp_binary(&clean_raw);
+        let clean_cont =
+            compute_boot_continuity(&clean_sum, Some(1_700_000_995), Some("blackbox_tail"), None);
+        assert_eq!(clean_cont.consecutive_unclean_boots, 0);
+        assert_eq!(clean_cont.prev_boot_end_s, Some(1_700_001_000));
+        assert_eq!(
+            clean_cont.prev_boot_end_source.as_deref(),
+            Some("wtmp_shutdown")
+        );
+        assert_eq!(clean_cont.prev_boot_uptime_s, Some(1_000));
+        assert_eq!(clean_cont.downtime_s, Some(50));
     }
 }

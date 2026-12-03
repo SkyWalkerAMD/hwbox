@@ -8,6 +8,11 @@ use hwbox_proto::udp::UDP_MIN_PSK_LEN;
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/hwbox/hwbox.toml";
+/// Default timeout (ms) for drop-in `exec-json` telemetry commands (gives headroom for
+/// multi-socket / IPMI / BMC probes without premature timeouts).
+pub const DEFAULT_DROPIN_TIMEOUT_MS: u64 = 4000;
+/// Minimum default timeout (ms) for drop-in `baseline_command` invocations.
+pub const DEFAULT_DROPIN_BASELINE_MIN_TIMEOUT_MS: u64 = 5000;
 /// Hard cap on `[remote_udp]` fan-out targets to prevent unbounded per-tick sends.
 pub const MAX_REMOTE_UDP_TARGETS: usize = 4;
 /// Upper bound on PSK file payload length (bytes after trimming trailing CR/LF).
@@ -297,7 +302,7 @@ impl Default for DropinProviderConfig {
             enabled: false,
             command: Vec::new(),
             baseline_command: None,
-            timeout_ms: 1500,
+            timeout_ms: DEFAULT_DROPIN_TIMEOUT_MS,
             require_root_owned: true,
             ok_pointer: None,
             map: DropinFieldMap::default(),
@@ -535,7 +540,8 @@ command = ["/usr/bin/first"]
         let providers = load_dropin_providers(&[etc_dir, usr_dir]);
         let names: Vec<&str> = providers.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, vec!["first", "alpha", "beta"]);
-        assert_eq!(providers[0].timeout_ms, 1500);
+        assert_eq!(providers[0].timeout_ms, 4000);
+        assert_eq!(DropinProviderConfig::default().timeout_ms, 4000);
         assert!(providers[0].require_root_owned);
 
         let _ = fs::remove_dir_all(&dir);

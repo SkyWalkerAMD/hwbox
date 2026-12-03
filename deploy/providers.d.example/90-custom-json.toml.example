@@ -1,4 +1,4 @@
-# Example drop-in exec-json telemetry provider for hwbox (v0.1.2+).
+# Example drop-in exec-json telemetry provider for hwbox (v0.3.2+).
 # Copy to /etc/hwbox/providers.d/90-custom-json.toml and set enabled = true.
 #
 # Live verification:
@@ -15,7 +15,10 @@ priority = 10
 enabled = false
 command = ["/usr/local/bin/example-monitor", "--json"]
 baseline_command = ["/usr/local/bin/example-monitor", "--info-json"]
-timeout_ms = 1500
+# Default 4000 ms provides latency headroom for multi-socket/BMC-backed probes.
+# `hwbox doctor --test-providers` warns if elapsed time uses >= 55% of timeout_ms
+# (or leaves < 1500 ms headroom) and notes low sampling cadence when >= 1400 ms.
+timeout_ms = 4000
 require_root_owned = true
 ok_pointer = "/ok"
 

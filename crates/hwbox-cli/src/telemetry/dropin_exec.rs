@@ -17,7 +17,10 @@ use hwbox_proto::ingest::{
 };
 use serde_json::Value;
 
-use crate::config::{DropinFieldMap, DropinProviderConfig, StringOrList};
+use crate::config::{
+    DropinFieldMap, DropinProviderConfig, StringOrList, DEFAULT_DROPIN_BASELINE_MIN_TIMEOUT_MS,
+    DEFAULT_DROPIN_TIMEOUT_MS,
+};
 
 const MAX_PROVIDER_STDOUT_BYTES: usize = 1024 * 1024;
 const POLL_SLEEP_MS: u64 = 5;
@@ -91,13 +94,23 @@ pub fn run_baseline_command_checked(
     if cmd.is_empty() {
         return Ok(None);
     }
-    let val = run_trusted_json_command(cmd, cfg.require_root_owned, cfg.timeout_ms, clock)?;
+    let baseline_timeout_ms = effective_baseline_timeout_ms(cfg.timeout_ms);
+    let val = run_trusted_json_command(cmd, cfg.require_root_owned, baseline_timeout_ms, clock)?;
     if let Some(ptr) = &cfg.ok_pointer {
         if !ptr.is_empty() && matches!(val.pointer(ptr), Some(Value::Bool(false))) {
             return Err(DropinExecError::NotOk);
         }
     }
     Ok(Some(sanitize_json_value(val)))
+}
+
+/// Resolve the effective timeout for a `baseline_command`: at least 5000 ms (or `5000` when 0).
+pub(crate) fn effective_baseline_timeout_ms(configured_timeout_ms: u64) -> u64 {
+    if configured_timeout_ms == 0 {
+        DEFAULT_DROPIN_BASELINE_MIN_TIMEOUT_MS
+    } else {
+        configured_timeout_ms.max(DEFAULT_DROPIN_BASELINE_MIN_TIMEOUT_MS)
+    }
 }
 
 /// Validate security and execute a drop-in provider's optional `baseline_command`,
@@ -179,7 +192,11 @@ pub(crate) fn run_scrubbed_command_bytes(
         out
     });
 
-    let effective_timeout_ms = if timeout_ms == 0 { 1500 } else { timeout_ms };
+    let effective_timeout_ms = if timeout_ms == 0 {
+        DEFAULT_DROPIN_TIMEOUT_MS
+    } else {
+        timeout_ms
+    };
     let start_ms = clock.now_monotonic_ms();
 
     let status = loop {
@@ -1346,5 +1363,14 @@ mod tests {
         );
         assert_eq!(run_baseline_command(&cfg, &clock), None);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_dropin_and_baseline_timeouts_enforce_headroom_floors() {
+        assert_eq!(DropinProviderConfig::default().timeout_ms, 4000);
+        assert_eq!(effective_baseline_timeout_ms(0), 5000);
+        assert_eq!(effective_baseline_timeout_ms(1500), 5000);
+        assert_eq!(effective_baseline_timeout_ms(4000), 5000);
+        assert_eq!(effective_baseline_timeout_ms(7500), 7500);
     }
 }

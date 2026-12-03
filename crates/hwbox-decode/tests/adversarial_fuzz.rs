@@ -1821,9 +1821,11 @@ fn deterministic_1000_iterations_chipset_reset_registers_and_logs_never_panic() 
 
         let amd = decode_amd_fch_s5_reset_status(amd_raw);
         assert_eq!(amd.raw, amd_raw);
-        assert_eq!(amd.sync_flood, (amd_raw & (1 << 24)) != 0);
-        assert_eq!(amd.thermal_trip, (amd_raw & (1 << 2)) != 0);
-        assert_eq!(amd.watchdog_rst, (amd_raw & (1 << 21)) != 0);
+        assert_eq!(amd.thermal_trip, (amd_raw & (1 << 0)) != 0);
+        assert_eq!(amd.triple_fault, (amd_raw & (1 << 23)) != 0);
+        assert_eq!(amd.pwr_good_fail, (amd_raw & (1 << 24)) != 0);
+        assert_eq!(amd.sync_flood, (amd_raw & (1 << 27)) != 0);
+        assert_eq!(amd.watchdog_rst, (amd_raw & (1 << 29)) != 0);
 
         // Build random + templated log lines and fuzz log extractor.
         let line_count = (rng.next_u64() % 6) as usize;
@@ -1937,8 +1939,8 @@ fn deterministic_1000_iterations_chipset_reset_registers_and_logs_never_panic() 
     assert_eq!(pwr_out.verdict.priority, VerdictPriority::P1);
     assert_eq!(pwr_out.verdict.category, RebootCategory::PowerLoss);
 
-    // 2. AMD SYNC_FLOOD -> P2 SyncFlood.
-    let amd_sf = decode_amd_fch_s5_reset_status(1 << 24);
+    // 2. AMD SYNC_FLOOD (Bit 27) -> P2 SyncFlood.
+    let amd_sf = decode_amd_fch_s5_reset_status(1 << 27);
     let sf_evs = amd_chipset_reset_to_fault_events(
         "0000:00:14.0",
         0x1022,
@@ -1960,8 +1962,8 @@ fn deterministic_1000_iterations_chipset_reset_registers_and_logs_never_panic() 
     assert_eq!(sf_out.verdict.priority, VerdictPriority::P2);
     assert_eq!(sf_out.verdict.category, RebootCategory::SyncFlood);
 
-    // 3. AMD THERMAL_TRIP -> P1 ThermalTrip; AMD WATCHDOG_RST -> P3 WatchdogTimeout.
-    let amd_th = decode_amd_fch_s5_reset_status(1 << 2);
+    // 3. AMD THERMAL_TRIP (Bit 0) -> P1 ThermalTrip; AMD WATCHDOG_RST (Bit 29) -> P3 WatchdogTimeout.
+    let amd_th = decode_amd_fch_s5_reset_status(1 << 0);
     let th_evs = amd_chipset_reset_to_fault_events(
         "0000:00:14.0",
         0x1022,
@@ -1983,7 +1985,7 @@ fn deterministic_1000_iterations_chipset_reset_registers_and_logs_never_panic() 
     assert_eq!(th_out.verdict.priority, VerdictPriority::P1);
     assert_eq!(th_out.verdict.category, RebootCategory::ThermalTrip);
 
-    let amd_wdt = decode_amd_fch_s5_reset_status(1 << 21);
+    let amd_wdt = decode_amd_fch_s5_reset_status(1 << 29);
     let wdt_evs = amd_chipset_reset_to_fault_events(
         "0000:00:14.0",
         0x1022,
@@ -2007,8 +2009,8 @@ fn deterministic_1000_iterations_chipset_reset_registers_and_logs_never_panic() 
     assert_eq!(wdt_out.verdict.priority, VerdictPriority::P3);
     assert_eq!(wdt_out.verdict.category, RebootCategory::WatchdogTimeout);
 
-    // 4. Pure AMD SHUTDOWN/SOFTWARE_RST informational event never triggers P0-P3.
-    let amd_graceful = decode_amd_fch_s5_reset_status((1 << 18) | (1 << 22));
+    // 4. Pure AMD SHUTDOWN (Bit 2) / SOFTWARE_RST (Bit 22) informational event never triggers P0-P3.
+    let amd_graceful = decode_amd_fch_s5_reset_status((1 << 2) | (1 << 22));
     let gr_evs = amd_chipset_reset_to_fault_events(
         "0000:00:14.0",
         0x1022,
@@ -2101,6 +2103,7 @@ fn deterministic_2000_iterations_cper_sections_and_oem_sel_never_panic() {
         host_sample_s: Some(1_700_300_000),
         bmc_sample_s: Some(1_700_300_000),
         delta_s: Some(0),
+        dual_clock_detected: false,
     };
 
     let mut unknown_oem_checked = 0usize;

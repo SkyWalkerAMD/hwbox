@@ -7,6 +7,7 @@ pub mod collect;
 pub mod doctor;
 pub mod events;
 pub mod receiver;
+pub mod triage;
 pub mod watch;
 
 use hwbox_proto::{PRODUCT_NAME, PRODUCT_VERSION};
@@ -38,6 +39,7 @@ pub fn run_cli(args: Vec<String>) -> i32 {
         "doctor" => doctor::run(&args[2..]),
         "collect" => collect::run(&args[2..]),
         "watch" => watch::run(&args[2..]),
+        "triage" => triage::run(&args[2..]),
         "analyze" => analyze::run(&args[2..]),
         "events" => events::run(&args[2..]),
         "bundle" => bundle::run(&args[2..]),
@@ -59,16 +61,19 @@ USAGE:
 COMMANDS:
     doctor   [--config PATH] [--json] [--state-dir DIR] [--test-providers]
              Check hardware telemetry & forensic readiness with remediation hints
-    collect  [--config PATH] [--force] [--state-dir DIR]
+    collect  [--config PATH] [--force] [--no-raw-snapshots] [--state-dir DIR]
              Early-boot oneshot forensic collector and P0-P4 root-cause classifier
     watch    [--config PATH] [--once] [--state-dir DIR]
              Continuous blackbox ring recorder and runtime fault detector
-    analyze  [latest|<incident_id>] [--ring <PATH>] [--json] [--state-dir DIR]
+    triage   [--refresh|--force] [--incident ID] [--frames [N]] [--json] [--bundle [PATH]] [--state-dir DIR]
+             One-click post-crash diagnostics (verdict, continuity, hardware reset, blackbox, folded logs, doctor)
+    analyze  [latest|<incident_id>] [--ring <PATH>] [--list-boots] [--prev-boot] [--boot-hash HEX]
+             [--tail-sec N] [--dump-frames [N]] [--json] [--state-dir DIR]
              Display verdict, correlations, timeline, or offline blackbox ring forensics
     events   [--subsystem NAME] [--severity LEVEL] [--limit N] [--state-dir DIR]
              Filter hardware fault events across stored incidents
-    bundle   [latest|<incident_id>] -o <out.tar.gz> [--redact] [--state-dir DIR]
-             Create deterministic support archive with optional redaction
+    bundle   [latest|<incident_id>] [-o <out.tar.gz>] [--redact|--raw-id] [--no-collect] [--state-dir DIR]
+             Create self-contained deterministic support archive (zero-PSK guarantee)
     receiver [--bind <ip:port>] [--data-dir <dir>] [--psk-file <path>] [--require-auth]
              [--ring-size-mib <N>] [--max-hosts <N>] [--rate-limit-pps <N>] [--max-packets <N>]
              Receive authenticated remote UDP blackbox packets into per-host ring files

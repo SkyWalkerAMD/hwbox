@@ -3,6 +3,47 @@
 All notable changes to `hwbox` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [0.3.2] - 2026-12-03
+
+Field-hardened forensic accuracy (journald PID 1 & activity window, Linux `amd.c` AMD FCH `S5_RESET_STATUS` calibration, `CATERR`/P1/P2 priority over BMC reset, BMC SEL dual-clock fallback), multi-boot offline ring inspection, bounded raw snapshots, one-click `hwbox triage`, and self-contained zero-PSK `hwbox bundle`.
+
+### Fixed
+- **Journald PID 1 Filtering & Terminal Activity Window Validation (`hwbox-decode/src/kmsg.rs`, `classifier.rs`, `hwbox-os/src/pstore_kdump.rs`, `hwbox-cli/src/commands/collect.rs`)**:
+  - Rejected non-PID-1 `systemd[<pid!=1>]:` and `user@<uid>.service` shutdown lines from emitting `OS_JOURNAL_SHUTDOWN`; system-level collection queries `journalctl -b -1 _PID=1 --no-pager -o short-unix -n 5000` (CentOS 7.9 `systemd 219` compatible) alongside kernel logs and tail timestamp capture.
+  - Exported `extract_last_journal_timestamp_s` and `classify_incident_with_journal_tail`: rejects `OS_JOURNAL_SHUTDOWN` events older than `max(prev_boot_blackbox_tail_wall_s, last_journal_ts_s)` by `> 60s` or followed by same-boot blackbox telemetry `> 15s`, recording `"stale_journal_shutdown_superseded_by_subsequent_activity"` in `verdict.conflicts`.
+- **AMD FCH `S5_RESET_STATUS` Calibration & Safe `boot0` Fallback (`hwbox-decode/src/chipset_reset.rs`, `hwbox-os/src/kmsg_reader.rs`, `chipset_reset.rs`, `collect.rs`)**:
+  - Calibrated `decode_amd_fch_s5_reset_status(raw: u32)` to Linux kernel `arch/x86/kernel/cpu/amd.c`: Bit 0 (`0x0000_0001`, `BP_THERMTRIP_L`) & Bit 9 (`0x0000_0200`, `int_thermal_trip`) -> `CHIPSET_THERMAL_TRIP` (`P1 thermal_trip`); Bit 23 (`0x0080_0000`, `triple_fault`) -> `CHIPSET_AMD_TRIPLE_FAULT` (`P2 hw_mce_fatal`); Bit 27 (`0x0800_0000`, `sync_flood`) -> `CHIPSET_AMD_SYNC_FLOOD` (`P2 sync_flood`); Bit 29 (`0x2000_0000`, `watchdog_rst`) -> `CHIPSET_WATCHDOG_RESET` (`P3 watchdog_timeout`); Bit 1 `power_btn`, Bit 2 `shutdown`, Bit 4 `user_reset`, Bit 16 `pin_rst`, Bit 22 `software_rst`, Bit 24 `pwr_good_fail`.
+  - Non-fault status bits (e.g. Bit 20 `SW_CF9`, Bit 21 `ACPI_PWR_STATE`, Bit 11 — such as `0x00300800`) now emit `Severity::Info` `CODE_CHIPSET_AMD_S5_RESET_INFO` (supporting evidence only; never triggers false watchdog/shutdown or overrides `P4 silent_hard_reset` to `P0`).
+  - Added pure-Rust (zero regex) log extraction for `x86/amd: Previous system reset reason [0x...]: ...`, `Previous system reset reason: 0x...`, `S5_RESET_STATUS=0x...`, `PMxC0=0x...`, and `SyncFlood`, backed by pure Safe Rust `read_boot_kmsg_head` (`O_NONBLOCK | O_CLOEXEC` on `/dev/kmsg`, `0` added `unsafe` — `hwbox-os` remains at 23) with `journalctl -b 0 -k` (`read_current_boot_kernel_journal_head`) fallback.
+- **P1/P2 Hardware Fault Priority Over `P0 remote_bmc_reset` & Latched `AC_FAILED` Disambiguation (`hwbox-decode/src/classifier.rs`, `hwbox-proto/src/report.rs`)**:
+  - Split P0 into `p0_graceful` vs `p0_bmc_reset` (`IPMI_RESTART_CHASSIS_CONTROL`, `IPMI_RESTART_PEF_RESET`, `IPMI_RESTART_PEF_POWER_CYCLE`). When confirmed P1/P2 hardware faults (`CATERR`/`MCE`/`CPER`/`EDAC UE`/thermal/PSU) exist alongside `p0_bmc_reset`, the P1/P2 hardware fault wins, `p0_bmc_reset` moves to `secondary_evidence_ids`, `verdict.recovered_via` records `"remote_bmc_reset"`, and `verdict.summary` appends `" (recovered via remote_bmc_reset)"`.
+  - When a timestamped P2 hardware fault is present and the ONLY P1 evidence is untimestamped latched `IPMI_CHASSIS_AC_FAILED` (no timestamped AC-lost SEL or other P1 fault), P2 wins and `ipmi-chassis-ac-failed` is demoted to `secondary_evidence_ids` and `verdict.conflicts`.
+- **BMC SEL Dual-Clock Future-Timestamp Fallback & Ordering (`hwbox-decode/src/ipmi.rs`, `hwbox-proto/src/report.rs`, `collect.rs`)**:
+  - Added `ipmi_to_fault_events_with_clock_check` with `SKEW_TOLERANCE_S = 300`: if applying `delta_s` pushes a SEL timestamp past `host_sample_s + 300` while `raw_ts_s <= host_sample_s + 300`, falls back to raw UTC (`aligned_ts_s = raw_ts_s`, `clock_delta_s = 0`, `clock_alignment_mode = "raw_utc_fallback"`, `clock_delta_applied = false`).
+  - Detects mixed UTC/local dual-clock BMCs (both `delta_aligned` and `raw_utc_fallback` observed, or adjacent ascending SEL records jumping backward `> 1800s`), setting `bmc_clock.dual_clock_detected = true` and recording `"bmc_sel_dual_clock_detected"` in `collectors_status.ipmi` and `verdict.conflicts`.
+- **Drop-In Provider Timeout Headroom, Doctor Diagnostics, `same_boot_force` & APEI/HEST `pcie_aer` (`hwbox-cli`)**:
+  - Raised default drop-in `timeout_ms` from `1500` to `4000` (and `baseline_command` floor to `5000 ms`) across `config.rs`, `dropin_exec.rs`, and `deploy/providers.d.example/90-custom-json.toml.example`.
+  - Added tight-headroom warnings (`elapsed_ms >= 55%` of `timeout_ms` or `< 1500 ms` remaining -> `recommended_timeout_ms` & `latency_warning`) and low-cadence notes (`elapsed_ms >= 1400 ms` -> `cadence_note`) to `hwbox doctor --test-providers`.
+  - Downgraded `pcie_aer` (`aer_count == 0`) to `info` in zero-subprocess `hwbox doctor` when `/sys/firmware/acpi/tables/HEST` is present (APEI/HEST Firmware-First).
+  - Preserved real `prev_boot_id` across same-boot `hwbox collect --force` re-collections (`store.rs`) and marked reports with optional `same_boot_force: true`.
+
+### Added
+- **Multi-Boot Offline Ring Inspection & Universal `blackbox_tail_summary` (`hwbox-proto`, `hwbox-decode/src/classifier.rs`, `hwbox-cli/src/commands/analyze.rs`)**:
+  - Populated optional `report.blackbox_tail_summary` across ALL priorities (`P0`–`P4`) whenever target-boot blackbox frames exist, explicitly tracking `throttle_reported` (`PRESENCE_THROTTLE`) and `missing_metrics`.
+  - Extended `hwbox analyze --ring <PATH>` with `--list-boots`, `--prev-boot`, `--boot-hash <HEX>`, `--tail-sec <N>` (`1..=300`, default `10`), and `--dump-frames [N]` (default `15`, max `120`) rendering a compact frame table (`-` for missing metrics, strictly read-only).
+- **Bounded Raw Forensic Snapshots & `boot_continuity` (`hwbox-proto`, `hwbox-decode/src/wtmp.rs`, `hwbox-os`, `hwbox-cli/src/commands/collect.rs`)**:
+  - Added 6 bounded raw snapshots under an independent `<= 512 KiB` total budget (accounted separately from existing `smbios_dmi.bin` / `acpi_bert_*.bin` captures; disable with `hwbox collect --no-raw-snapshots`), indexed in `report.raw_snapshots`: `blackbox_prev_tail.ring` (up to 600 frames / last 300s, `<= 153,600 B`, valid 256B CRC32 ring format), `prev_boot_journal_tail.log` (120 lines, `<= 64 KiB`), `prev_boot_kernel_err.log` (100 warning..emerg lines, `<= 64 KiB`), `curr_boot_kernel_head.log` (first 250 lines, `<= 64 KiB`), `wtmp_recent.json` (last 10 records, `<= 32 KiB`), and `hwmon_snapshot.txt` (`<= 32 KiB`, zero subprocesses).
+  - Added `report.boot_continuity` (`wtmp::compute_boot_continuity`) summarizing previous-boot runtime, end timestamp/source, human-readable downtime, and `consecutive_unclean_boots`.
+- **One-Click `hwbox triage` Subcommand (`hwbox-cli/src/commands/triage.rs`, `mod.rs`)**:
+  - Added 9th CLI subcommand `hwbox triage [--refresh|--force] [--incident <ID>] [--frames [N]] [--json] [--bundle [PATH]] [--config PATH] [--state-dir DIR]` with zero-arg auto-collect (when current boot is uncollected) and zero-write inspection (when already collected).
+  - Renders 6 high-density diagnostic blocks: Verdict & Conflicts, Boot Continuity, Hardware Reset & BMC (including `ipmi_si` OOB BMC hint when `/dev/ipmi0` is absent), Pre-Death Blackbox Last 10s (with optional `--frames` table), Prev Boot Last Words with pure-Rust log spam folding (`[xN repeated: ...]`), and zero-subprocess Doctor Warnings.
+- **Upgraded Self-Contained `hwbox bundle` (`hwbox-cli/src/commands/bundle.rs`)**:
+  - Added minimalist defaults (omitting `<incident_id>` defaults to `latest` with auto-collect unless `--no-collect`; omitting `-o` writes `hwbox-bundle-<host>-<incident_id>.tar.gz` to cwd or `/tmp`) plus `--raw-id` and `--no-collect`, preserving full backward compatibility with `hwbox bundle [latest|<id>] -o <out.tar.gz> [--redact]`.
+  - Packages deterministic (`mtime=0`, `uid=0`, `gid=0`) self-contained archives containing `SUMMARY.txt`, `report.json`, `raw/*`, `doctor.json`, `api_status.json`, `config_redacted.toml`, and `providers_redacted/*.toml`, printing archive path, byte size, SHA-256, and a copy-paste inspection command.
+  - Enforces an **absolute zero-PSK guarantee**: never reads or embeds `remote_udp.psk_file` contents under ANY flag (including `--raw-id`), emitting only path and existence/permission metadata in `config_redacted.toml`.
+- **Backward-Compatible `report-v1` Schema Extension & Smoke Coverage (`schemas/report-v1.schema.json`, `tests/validate_schemas.py`, `tests/distro_smoke.sh`)**:
+  - Added the 6 optional `v0.3.2` `IncidentReport` fields (`verdict.recovered_via`, `bmc_clock.dual_clock_detected`, `blackbox_tail_summary`, `same_boot_force`, `boot_continuity`, `raw_snapshots`) without altering `required` arrays, verified with legacy `v0.3.1` + populated `v0.3.2` positive/negative fixtures in `tests/validate_schemas.py` and offline `hwbox triage --help` in `tests/distro_smoke.sh`.
+
 ## [0.3.1] - 2026-12-03
 
 Intel PCH chipset reset whitelist hardening against modern eSPI (`00:1f.0`) and SPI (`00:1f.5`) false-positive `GLOBAL_RST_OR_THERMTRIP` verdicts.

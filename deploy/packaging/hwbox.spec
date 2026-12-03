@@ -1,5 +1,5 @@
 Name:           hwbox
-Version:        0.3.1
+Version:        0.3.2
 Release:        1%{?dist}
 Summary:        Read-only Linux hardware fault blackbox and reboot root-cause analyzer
 
@@ -81,6 +81,26 @@ fi
 %dir %attr(0750, root, root) %{_sharedstatedir}/hwbox/receiver
 
 %changelog
+* Thu Dec 03 2026 hwbox Maintainers <maintainers@example.invalid> - 0.3.2-1
+- Filter non-PID-1 systemd user-session shutdown lines out of OS_JOURNAL_SHUTDOWN
+  and validate journal shutdown recency against blackbox/journal tail activity.
+- Calibrate AMD FCH S5_RESET_STATUS bit decoding to Linux kernel amd.c (Bit 0/9
+  thermal trip, Bit 23 triple fault, Bit 27 sync flood, Bit 29 watchdog reset;
+  non-fault bits emit Info CODE_CHIPSET_AMD_S5_RESET_INFO), adding safe read-only
+  boot0 /dev/kmsg and journalctl -b 0 -k fallback.
+- Prioritize confirmed P1/P2 hardware faults over P0 remote_bmc_reset (recording
+  verdict.recovered_via) and demote untimestamped latched IPMI_CHASSIS_AC_FAILED
+  when timestamped P2 faults exist; add BMC SEL dual-clock future-timestamp
+  fallback (dual_clock_detected).
+- Extend `hwbox analyze --ring` with multi-boot inspection (--list-boots,
+  --prev-boot, --boot-hash, --tail-sec, --dump-frames) and universal
+  blackbox_tail_summary with throttle_reported and missing_metrics.
+- Raise default drop-in timeout_ms to 4000, add doctor headroom/cadence warnings
+  and APEI/HEST Firmware-First pcie_aer info downgrade, preserve prev_boot_id on
+  same-boot --force re-collect, add 6 bounded raw snapshots (<= 512 KiB budget),
+  one-click `hwbox triage` diagnostics, and upgraded self-contained `hwbox bundle`
+  with SUMMARY.txt and absolute zero-PSK guarantee.
+
 * Thu Dec 03 2026 hwbox Maintainers <maintainers@example.invalid> - 0.3.1-1
 - Split Intel PCH chipset reset whitelist strictly by architecture and PCI
   function (IntelLegacyLpcPciConfig func 0, IntelPmcPciConfig func 2,

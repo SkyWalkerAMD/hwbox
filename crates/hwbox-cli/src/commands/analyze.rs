@@ -1,14 +1,22 @@
 //! `hwbox analyze` subcommand: incident verdict/timeline viewer and offline `--ring` forensics.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use hwbox_decode::classifier::{classify_incident, slice_tail_window, ClassificationInput};
-use hwbox_proto::ingest::{
-    provider_kind_name, provider_state_name, IngestFrameV1, FRAME_TYPE_TELEMETRY,
-    THROTTLE_FAN_FAULT, THROTTLE_POWER_LIMIT, THROTTLE_PROCHOT, THROTTLE_PSU_REDUNDANCY_LOST,
-    THROTTLE_THERMAL, THROTTLE_VRM_ALERT,
+use hwbox_decode::classifier::{
+    classify_incident, compute_blackbox_tail_summary, slice_tail_window, ClassificationInput,
 };
-use hwbox_proto::report::{Confidence, IncidentKind, IncidentReport, SilentResetSummary, Verdict};
+use hwbox_proto::ingest::{
+    provider_kind_name, provider_state_name, IngestFrameV1, FRAME_TYPE_FAULT_PULSE,
+    FRAME_TYPE_MARKER, FRAME_TYPE_TELEMETRY, MARKER_CUSTOM, MARKER_PREPARE_FOR_SHUTDOWN,
+    MARKER_PROVIDER_SWITCH, MARKER_RUNTIME_FAULT, MARKER_SERVICE_STOP, MARKER_SHUTDOWN_SIGNAL,
+    MARKER_WATCH_START, THROTTLE_FAN_FAULT, THROTTLE_POWER_LIMIT, THROTTLE_PROCHOT,
+    THROTTLE_PSU_REDUNDANCY_LOST, THROTTLE_THERMAL, THROTTLE_VRM_ALERT,
+};
+use hwbox_proto::report::{
+    BlackboxTailSummary, BootContinuity, Confidence, IncidentKind, IncidentReport,
+    SilentResetSummary, Verdict,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::blackbox::ring::RingBuffer;
@@ -17,6 +25,118 @@ use crate::store::{format_utc_iso8601, IncidentStore};
 
 const WINDOW_10S_NS: u64 = 10 * 1_000_000_000;
 const WINDOW_3S_NS: u64 = 3 * 1_000_000_000;
+pub const DEFAULT_TAIL_SEC: u64 = 10;
+pub const MIN_TAIL_SEC: u64 = 1;
+pub const MAX_TAIL_SEC: u64 = 300;
+pub const DEFAULT_DUMP_FRAMES: usize = 15;
+pub const MAX_DUMP_FRAMES: usize = 120;
+
+/// Boot selection mode for `hwbox analyze --ring <PATH>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RingBootSelection {
+    Latest,
+    PrevBoot,
+    BootHash(u64),
+}
+
+/// Options controlling offline ring analysis.
+#[derive(Debug, Clone)]
+pub struct RingAnalyzeOptions {
+    pub selection: RingBootSelection,
+    pub tail_sec: u64,
+    pub dump_frames: Option<usize>,
+}
+
+impl Default for RingAnalyzeOptions {
+    fn default() -> Self {
+        Self {
+            selection: RingBootSelection::Latest,
+            tail_sec: DEFAULT_TAIL_SEC,
+            dump_frames: None,
+        }
+    }
+}
+
+/// Summary metadata for a single distinct `boot_id_hash` found in a ring file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RingBootInfo {
+    pub boot_id_hash: u64,
+    pub boot_id_hash_hex: String,
+    pub valid_frames: usize,
+    pub start_seq: u64,
+    pub end_seq: u64,
+    pub start_wall_ns: Option<i64>,
+    pub start_wall_utc: Option<String>,
+    pub end_wall_ns: Option<i64>,
+    pub end_wall_utc: Option<String>,
+    pub duration_s: Option<u64>,
+    pub tail_frame_type: String,
+}
+
+/// Output of `hwbox analyze --ring <PATH> --list-boots`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RingBootsListReport {
+    pub ring_path: String,
+    pub total_valid_frames: usize,
+    pub boots: Vec<RingBootInfo>,
+}
+
+/// Structured single-frame dump entry included when `--dump-frames [N]` is active.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DumpedFrameEntry {
+    pub seq: u64,
+    pub boot_id_hash: u64,
+    pub mono_ns: u64,
+    pub wall_ns: i64,
+    pub wall_utc: Option<String>,
+    pub frame_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker_code: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker_detail: Option<String>,
+    pub pkg_power_w: Option<f64>,
+    pub psu_input_w: Option<f64>,
+    pub cpu_temp_c: Option<f64>,
+    pub dimm_temp_c: Option<f64>,
+    pub vrm_temp_c: Option<f64>,
+    pub core_mhz: Option<u32>,
+    pub vcore_mv: Option<u32>,
+    pub cpu_busy_pct: Option<f64>,
+    pub throttle_flags: Option<u32>,
+}
+
+impl DumpedFrameEntry {
+    fn from_frame(f: &IngestFrameV1) -> Self {
+        let wall_utc =
+            (f.wall_ns > 0).then(|| format_utc_iso8601(f.wall_ns.div_euclid(1_000_000_000)));
+        let (marker_code, marker_detail) =
+            if f.frame_type == FRAME_TYPE_MARKER || f.frame_type == FRAME_TYPE_FAULT_PULSE {
+                let det = f.marker_detail_str();
+                (Some(f.marker_code), (!det.is_empty()).then_some(det))
+            } else {
+                (None, None)
+            };
+        Self {
+            seq: f.seq,
+            boot_id_hash: f.boot_id_hash,
+            mono_ns: f.mono_ns,
+            wall_ns: f.wall_ns,
+            wall_utc,
+            frame_type: describe_frame_type(f),
+            marker_code,
+            marker_detail,
+            pkg_power_w: f.pkg_power_mw_opt().map(|mw| f64::from(mw) / 1000.0),
+            psu_input_w: f.psu_input_mw_opt().map(|mw| f64::from(mw) / 1000.0),
+            cpu_temp_c: f.cpu_temp_max_mc_opt().map(|mc| f64::from(mc) / 1000.0),
+            dimm_temp_c: f.dimm_temp_max_mc_opt().map(|mc| f64::from(mc) / 1000.0),
+            vrm_temp_c: f.vrm_temp_max_mc_opt().map(|mc| f64::from(mc) / 1000.0),
+            core_mhz: f.core_mhz_max_opt().or_else(|| f.core_mhz_avg_opt()),
+            vcore_mv: f.vcore_mv_opt(),
+            cpu_busy_pct: f.cpu_busy_bp_opt().map(|bp| f64::from(bp) / 100.0),
+            throttle_flags: f.throttle_flags_opt(),
+        }
+    }
+}
 
 /// Offline forensic analysis output produced by `hwbox analyze --ring <PATH>`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,80 +153,248 @@ pub struct RingAnalysisReport {
     pub tail_provider_state: Option<String>,
     pub verdict: Verdict,
     pub silent_reset_summary: Option<SilentResetSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail_sec: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blackbox_tail_summary: Option<BlackboxTailSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dumped_frames: Option<Vec<DumpedFrameEntry>>,
 }
 
-pub fn run(args: &[String]) -> i32 {
-    let mut target = "latest".to_string();
-    let mut target_set = false;
-    let mut ring_path: Option<PathBuf> = None;
-    let mut json_output = false;
-    let mut state_dir: Option<PathBuf> = None;
-    let mut config_path: Option<PathBuf> = None;
+#[derive(Debug, Clone)]
+struct ParsedAnalyzeArgs {
+    target: String,
+    target_set: bool,
+    ring_path: Option<PathBuf>,
+    list_boots: bool,
+    prev_boot: bool,
+    boot_hash: Option<u64>,
+    tail_sec: u64,
+    tail_sec_set: bool,
+    dump_frames: Option<usize>,
+    json_output: bool,
+    state_dir: Option<PathBuf>,
+    config_path: Option<PathBuf>,
+}
+
+fn parse_analyze_args(args: &[String]) -> Result<Option<ParsedAnalyzeArgs>, String> {
+    let mut parsed = ParsedAnalyzeArgs {
+        target: "latest".to_string(),
+        target_set: false,
+        ring_path: None,
+        list_boots: false,
+        prev_boot: false,
+        boot_hash: None,
+        tail_sec: DEFAULT_TAIL_SEC,
+        tail_sec_set: false,
+        dump_frames: None,
+        json_output: false,
+        state_dir: None,
+        config_path: None,
+    };
 
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
         if arg == "-h" || arg == "--help" {
             println!(
-                "Usage: hwbox analyze [latest|<incident_id>] [--state-dir DIR] [--config PATH] [--json]\n       hwbox analyze --ring <PATH> [--json]"
+                "Usage: hwbox analyze [latest|<incident_id>] [--state-dir DIR] [--config PATH] [--json]\n\
+                 \x20      hwbox analyze --ring <PATH> [--list-boots | --prev-boot | --boot-hash <HEX>]\n\
+                 \x20                    [--tail-sec <1..300>] [--dump-frames [N]] [--json]"
             );
-            return 0;
+            return Ok(None);
         }
         if arg == "--json" {
-            json_output = true;
+            parsed.json_output = true;
+        } else if arg == "--list-boots" {
+            parsed.list_boots = true;
+        } else if arg == "--prev-boot" {
+            parsed.prev_boot = true;
+        } else if let Some(val) = arg.strip_prefix("--boot-hash=") {
+            parsed.boot_hash = Some(parse_boot_hash_hex(val)?);
+        } else if arg == "--boot-hash" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| "--boot-hash requires <HEX>".to_string())?;
+            parsed.boot_hash = Some(parse_boot_hash_hex(val)?);
+        } else if let Some(val) = arg.strip_prefix("--tail-sec=") {
+            parsed.tail_sec = parse_tail_sec(val)?;
+            parsed.tail_sec_set = true;
+        } else if arg == "--tail-sec" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| "--tail-sec requires <N>".to_string())?;
+            parsed.tail_sec = parse_tail_sec(val)?;
+            parsed.tail_sec_set = true;
+        } else if let Some(val) = arg.strip_prefix("--dump-frames=") {
+            parsed.dump_frames = Some(parse_dump_frames_count(val)?);
+        } else if arg == "--dump-frames" {
+            // Optional count: NEVER consume a subsequent flag such as `--json`.
+            if let Some(next) = args.get(i + 1) {
+                if !next.starts_with('-') {
+                    parsed.dump_frames = Some(parse_dump_frames_count(next)?);
+                    i += 1;
+                } else {
+                    parsed.dump_frames = Some(DEFAULT_DUMP_FRAMES);
+                }
+            } else {
+                parsed.dump_frames = Some(DEFAULT_DUMP_FRAMES);
+            }
         } else if let Some(val) = arg.strip_prefix("--ring=") {
-            ring_path = Some(PathBuf::from(val));
+            parsed.ring_path = Some(PathBuf::from(val));
         } else if arg == "--ring" {
             i += 1;
-            let Some(val) = args.get(i) else {
-                eprintln!("error: --ring requires <PATH>");
-                return 1;
-            };
-            ring_path = Some(PathBuf::from(val));
+            let val = args
+                .get(i)
+                .ok_or_else(|| "--ring requires <PATH>".to_string())?;
+            parsed.ring_path = Some(PathBuf::from(val));
         } else if let Some(val) = arg.strip_prefix("--state-dir=") {
-            state_dir = Some(PathBuf::from(val));
+            parsed.state_dir = Some(PathBuf::from(val));
         } else if arg == "--state-dir" {
             i += 1;
-            let Some(val) = args.get(i) else {
-                eprintln!("error: --state-dir requires <DIR>");
-                return 1;
-            };
-            state_dir = Some(PathBuf::from(val));
+            let val = args
+                .get(i)
+                .ok_or_else(|| "--state-dir requires <DIR>".to_string())?;
+            parsed.state_dir = Some(PathBuf::from(val));
         } else if let Some(val) = arg.strip_prefix("--config=") {
-            config_path = Some(PathBuf::from(val));
+            parsed.config_path = Some(PathBuf::from(val));
         } else if arg == "--config" {
             i += 1;
-            let Some(val) = args.get(i) else {
-                eprintln!("error: --config requires <PATH>");
-                return 1;
-            };
-            config_path = Some(PathBuf::from(val));
+            let val = args
+                .get(i)
+                .ok_or_else(|| "--config requires <PATH>".to_string())?;
+            parsed.config_path = Some(PathBuf::from(val));
         } else if arg.starts_with('-') {
-            eprintln!("error: unknown option '{arg}' for analyze");
-            return 1;
-        } else if !target_set {
-            target = arg.to_string();
-            target_set = true;
+            return Err(format!("unknown option '{arg}' for analyze"));
+        } else if !parsed.target_set {
+            parsed.target = arg.to_string();
+            parsed.target_set = true;
         } else {
-            eprintln!("error: unexpected positional argument '{arg}'");
-            return 1;
+            return Err(format!("unexpected positional argument '{arg}'"));
         }
         i += 1;
     }
 
-    if let Some(ref ring) = ring_path {
-        if target_set {
+    if parsed.ring_path.is_none()
+        && (parsed.list_boots
+            || parsed.prev_boot
+            || parsed.boot_hash.is_some()
+            || parsed.tail_sec_set
+            || parsed.dump_frames.is_some())
+    {
+        return Err(
+            "--list-boots, --prev-boot, --boot-hash, --tail-sec, and --dump-frames require --ring <PATH>"
+                .to_string(),
+        );
+    }
+
+    if parsed.prev_boot && parsed.boot_hash.is_some() {
+        return Err("--prev-boot cannot be combined with --boot-hash".to_string());
+    }
+    if parsed.list_boots && (parsed.prev_boot || parsed.boot_hash.is_some()) {
+        return Err("--list-boots cannot be combined with --prev-boot or --boot-hash".to_string());
+    }
+
+    Ok(Some(parsed))
+}
+
+fn parse_boot_hash_hex(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if hex.is_empty() {
+        return Err("invalid --boot-hash value: empty hex string".to_string());
+    }
+    u64::from_str_radix(hex, 16).map_err(|_| format!("invalid --boot-hash hex value '{raw}'"))
+}
+
+fn parse_tail_sec(raw: &str) -> Result<u64, String> {
+    let n = raw
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| format!("invalid --tail-sec value '{raw}'"))?;
+    if !(MIN_TAIL_SEC..=MAX_TAIL_SEC).contains(&n) {
+        return Err(format!(
+            "--tail-sec must be between {MIN_TAIL_SEC} and {MAX_TAIL_SEC} (got {n})"
+        ));
+    }
+    Ok(n)
+}
+
+fn parse_dump_frames_count(raw: &str) -> Result<usize, String> {
+    let n = raw
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| format!("invalid --dump-frames value '{raw}'"))?;
+    if n == 0 || n > MAX_DUMP_FRAMES {
+        return Err(format!(
+            "--dump-frames must be between 1 and {MAX_DUMP_FRAMES} (got {n})"
+        ));
+    }
+    Ok(n)
+}
+
+pub fn run(args: &[String]) -> i32 {
+    let parsed = match parse_analyze_args(args) {
+        Ok(Some(p)) => p,
+        Ok(None) => return 0,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return 1;
+        }
+    };
+
+    if let Some(ref ring) = parsed.ring_path {
+        if parsed.target_set {
             eprintln!("error: --ring cannot be combined with a positional incident ID");
             return 1;
         }
-        let report = match analyze_ring_file(ring) {
+        if parsed.list_boots {
+            let list_report = match list_ring_boots(ring) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 1;
+                }
+            };
+            if parsed.json_output {
+                match serde_json::to_string_pretty(&list_report) {
+                    Ok(js) => println!("{js}"),
+                    Err(e) => {
+                        eprintln!("error: failed to serialize ring boot list: {e}");
+                        return 1;
+                    }
+                }
+            } else {
+                print!("{}", render_ring_boots_list(&list_report));
+            }
+            return 0;
+        }
+
+        let selection = if parsed.prev_boot {
+            RingBootSelection::PrevBoot
+        } else if let Some(hash) = parsed.boot_hash {
+            RingBootSelection::BootHash(hash)
+        } else {
+            RingBootSelection::Latest
+        };
+        let opts = RingAnalyzeOptions {
+            selection,
+            tail_sec: parsed.tail_sec,
+            dump_frames: parsed.dump_frames,
+        };
+        let (report, dumped_raw_frames) = match analyze_ring_file_with_frames(ring, &opts) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("error: {e}");
                 return 1;
             }
         };
-        if json_output {
+        if parsed.json_output {
             match serde_json::to_string_pretty(&report) {
                 Ok(js) => println!("{js}"),
                 Err(e) => {
@@ -116,21 +404,25 @@ pub fn run(args: &[String]) -> i32 {
             }
         } else {
             print!("{}", render_ring_report(&report));
+            if !dumped_raw_frames.is_empty() {
+                println!("\n=== TAIL FRAMES ({} shown) ===", dumped_raw_frames.len());
+                print!("{}", render_frame_table(&dumped_raw_frames));
+            }
         }
         return 0;
     }
 
-    let cfg = match HwboxConfig::load(config_path.as_deref()) {
+    let cfg = match HwboxConfig::load(parsed.config_path.as_deref()) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("error: failed to load config: {e}");
             return 1;
         }
     };
-    let effective_state = state_dir.unwrap_or(cfg.state_dir);
+    let effective_state = parsed.state_dir.unwrap_or(cfg.state_dir);
     let store = IncidentStore::new(effective_state, cfg.retention_max_incidents);
 
-    let report = match store.load_incident(&target) {
+    let report = match store.load_incident(&parsed.target) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("error: {e}");
@@ -138,7 +430,7 @@ pub fn run(args: &[String]) -> i32 {
         }
     };
 
-    if json_output {
+    if parsed.json_output {
         match serde_json::to_string_pretty(&report) {
             Ok(js) => println!("{js}"),
             Err(e) => {
@@ -152,27 +444,80 @@ pub fn run(args: &[String]) -> i32 {
     0
 }
 
-/// Strictly read-only offline forensic analysis of a `blackbox.ring` file.
-///
-/// Anchors on the newest boot (`max (seq, mono_ns)`) and runs the standard P0-P4
-/// blackbox classifier plus 10s/3s tail telemetry window statistics.
-pub fn analyze_ring_file(path: &Path) -> Result<RingAnalysisReport, String> {
+/// Read-only scan listing all distinct `boot_id_hash` groups in a ring file, sorted newest-first.
+pub fn list_ring_boots(path: &Path) -> Result<RingBootsListReport, String> {
     let all_frames = RingBuffer::read_valid_frames(path)?;
     let total_valid_frames = all_frames.len();
+    let groups = group_frames_by_boot_newest_first(all_frames);
+    let boots = groups
+        .into_iter()
+        .map(|(hash, frames)| build_ring_boot_info(hash, &frames))
+        .collect();
 
-    let anchor_hash = all_frames
-        .iter()
-        .max_by_key(|f| (f.seq, f.mono_ns))
-        .map(|f| f.boot_id_hash);
+    Ok(RingBootsListReport {
+        ring_path: path.to_string_lossy().to_string(),
+        total_valid_frames,
+        boots,
+    })
+}
 
-    let mut boot_frames: Vec<IngestFrameV1> = match anchor_hash {
-        Some(h) => all_frames
-            .into_iter()
-            .filter(|f| f.boot_id_hash == h)
-            .collect(),
-        None => Vec::new(),
+/// Strictly read-only offline forensic analysis of a `blackbox.ring` file (newest boot, 10s tail).
+#[allow(dead_code)]
+pub fn analyze_ring_file(path: &Path) -> Result<RingAnalysisReport, String> {
+    analyze_ring_file_with_options(path, &RingAnalyzeOptions::default())
+}
+
+/// Strictly read-only offline forensic analysis of a `blackbox.ring` file with explicit options.
+#[allow(dead_code)]
+pub fn analyze_ring_file_with_options(
+    path: &Path,
+    opts: &RingAnalyzeOptions,
+) -> Result<RingAnalysisReport, String> {
+    analyze_ring_file_with_frames(path, opts).map(|(r, _)| r)
+}
+
+fn analyze_ring_file_with_frames(
+    path: &Path,
+    opts: &RingAnalyzeOptions,
+) -> Result<(RingAnalysisReport, Vec<IngestFrameV1>), String> {
+    if !(MIN_TAIL_SEC..=MAX_TAIL_SEC).contains(&opts.tail_sec) {
+        return Err(format!(
+            "tail_sec must be between {MIN_TAIL_SEC} and {MAX_TAIL_SEC} (got {})",
+            opts.tail_sec
+        ));
+    }
+    let all_frames = RingBuffer::read_valid_frames(path)?;
+    let total_valid_frames = all_frames.len();
+    let groups = group_frames_by_boot_newest_first(all_frames);
+
+    let (anchor_hash, boot_frames): (Option<u64>, Vec<IngestFrameV1>) = match opts.selection {
+        RingBootSelection::Latest => match groups.into_iter().next() {
+            Some((h, frames)) => (Some(h), frames),
+            None => (None, Vec::new()),
+        },
+        RingBootSelection::PrevBoot => {
+            if groups.len() < 2 {
+                return Err(format!(
+                    "ring {} contains only {} boot(s); --prev-boot requires at least 2 boots",
+                    path.display(),
+                    groups.len()
+                ));
+            }
+            let (h, frames) = groups.into_iter().nth(1).expect("len >= 2 checked");
+            (Some(h), frames)
+        }
+        RingBootSelection::BootHash(target_hash) => {
+            match groups.into_iter().find(|(h, _)| *h == target_hash) {
+                Some((h, frames)) => (Some(h), frames),
+                None => {
+                    return Err(format!(
+                        "boot hash 0x{target_hash:016x} not found in ring {}",
+                        path.display()
+                    ));
+                }
+            }
+        }
     };
-    boot_frames.sort_by_key(|f| (f.seq, f.mono_ns));
 
     let class_out = classify_incident(&ClassificationInput {
         kind: IncidentKind::BootCollect,
@@ -183,11 +528,28 @@ pub fn analyze_ring_file(path: &Path) -> Result<RingAnalysisReport, String> {
         boot_changed: false,
     });
 
-    // Preserve classifier's summary for P1/P4, and also provide 10s/3s telemetry stats
-    // when the ring ended with a P0 graceful shutdown marker.
+    let boot_refs: Vec<&IngestFrameV1> = boot_frames.iter().collect();
+    let blackbox_tail_summary = compute_blackbox_tail_summary(&[], &boot_refs, opts.tail_sec);
+
+    // Preserve legacy silent_reset_summary for backward compatibility (P1/P4 + P0 fallback).
     let silent_reset_summary = class_out
         .silent_reset_summary
         .or_else(|| compute_ring_telemetry_summary(&boot_frames));
+
+    let dumped_raw_frames: Vec<IngestFrameV1> = match opts.dump_frames {
+        Some(limit) => {
+            let capped = limit.min(MAX_DUMP_FRAMES);
+            let skip = boot_frames.len().saturating_sub(capped);
+            boot_frames[skip..].to_vec()
+        }
+        None => Vec::new(),
+    };
+    let dumped_frames = opts.dump_frames.map(|_| {
+        dumped_raw_frames
+            .iter()
+            .map(DumpedFrameEntry::from_frame)
+            .collect()
+    });
 
     let tail = boot_frames.last();
     let tail_wall_ns = tail.map(|f| f.wall_ns);
@@ -195,7 +557,7 @@ pub fn analyze_ring_file(path: &Path) -> Result<RingAnalysisReport, String> {
         (f.wall_ns > 0).then(|| format_utc_iso8601(f.wall_ns.div_euclid(1_000_000_000)))
     });
 
-    Ok(RingAnalysisReport {
+    let report = RingAnalysisReport {
         ring_path: path.to_string_lossy().to_string(),
         total_valid_frames,
         boot_frames: boot_frames.len(),
@@ -208,7 +570,336 @@ pub fn analyze_ring_file(path: &Path) -> Result<RingAnalysisReport, String> {
         tail_provider_state: tail.map(|f| provider_state_name(f.provider_state).to_string()),
         verdict: class_out.verdict,
         silent_reset_summary,
-    })
+        tail_sec: Some(opts.tail_sec),
+        blackbox_tail_summary,
+        dumped_frames,
+    };
+    Ok((report, dumped_raw_frames))
+}
+
+fn group_frames_by_boot_newest_first(
+    all_frames: Vec<IngestFrameV1>,
+) -> Vec<(u64, Vec<IngestFrameV1>)> {
+    let mut by_boot: BTreeMap<u64, Vec<IngestFrameV1>> = BTreeMap::new();
+    for frame in all_frames {
+        by_boot.entry(frame.boot_id_hash).or_default().push(frame);
+    }
+
+    let mut groups: Vec<(u64, Vec<IngestFrameV1>)> = by_boot
+        .into_iter()
+        .map(|(h, mut frames)| {
+            frames.sort_by_key(|f| (f.seq, f.mono_ns));
+            (h, frames)
+        })
+        .collect();
+
+    // Sort newest-first by max (seq, mono_ns) in each boot group.
+    groups.sort_by(|a, b| {
+        let key_a =
+            a.1.iter()
+                .map(|f| (f.seq, f.mono_ns))
+                .max()
+                .unwrap_or((0, 0));
+        let key_b =
+            b.1.iter()
+                .map(|f| (f.seq, f.mono_ns))
+                .max()
+                .unwrap_or((0, 0));
+        key_b.cmp(&key_a).then_with(|| a.0.cmp(&b.0))
+    });
+    groups
+}
+
+fn build_ring_boot_info(boot_id_hash: u64, frames: &[IngestFrameV1]) -> RingBootInfo {
+    let first = frames.first();
+    let last = frames.last();
+
+    let start_seq = first.map(|f| f.seq).unwrap_or(0);
+    let end_seq = last.map(|f| f.seq).unwrap_or(0);
+
+    let start_wall_ns = frames.iter().find(|f| f.wall_ns > 0).map(|f| f.wall_ns);
+    let end_wall_ns = frames
+        .iter()
+        .rev()
+        .find(|f| f.wall_ns > 0)
+        .map(|f| f.wall_ns);
+    let start_wall_utc = start_wall_ns.map(|ns| format_utc_iso8601(ns.div_euclid(1_000_000_000)));
+    let end_wall_utc = end_wall_ns.map(|ns| format_utc_iso8601(ns.div_euclid(1_000_000_000)));
+
+    let duration_s = match (start_wall_ns, end_wall_ns) {
+        (Some(sw), Some(ew)) if ew >= sw => Some(((ew - sw) / 1_000_000_000) as u64),
+        _ => match (first, last) {
+            (Some(f0), Some(f1)) if f1.mono_ns >= f0.mono_ns => {
+                Some((f1.mono_ns - f0.mono_ns) / 1_000_000_000)
+            }
+            _ => None,
+        },
+    };
+
+    let tail_frame_type = last
+        .map(describe_frame_type)
+        .unwrap_or_else(|| "unknown".to_string());
+
+    RingBootInfo {
+        boot_id_hash,
+        boot_id_hash_hex: format!("0x{boot_id_hash:016x}"),
+        valid_frames: frames.len(),
+        start_seq,
+        end_seq,
+        start_wall_ns,
+        start_wall_utc,
+        end_wall_ns,
+        end_wall_utc,
+        duration_s,
+        tail_frame_type,
+    }
+}
+
+fn marker_code_name(code: u16) -> &'static str {
+    match code {
+        MARKER_WATCH_START => "watch_start",
+        MARKER_SHUTDOWN_SIGNAL => "shutdown_signal",
+        MARKER_PREPARE_FOR_SHUTDOWN => "prepare_for_shutdown",
+        MARKER_RUNTIME_FAULT => "runtime_fault",
+        MARKER_PROVIDER_SWITCH => "provider_switch",
+        MARKER_CUSTOM => "custom",
+        MARKER_SERVICE_STOP => "service_stop",
+        _ => "unknown",
+    }
+}
+
+fn describe_frame_type(frame: &IngestFrameV1) -> String {
+    match frame.frame_type {
+        FRAME_TYPE_TELEMETRY => "telemetry".to_string(),
+        FRAME_TYPE_FAULT_PULSE => {
+            let det = frame.marker_detail_str();
+            if det.is_empty() {
+                "fault_pulse".to_string()
+            } else {
+                format!("fault_pulse({det})")
+            }
+        }
+        FRAME_TYPE_MARKER => format!("marker({})", marker_code_name(frame.marker_code)),
+        other => format!("type({other})"),
+    }
+}
+
+/// Format a non-negative duration in seconds into concise human-readable text (e.g. `45s`, `8h 20m`).
+pub fn format_duration_human(secs: i64) -> String {
+    if secs <= 0 {
+        return "0s".to_string();
+    }
+    let total = secs as u64;
+    let days = total / 86_400;
+    let hours = (total % 86_400) / 3600;
+    let mins = (total % 3600) / 60;
+    let rem_s = total % 60;
+
+    if days > 0 {
+        format!("{days}d {hours}h {mins}m")
+    } else if hours > 0 {
+        if mins > 0 {
+            format!("{hours}h {mins}m")
+        } else {
+            format!("{hours}h")
+        }
+    } else if mins > 0 {
+        if rem_s > 0 {
+            format!("{mins}m {rem_s}s")
+        } else {
+            format!("{mins}m")
+        }
+    } else {
+        format!("{rem_s}s")
+    }
+}
+
+/// Render human-readable output for `hwbox analyze --ring <PATH> --list-boots`.
+pub fn render_ring_boots_list(report: &RingBootsListReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("Ring Path:   {}\n", report.ring_path));
+    out.push_str(&format!(
+        "Total:       {} valid frames across {} boot(s)\n",
+        report.total_valid_frames,
+        report.boots.len()
+    ));
+    if report.boots.is_empty() {
+        out.push_str("  (no valid frames found)\n");
+        return out;
+    }
+    out.push_str("\nIdx | Boot Hash          | Frames | Start(UTC)           | End(UTC)             | Duration | Tail Type\n");
+    out.push_str("----+--------------------+--------+----------------------+----------------------+----------+-------------------------\n");
+    for (idx, b) in report.boots.iter().enumerate() {
+        let start = b.start_wall_utc.as_deref().unwrap_or("-");
+        let end = b.end_wall_utc.as_deref().unwrap_or("-");
+        let dur = b
+            .duration_s
+            .map(|s| format_duration_human(s as i64))
+            .unwrap_or_else(|| "-".to_string());
+        out.push_str(&format!(
+            "{idx:>3} | {:<18} | {:>6} | {:<20} | {:<20} | {:>8} | {}\n",
+            b.boot_id_hash_hex, b.valid_frames, start, end, dur, b.tail_frame_type
+        ));
+    }
+    out
+}
+
+/// Render a compact fixed-column frame table, printing `-` for any absent metric (never `0`).
+pub fn render_frame_table(frames: &[IngestFrameV1]) -> String {
+    let mut out = String::new();
+    out.push_str(
+        "Seq | Wall(UTC) | PkgW | PsuW | TempC | DimmC | MHz | Vcore(mV) | Busy% | Flags | Type\n",
+    );
+    out.push_str(
+        "----+----------------------+-------+-------+-------+-------+------+-----------+-------+-------+-----------------\n",
+    );
+    for f in frames {
+        let wall = if f.wall_ns > 0 {
+            format_utc_iso8601(f.wall_ns.div_euclid(1_000_000_000))
+        } else {
+            "-".to_string()
+        };
+        let pkg = f
+            .pkg_power_mw_opt()
+            .map(|mw| format!("{:.1}", f64::from(mw) / 1000.0))
+            .unwrap_or_else(|| "-".to_string());
+        let psu = f
+            .psu_input_mw_opt()
+            .map(|mw| format!("{:.1}", f64::from(mw) / 1000.0))
+            .unwrap_or_else(|| "-".to_string());
+        let temp = f
+            .cpu_temp_max_mc_opt()
+            .map(|mc| format!("{:.1}", f64::from(mc) / 1000.0))
+            .unwrap_or_else(|| "-".to_string());
+        let dimm = f
+            .dimm_temp_max_mc_opt()
+            .map(|mc| format!("{:.1}", f64::from(mc) / 1000.0))
+            .unwrap_or_else(|| "-".to_string());
+        let mhz = f
+            .core_mhz_max_opt()
+            .or_else(|| f.core_mhz_avg_opt())
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let vcore = f
+            .vcore_mv_opt()
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let busy = f
+            .cpu_busy_bp_opt()
+            .map(|bp| format!("{:.1}", f64::from(bp) / 100.0))
+            .unwrap_or_else(|| "-".to_string());
+        let flags = match f.throttle_flags_opt() {
+            None => "-".to_string(),
+            Some(0) => "none".to_string(),
+            Some(bits) => format_throttle_flags(bits),
+        };
+        let ftype = describe_frame_type(f);
+        out.push_str(&format!(
+            "{:>3} | {:<20} | {:>5} | {:>5} | {:>5} | {:>5} | {:>4} | {:>9} | {:>5} | {:<5} | {}\n",
+            f.seq, wall, pkg, psu, temp, dimm, mhz, vcore, busy, flags, ftype
+        ));
+    }
+    out
+}
+
+/// Render universal `BlackboxTailSummary` for any priority P0-P4 (shared with `triage.rs`).
+pub fn render_blackbox_tail_summary(out: &mut String, summary: &BlackboxTailSummary) {
+    out.push_str(&format!(
+        "\n=== PRE-DEATH / BLACKBOX TAIL SUMMARY (last {}s) ===\n",
+        summary.window_sec
+    ));
+    out.push_str(&format!(
+        "Frames:          {} in {}s window (matched={}, boot_hash=0x{:016x})\n",
+        summary.window_frames, summary.window_sec, summary.matched_frames, summary.boot_id_hash
+    ));
+    if let Some(ref utc) = summary.tail_wall_utc {
+        out.push_str(&format!("Tail Wall UTC:   {utc}\n"));
+    }
+    if let Some(ref kind) = summary.provider_kind {
+        let st = summary.provider_state.as_deref().unwrap_or("unknown");
+        out.push_str(&format!("Provider:        {kind} (state={st})\n"));
+    }
+    if let Some(w) = summary.pkg_power_w {
+        out.push_str(&format!("Peak Pkg Power:  {w:.2} W\n"));
+    }
+    if let Some(w) = summary.psu_input_w {
+        out.push_str(&format!("Peak PSU Input:  {w:.2} W\n"));
+    }
+    if let Some(t) = summary.cpu_temp_c {
+        out.push_str(&format!("Peak CPU Temp:   {t:.2} C\n"));
+    }
+    if let Some(t) = summary.dimm_temp_c {
+        out.push_str(&format!("Peak DIMM Temp:  {t:.2} C\n"));
+    }
+    if let Some(t) = summary.vrm_temp_c {
+        out.push_str(&format!("Peak VRM Temp:   {t:.2} C\n"));
+    }
+    if let Some(mhz) = summary.core_freq_mhz {
+        out.push_str(&format!("Peak Core Freq:  {mhz} MHz\n"));
+    }
+    if let Some(mv) = summary.min_vcore_mv {
+        out.push_str(&format!("Min Vcore:       {mv} mV\n"));
+    }
+    if let Some(dw) = summary.delta_pkg_power_w {
+        out.push_str(&format!("3s dPkg Power:   {dw:+.2} W\n"));
+    }
+    if let Some(db) = summary.delta_cpu_busy_pct {
+        out.push_str(&format!("3s dCPU Busy:    {db:+.2} %\n"));
+    }
+    if !summary.throttle_reported {
+        out.push_str("Throttle Flags:  0x00000000 (not reported by provider)\n");
+    } else if summary.throttle_flags == 0 {
+        out.push_str("Throttle Flags:  0x00000000 (none)\n");
+    } else {
+        out.push_str(&format!(
+            "Throttle Flags:  0x{:08x} ({})\n",
+            summary.throttle_flags,
+            format_throttle_flags(summary.throttle_flags)
+        ));
+    }
+    if !summary.missing_metrics.is_empty() {
+        out.push_str(&format!(
+            "Missing Metrics: {}\n",
+            summary.missing_metrics.join(", ")
+        ));
+    }
+    if !summary.precursor_soft_errors_5m.is_empty() {
+        out.push_str("Precursors (5m):\n");
+        for item in &summary.precursor_soft_errors_5m {
+            out.push_str(&format!("  - {item}\n"));
+        }
+    }
+}
+
+/// Render `BootContinuity` timeline summary (shared with `triage.rs`).
+pub fn render_boot_continuity(out: &mut String, bc: &BootContinuity) {
+    out.push_str("\n=== BOOT CONTINUITY ===\n");
+    if let Some(ref start) = bc.prev_boot_start_utc {
+        out.push_str(&format!("Prev Boot Start: {start}\n"));
+    }
+    if let Some(ref end) = bc.prev_boot_end_utc {
+        let src = bc.prev_boot_end_source.as_deref().unwrap_or("unknown");
+        out.push_str(&format!("Prev Boot End:   {end} (source={src})\n"));
+    }
+    if let Some(up_s) = bc.prev_boot_uptime_s {
+        out.push_str(&format!(
+            "Prev Runtime:    {} ({up_s}s)\n",
+            format_duration_human(up_s)
+        ));
+    }
+    if let Some(ref curr) = bc.curr_boot_start_utc {
+        out.push_str(&format!("Curr Boot Start: {curr}\n"));
+    }
+    if let Some(down_s) = bc.downtime_s {
+        out.push_str(&format!(
+            "Downtime:        {} ({down_s}s)\n",
+            format_duration_human(down_s)
+        ));
+    }
+    out.push_str(&format!(
+        "Unclean Streak:  {} consecutive unclean boot(s) (examined={})\n",
+        bc.consecutive_unclean_boots, bc.recent_boots_examined
+    ));
 }
 
 fn compute_ring_telemetry_summary(boot_frames: &[IngestFrameV1]) -> Option<SilentResetSummary> {
@@ -291,7 +982,7 @@ pub fn render_ring_report(report: &RingAnalysisReport) -> String {
 
     out.push_str(&format!("Ring Path:   {}\n", report.ring_path));
     out.push_str(&format!(
-        "Frames:      {} valid ({} in latest boot)\n",
+        "Frames:      {} valid ({} in selected boot)\n",
         report.total_valid_frames, report.boot_frames
     ));
     if let Some(hash) = report.boot_id_hash {
@@ -322,6 +1013,9 @@ pub fn render_ring_report(report: &RingAnalysisReport) -> String {
     ));
     out.push_str(&format!("Confidence:  {conf_str}\n"));
     out.push_str(&format!("Summary:     {}\n", report.verdict.summary));
+    if let Some(ref rv) = report.verdict.recovered_via {
+        out.push_str(&format!("Recovered:   {rv}\n"));
+    }
 
     if !report.verdict.primary_evidence_ids.is_empty() {
         out.push_str(&format!(
@@ -336,7 +1030,9 @@ pub fn render_ring_report(report: &RingAnalysisReport) -> String {
         }
     }
 
-    if let Some(ref srs) = report.silent_reset_summary {
+    if let Some(ref bts) = report.blackbox_tail_summary {
+        render_blackbox_tail_summary(&mut out, bts);
+    } else if let Some(ref srs) = report.silent_reset_summary {
         render_silent_reset_summary(&mut out, srs);
     }
 
@@ -399,7 +1095,13 @@ pub fn render_report(report: &IncidentReport) -> String {
     };
 
     out.push_str(&format!("Incident:    {}\n", report.incident_id));
-    out.push_str(&format!("Kind:        {kind_str}\n"));
+    if report.same_boot_force {
+        out.push_str(&format!(
+            "Kind:        {kind_str} (same-boot forced snapshot)\n"
+        ));
+    } else {
+        out.push_str(&format!("Kind:        {kind_str}\n"));
+    }
     out.push_str(&format!(
         "Created:     {} ({})\n",
         format_utc_iso8601(report.created_at_s),
@@ -433,6 +1135,9 @@ pub fn render_report(report: &IncidentReport) -> String {
     ));
     out.push_str(&format!("Confidence:  {conf_str}\n"));
     out.push_str(&format!("Summary:     {}\n", report.verdict.summary));
+    if let Some(ref rv) = report.verdict.recovered_via {
+        out.push_str(&format!("Recovered:   {rv}\n"));
+    }
 
     if !report.verdict.primary_evidence_ids.is_empty() {
         out.push_str(&format!(
@@ -453,18 +1158,25 @@ pub fn render_report(report: &IncidentReport) -> String {
         }
     }
 
+    if let Some(ref bc) = report.boot_continuity {
+        render_boot_continuity(&mut out, bc);
+    }
+
     if report.bmc_clock.bmc_present {
         out.push_str("\n=== BMC CLOCK ===\n");
         out.push_str(&format!(
-            "Valid:       {} (delta_s={:?}, host_s={:?}, bmc_s={:?})\n",
+            "Valid:       {} (delta_s={:?}, host_s={:?}, bmc_s={:?}, dual_clock={})\n",
             report.bmc_clock.bmc_clock_valid,
             report.bmc_clock.delta_s,
             report.bmc_clock.host_sample_s,
-            report.bmc_clock.bmc_sample_s
+            report.bmc_clock.bmc_sample_s,
+            report.bmc_clock.dual_clock_detected
         ));
     }
 
-    if let Some(ref srs) = report.silent_reset_summary {
+    if let Some(ref bts) = report.blackbox_tail_summary {
+        render_blackbox_tail_summary(&mut out, bts);
+    } else if let Some(ref srs) = report.silent_reset_summary {
         render_silent_reset_summary(&mut out, srs);
     }
 
@@ -514,7 +1226,7 @@ pub fn render_report(report: &IncidentReport) -> String {
     out
 }
 
-fn format_throttle_flags(flags: u32) -> String {
+pub(crate) fn format_throttle_flags(flags: u32) -> String {
     if flags == 0 {
         return "none".to_string();
     }
@@ -554,7 +1266,9 @@ mod tests {
     use hwbox_proto::ingest::{
         FRAME_SIZE, MARKER_SHUTDOWN_SIGNAL, PROVIDER_EXEC_JSON, PROVIDER_NATIVE, PROVIDER_STATE_OK,
     };
-    use hwbox_proto::report::{RebootCategory, VerdictPriority};
+    use hwbox_proto::report::{
+        BmcClockInfo, HostSummary, RebootCategory, VerdictPriority, REPORT_SCHEMA_VERSION,
+    };
     use hwbox_proto::udp::hmac_sha256;
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -693,11 +1407,32 @@ mod tests {
             THROTTLE_POWER_LIMIT | THROTTLE_THERMAL
         );
 
-        // Exercise CLI entry points (human + JSON) and prove byte-for-byte immutability
+        // Exercise CLI entry points (human + JSON + multi-boot options) and prove byte-for-byte immutability
         let path_str = ring_path.to_string_lossy().to_string();
         assert_eq!(run(&["--ring".to_string(), path_str.clone()]), 0);
         assert_eq!(
-            run(&["--ring".to_string(), path_str, "--json".to_string()]),
+            run(&["--ring".to_string(), path_str.clone(), "--json".to_string()]),
+            0
+        );
+        assert_eq!(
+            run(&[
+                "--ring".to_string(),
+                path_str.clone(),
+                "--list-boots".to_string(),
+                "--json".to_string()
+            ]),
+            0
+        );
+        assert_eq!(
+            run(&[
+                "--ring".to_string(),
+                path_str.clone(),
+                "--prev-boot".to_string(),
+                "--tail-sec".to_string(),
+                "30".to_string(),
+                "--dump-frames".to_string(),
+                "--json".to_string(),
+            ]),
             0
         );
         let rendered = render_ring_report(&report);
@@ -713,6 +1448,115 @@ mod tests {
         let after_digest = hmac_sha256(b"ring-immutability-check", &after_bytes);
         assert_eq!(before_digest, after_digest);
         assert_eq!(before_bytes, after_bytes);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn analyze_ring_multi_boot_list_prev_boot_hash_tail_sec_and_dump_frames() {
+        let dir = temp_dir("multi-boot");
+        let ring_path = dir.join("blackbox.ring");
+        let mut ring = RingBuffer::open_or_create(&ring_path, FRAME_SIZE * 64).expect("create");
+
+        let boot1 = "aaaa0000-0000-0000-0000-000000000001";
+        let boot2 = "bbbb0000-0000-0000-0000-000000000002";
+        ring.write_frame(&make_tel_frame(
+            boot1,
+            TelSample {
+                seq: 1,
+                mono_s: 10,
+                wall_s: 1_700_000_010,
+                pkg_mw: 210_000,
+                cpu_mc: 65_000,
+                core_mhz: 3900,
+                vcore_mv: 1200,
+                busy_bp: 4500,
+                throttle_flags: 0,
+            },
+        ))
+        .expect("b1 f1");
+        ring.write_frame(&make_tel_frame(
+            boot1,
+            TelSample {
+                seq: 2,
+                mono_s: 25,
+                wall_s: 1_700_000_025,
+                pkg_mw: 360_000,
+                cpu_mc: 84_000,
+                core_mhz: 4700,
+                vcore_mv: 1150,
+                busy_bp: 9000,
+                throttle_flags: 0,
+            },
+        ))
+        .expect("b1 f2");
+
+        // Newer boot2 with a frame missing PSU/DIMM/throttle metrics (must render `-`)
+        let mut partial =
+            IngestFrameV1::new_telemetry(3, boot2, 5_000_000_000, 1_700_001_000_000_000_000);
+        partial.provider_kind = PROVIDER_NATIVE;
+        partial.provider_state = PROVIDER_STATE_OK;
+        partial.set_pkg_power_mw(Some(145_000));
+        ring.write_frame(&partial).expect("b2 f3");
+        drop(ring);
+
+        // --list-boots returns newest-first: [boot2, boot1]
+        let list = list_ring_boots(&ring_path).expect("list boots");
+        assert_eq!(list.total_valid_frames, 3);
+        assert_eq!(list.boots.len(), 2);
+        assert_eq!(list.boots[0].boot_id_hash, boot_id_hash(boot2));
+        assert_eq!(list.boots[1].boot_id_hash, boot_id_hash(boot1));
+        assert_eq!(list.boots[1].duration_s, Some(15));
+        let rendered_list = render_ring_boots_list(&list);
+        assert!(rendered_list.contains(&format!("0x{:016x}", boot_id_hash(boot1))));
+
+        // --prev-boot selects boot1
+        let prev_rep = analyze_ring_file_with_options(
+            &ring_path,
+            &RingAnalyzeOptions {
+                selection: RingBootSelection::PrevBoot,
+                tail_sec: 30,
+                dump_frames: Some(5),
+            },
+        )
+        .expect("prev boot");
+        assert_eq!(prev_rep.boot_id_hash, Some(boot_id_hash(boot1)));
+        assert_eq!(prev_rep.boot_frames, 2);
+        assert_eq!(prev_rep.tail_sec, Some(30));
+        assert_eq!(prev_rep.dumped_frames.as_ref().map(Vec::len), Some(2));
+
+        // --boot-hash selects boot1 by explicit hex (with and without 0x)
+        let hash_hex = format!("0x{:016x}", boot_id_hash(boot1));
+        assert_eq!(parse_boot_hash_hex(&hash_hex).unwrap(), boot_id_hash(boot1));
+        let no_prefix = format!("{:016x}", boot_id_hash(boot1));
+        assert_eq!(
+            parse_boot_hash_hex(&no_prefix).unwrap(),
+            boot_id_hash(boot1)
+        );
+
+        // Optional-value `--dump-frames --json` MUST NOT eat `--json`
+        let parsed = parse_analyze_args(&[
+            "--ring".to_string(),
+            ring_path.to_string_lossy().to_string(),
+            "--dump-frames".to_string(),
+            "--json".to_string(),
+        ])
+        .expect("parse args")
+        .expect("some args");
+        assert_eq!(parsed.dump_frames, Some(DEFAULT_DUMP_FRAMES));
+        assert!(parsed.json_output);
+
+        // Range guards for --tail-sec and --dump-frames
+        assert!(parse_tail_sec("0").is_err());
+        assert!(parse_tail_sec("301").is_err());
+        assert!(parse_dump_frames_count("0").is_err());
+        assert!(parse_dump_frames_count("121").is_err());
+
+        // Frame table renders `-` for missing metrics, never `0`
+        let table = render_frame_table(&[partial]);
+        assert!(table.contains("145.0"));
+        assert!(table.contains("|     - |"));
+        assert!(!table.contains("|   0.0 |"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -792,5 +1636,86 @@ mod tests {
         assert_eq!(p0_srs.min_vcore_mv, Some(1220));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_report_shows_recovered_via_same_boot_force_continuity_and_throttle_semantics() {
+        let report = IncidentReport {
+            schema_version: REPORT_SCHEMA_VERSION,
+            incident_id: "20261203T080000Z-0000-11112222".to_string(),
+            kind: IncidentKind::BootCollect,
+            created_at_s: 1_796_284_800,
+            boot_id: "11112222".to_string(),
+            prev_boot_id: Some("00009999".to_string()),
+            host: HostSummary {
+                hostname: "node-sim-amd".to_string(),
+                kernel: "6.8.0-sim".to_string(),
+                arch: "x86_64".to_string(),
+                lockdown: "none".to_string(),
+                secure_boot: Some(false),
+            },
+            verdict: Verdict {
+                priority: VerdictPriority::P2,
+                category: RebootCategory::HwMceFatal,
+                confidence: Confidence::High,
+                summary: "CPU CATERR followed by remote BMC power cycle".to_string(),
+                primary_evidence_ids: vec!["sel-1".to_string()],
+                secondary_evidence_ids: Vec::new(),
+                conflicts: Vec::new(),
+                recovered_via: Some("remote_bmc_reset".to_string()),
+            },
+            bmc_clock: BmcClockInfo {
+                bmc_present: true,
+                bmc_clock_valid: false,
+                delta_s: None,
+                host_sample_s: Some(1_796_284_800),
+                bmc_sample_s: Some(1_796_284_800),
+                dual_clock_detected: true,
+            },
+            silent_reset_summary: None,
+            blackbox_tail_summary: Some(BlackboxTailSummary {
+                boot_id_hash: 0x1234,
+                matched_frames: 10,
+                window_sec: 10,
+                window_frames: 5,
+                tail_wall_utc: Some("2026-12-03T00:00:00Z".to_string()),
+                tail_mono_ns: Some(10_000_000_000),
+                provider_kind: Some("native".to_string()),
+                provider_state: Some("ok".to_string()),
+                pkg_power_w: Some(280.0),
+                throttle_flags: 0,
+                throttle_reported: false,
+                missing_metrics: vec!["psu_input_w".to_string(), "vcore_mv".to_string()],
+                ..BlackboxTailSummary::default()
+            }),
+            same_boot_force: true,
+            boot_continuity: Some(BootContinuity {
+                prev_boot_start_s: Some(1_796_200_000),
+                prev_boot_start_utc: Some("2026-12-02T00:26:40Z".to_string()),
+                prev_boot_end_s: Some(1_796_254_800),
+                prev_boot_end_utc: Some("2026-12-02T15:40:00Z".to_string()),
+                prev_boot_end_source: Some("blackbox_tail".to_string()),
+                prev_boot_uptime_s: Some(54_800),
+                curr_boot_start_s: Some(1_796_284_800),
+                curr_boot_start_utc: Some("2026-12-03T00:00:00Z".to_string()),
+                downtime_s: Some(30_000),
+                consecutive_unclean_boots: 2,
+                recent_boots_examined: 4,
+            }),
+            raw_snapshots: Vec::new(),
+            baseline_snapshot: None,
+            correlations: Vec::new(),
+            timeline: Vec::new(),
+            events: Vec::new(),
+            collectors_status: Vec::new(),
+        };
+
+        let text = render_report(&report);
+        assert!(text.contains("(same-boot forced snapshot)"));
+        assert!(text.contains("Recovered:   remote_bmc_reset"));
+        assert!(text.contains("8h 20m"));
+        assert!(text.contains("not reported by provider"));
+        assert!(text.contains("Missing Metrics: psu_input_w, vcore_mv"));
+        assert!(text.contains("dual_clock=true"));
     }
 }

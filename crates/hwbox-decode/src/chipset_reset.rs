@@ -11,6 +11,8 @@ pub const CODE_CHIPSET_THERMAL_TRIP: &str = "CHIPSET_THERMAL_TRIP";
 pub const CODE_CHIPSET_PWR_FLR: &str = "CHIPSET_PWR_FLR";
 pub const CODE_CHIPSET_PWR_GOOD_FAIL: &str = "CHIPSET_PWR_GOOD_FAIL";
 pub const CODE_CHIPSET_AMD_SYNC_FLOOD: &str = "CHIPSET_AMD_SYNC_FLOOD";
+pub const CODE_CHIPSET_AMD_TRIPLE_FAULT: &str = "CHIPSET_AMD_TRIPLE_FAULT";
+pub const CODE_CHIPSET_AMD_S5_RESET_INFO: &str = "CHIPSET_AMD_S5_RESET_INFO";
 pub const CODE_CHIPSET_WATCHDOG_RESET: &str = "CHIPSET_WATCHDOG_RESET";
 pub const CODE_CHIPSET_GRACEFUL_SHUTDOWN: &str = "CHIPSET_GRACEFUL_SHUTDOWN";
 
@@ -33,7 +35,8 @@ pub struct IntelGenPmconDecoded {
     pub flags: Vec<String>,
 }
 
-/// Decoded AMD FCH `PMxC0 S5_RESET_STATUS` bitfields.
+/// Decoded AMD FCH `PMxC0 S5_RESET_STATUS` bitfields calibrated to Linux
+/// `arch/x86/kernel/cpu/amd.c` (`s5_reset_status`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AmdFchS5ResetDecoded {
     pub raw: u32,
@@ -49,6 +52,7 @@ pub struct AmdFchS5ResetDecoded {
     pub mp1_wdt: bool,
     pub pwr_good_fail: bool,
     pub int_thermal_trip: bool,
+    pub triple_fault: bool,
     pub flags: Vec<String>,
 }
 
@@ -104,35 +108,55 @@ pub fn decode_intel_gen_pmcon(gen_pmcon_a: u32, gen_pmcon_b: u32) -> IntelGenPmc
     }
 }
 
-/// Decode AMD FCH `PMxC0 S5_RESET_STATUS` register bitfields.
+/// Decode AMD FCH `PMxC0 S5_RESET_STATUS` register bitfields calibrated to Linux
+/// `arch/x86/kernel/cpu/amd.c`:
+/// - Bit 0 (`0x0000_0001`): `BP_THERMTRIP_L` (`thermal_trip`)
+/// - Bit 1 (`0x0000_0002`): `BP_PWRBTN_L` (`power_btn`)
+/// - Bit 2 (`0x0000_0004`): `SHUTDOWN_MSG` (`shutdown`)
+/// - Bit 4 (`0x0000_0010`): `USER_RESET` (`user_reset`)
+/// - Bit 9 (`0x0000_0200`): `INT_THERMTRIP` (`int_thermal_trip`)
+/// - Bit 16 (`0x0001_0000`): `BP_SYSRESET_L` (`pin_rst`)
+/// - Bit 20 (`0x0010_0000`): `SW_CF9` (non-fault software CF9 flag)
+/// - Bit 21 (`0x0020_0000`): `ACPI_PWR_STATE` (non-fault ACPI state flag)
+/// - Bit 22 (`0x0040_0000`): `SOFTWARE_RST` (`software_rst`)
+/// - Bit 23 (`0x0080_0000`): `TRIPLE_FAULT` (`triple_fault`)
+/// - Bit 24 (`0x0100_0000`): `PWR_GOOD_FAIL` (`pwr_good_fail`)
+/// - Bit 27 (`0x0800_0000`): `SYNC_FLOOD` (`sync_flood`)
+/// - Bit 29 (`0x2000_0000`): `WATCHDOG_RST` (`watchdog_rst`)
 pub fn decode_amd_fch_s5_reset_status(raw: u32) -> AmdFchS5ResetDecoded {
-    let thermal_trip = (raw & (1 << 2)) != 0;
+    let thermal_trip = (raw & (1 << 0)) != 0;
+    let power_btn = (raw & (1 << 1)) != 0;
+    let shutdown = (raw & (1 << 2)) != 0;
     let user_reset = (raw & (1 << 4)) != 0;
-    let fail_boot_rst = (raw & (1 << 9)) != 0;
+    let int_thermal_trip = (raw & (1 << 9)) != 0;
     let pin_rst = (raw & (1 << 16)) != 0;
-    let power_btn = (raw & (1 << 17)) != 0;
-    let shutdown = (raw & (1 << 18)) != 0;
-    let watchdog_rst = (raw & (1 << 21)) != 0;
+    let sw_cf9 = (raw & (1 << 20)) != 0;
+    let acpi_pwr_state = (raw & (1 << 21)) != 0;
     let software_rst = (raw & (1 << 22)) != 0;
-    let sync_flood = (raw & (1 << 24)) != 0;
-    let mp1_wdt = (raw & (1 << 25)) != 0;
-    let pwr_good_fail = (raw & (1 << 27)) != 0;
-    let int_thermal_trip = (raw & (1 << 29)) != 0;
+    let triple_fault = (raw & (1 << 23)) != 0;
+    let pwr_good_fail = (raw & (1 << 24)) != 0;
+    let sync_flood = (raw & (1 << 27)) != 0;
+    let watchdog_rst = (raw & (1 << 29)) != 0;
+
+    // Retained fields for ABI compatibility; not aliased onto non-fault ACPI/SW bits.
+    let fail_boot_rst = false;
+    let mp1_wdt = false;
 
     let mut flags = Vec::new();
     for (active, name) in [
         (thermal_trip, "THERMAL_TRIP"),
-        (user_reset, "USER_RESET"),
-        (fail_boot_rst, "FAIL_BOOT_RST"),
-        (pin_rst, "PIN_RST"),
         (power_btn, "POWER_BTN"),
         (shutdown, "SHUTDOWN"),
-        (watchdog_rst, "WATCHDOG_RST"),
-        (software_rst, "SOFTWARE_RST"),
-        (sync_flood, "SYNC_FLOOD"),
-        (mp1_wdt, "MP1_WDT"),
-        (pwr_good_fail, "PWR_GOOD_FAIL"),
+        (user_reset, "USER_RESET"),
         (int_thermal_trip, "INT_THERMAL_TRIP"),
+        (pin_rst, "PIN_RST"),
+        (sw_cf9, "SW_CF9"),
+        (acpi_pwr_state, "ACPI_PWR_STATE"),
+        (software_rst, "SOFTWARE_RST"),
+        (triple_fault, "TRIPLE_FAULT"),
+        (pwr_good_fail, "PWR_GOOD_FAIL"),
+        (sync_flood, "SYNC_FLOOD"),
+        (watchdog_rst, "WATCHDOG_RST"),
     ] {
         if active {
             flags.push(name.to_string());
@@ -153,19 +177,27 @@ pub fn decode_amd_fch_s5_reset_status(raw: u32) -> AmdFchS5ResetDecoded {
         mp1_wdt,
         pwr_good_fail,
         int_thermal_trip,
+        triple_fault,
         flags,
     }
 }
 
-/// Extract an AMD FCH `S5_RESET_STATUS` value from kernel/journal log lines.
+/// Extract an AMD FCH `S5_RESET_STATUS` value from kernel/journal log lines (pure Rust, 0 regex).
 ///
-/// Parses explicit `S5_RESET_STATUS=0x...` or `PMxC0=0x...` hex values first; falls back to
-/// `1 << 24` (`SYNC_FLOOD`) if an explicit `SyncFlood` line appears without a hex value.
+/// Recognizes:
+/// - `x86/amd: Previous system reset reason [0x00300800]: ...`
+/// - `Previous system reset reason: 0x...`
+/// - `S5_RESET_STATUS=0x...` / `S5_RESET_STATUS: 0x...`
+/// - `PMxC0=0x...` / `PMxC0: 0x...`
+///
+/// Falls back to `1 << 27` (`0x0800_0000`, `SYNC_FLOOD`) if an explicit `SyncFlood` line appears
+/// without a hex register value.
 pub fn extract_amd_s5_reset_status_from_logs(lines: &[String]) -> Option<(u32, String)> {
     let mut sync_flood_line: Option<String> = None;
 
     for line in lines {
-        if let Some(val) = extract_hex_after_keyword(line, "s5_reset_status")
+        if let Some(val) = extract_hex_after_keyword(line, "previous system reset reason")
+            .or_else(|| extract_hex_after_keyword(line, "s5_reset_status"))
             .or_else(|| extract_hex_after_keyword(line, "pmxc0"))
         {
             if val != u32::MAX {
@@ -183,14 +215,14 @@ pub fn extract_amd_s5_reset_status_from_logs(lines: &[String]) -> Option<(u32, S
         }
     }
 
-    sync_flood_line.map(|matched| (1u32 << 24, matched))
+    sync_flood_line.map(|matched| (1u32 << 27, matched))
 }
 
 fn extract_hex_after_keyword(line: &str, keyword_lower: &str) -> Option<u32> {
     let lower = line.to_ascii_lowercase();
     let idx = lower.find(keyword_lower)?;
-    let rest = &line[idx + keyword_lower.len()..];
-    let trimmed = rest.trim_start_matches([' ', '\t', '=', ':']);
+    let rest = line.get(idx + keyword_lower.len()..)?;
+    let trimmed = rest.trim_start_matches([' ', '\t', '=', ':', '[', '(']);
     let token: String = trimmed
         .chars()
         .take_while(|c| c.is_ascii_hexdigit() || *c == 'x' || *c == 'X')
@@ -370,6 +402,31 @@ pub fn amd_chipset_reset_to_fault_events(
     wdt_bootstatus: Option<u32>,
     source: &str,
 ) -> Vec<FaultEvent> {
+    amd_chipset_reset_to_fault_events_with_raw(
+        bdf,
+        vendor_id,
+        device_id,
+        decoded,
+        wdt_identity,
+        wdt_bootstatus,
+        source,
+        None,
+    )
+}
+
+/// Convert decoded AMD FCH `S5_RESET_STATUS`, optional `sp5100_tco` watchdog bootstatus, and
+/// optional raw kernel/journal source line into canonical `FaultEvent` records.
+#[allow(clippy::too_many_arguments)]
+pub fn amd_chipset_reset_to_fault_events_with_raw(
+    bdf: &str,
+    vendor_id: u16,
+    device_id: u16,
+    decoded: Option<&AmdFchS5ResetDecoded>,
+    wdt_identity: Option<&str>,
+    wdt_bootstatus: Option<u32>,
+    source: &str,
+    raw_line: Option<&str>,
+) -> Vec<FaultEvent> {
     let norm_bdf = normalize_bdf(bdf);
     let slug = bdf_slug(&norm_bdf);
     let clean_source = sanitize_control_chars(source.trim());
@@ -381,6 +438,7 @@ pub fn amd_chipset_reset_to_fault_events(
 
     let raw_hex = decoded.map(|d| format!("0x{:08x}", d.raw));
     let flags: Vec<String> = decoded.map(|d| d.flags.clone()).unwrap_or_default();
+    let clean_raw_line = raw_line.map(|s| sanitize_control_chars(s.trim()));
 
     let base_details = json!({
         "source": if clean_source.is_empty() { "chipset_reset" } else { clean_source.as_str() },
@@ -388,7 +446,9 @@ pub fn amd_chipset_reset_to_fault_events(
         "bdf": norm_bdf,
         "vendor_id": format!("0x{vendor_id:04x}"),
         "device_id": format!("0x{device_id:04x}"),
+        "status_reg_hex": raw_hex,
         "amd_s5_reset_status": raw_hex,
+        "raw_line": clean_raw_line,
         "flags": flags,
         "watchdog_identity": wdt_identity.map(sanitize_control_chars),
         "watchdog_bootstatus": wdt_bootstatus,
@@ -399,6 +459,7 @@ pub fn amd_chipset_reset_to_fault_events(
     let has_thermal = decoded.is_some_and(|d| d.thermal_trip || d.int_thermal_trip);
     let has_pwr_good_fail = decoded.is_some_and(|d| d.pwr_good_fail);
     let has_sync_flood = decoded.is_some_and(|d| d.sync_flood);
+    let has_triple_fault = decoded.is_some_and(|d| d.triple_fault);
     let has_wdt_bit = decoded.is_some_and(|d| d.watchdog_rst || d.mp1_wdt);
     let has_tco_wdt = is_tco_watchdog_cardreset(wdt_identity, wdt_bootstatus);
     let has_other_fault = decoded.is_some_and(|d| d.fail_boot_rst);
@@ -451,6 +512,22 @@ pub fn amd_chipset_reset_to_fault_events(
         events.push(ev);
     }
 
+    if has_triple_fault {
+        let raw = decoded.map_or(0, |d| d.raw);
+        let mut ev = FaultEvent::new(
+            format!("chipset-amd-triplefault-{slug}"),
+            Subsystem::ChipsetReset,
+            Severity::Fatal,
+            CODE_CHIPSET_AMD_TRIPLE_FAULT,
+            format!(
+                "AMD FCH {norm_bdf} ({vendor_id:04x}:{device_id:04x}) reported TRIPLE_FAULT (S5_RESET_STATUS=0x{raw:08x})"
+            ),
+        );
+        ev.correlation_keys = corr_keys.clone();
+        ev.details = base_details.clone();
+        events.push(ev);
+    }
+
     if has_wdt_bit || has_tco_wdt {
         let mut ev = FaultEvent::new(
             format!("chipset-amd-wdt-{slug}"),
@@ -477,24 +554,48 @@ pub fn amd_chipset_reset_to_fault_events(
     let any_fault = has_thermal
         || has_pwr_good_fail
         || has_sync_flood
+        || has_triple_fault
         || has_wdt_bit
         || has_tco_wdt
         || has_other_fault;
 
-    if !any_fault && decoded.is_some_and(|d| d.shutdown || d.power_btn) {
-        let raw = decoded.map_or(0, |d| d.raw);
-        let mut ev = FaultEvent::new(
-            format!("chipset-amd-shutdown-{slug}"),
-            Subsystem::ChipsetReset,
-            Severity::Info,
-            CODE_CHIPSET_GRACEFUL_SHUTDOWN,
-            format!(
-                "AMD FCH {norm_bdf} ({vendor_id:04x}:{device_id:04x}) recorded clean shutdown/power-button bit (S5_RESET_STATUS=0x{raw:08x})"
-            ),
-        );
-        ev.correlation_keys = corr_keys;
-        ev.details = base_details;
-        events.push(ev);
+    if !any_fault {
+        if let Some(d) = decoded {
+            if d.shutdown || d.power_btn {
+                let raw = d.raw;
+                let mut ev = FaultEvent::new(
+                    format!("chipset-amd-shutdown-{slug}"),
+                    Subsystem::ChipsetReset,
+                    Severity::Info,
+                    CODE_CHIPSET_GRACEFUL_SHUTDOWN,
+                    format!(
+                        "AMD FCH {norm_bdf} ({vendor_id:04x}:{device_id:04x}) recorded clean shutdown/power-button bit (S5_RESET_STATUS=0x{raw:08x})"
+                    ),
+                );
+                ev.correlation_keys = corr_keys;
+                ev.details = base_details;
+                events.push(ev);
+            } else if d.raw != 0 {
+                let raw = d.raw;
+                let flag_list = if d.flags.is_empty() {
+                    "none".to_string()
+                } else {
+                    d.flags.join(",")
+                };
+                let mut ev = FaultEvent::new(
+                    format!("chipset-amd-s5-info-{slug}"),
+                    Subsystem::ChipsetReset,
+                    Severity::Info,
+                    CODE_CHIPSET_AMD_S5_RESET_INFO,
+                    format!(
+                        "AMD FCH {norm_bdf} ({vendor_id:04x}:{device_id:04x}) S5_RESET_STATUS=0x{raw:08x} non-fault bits ({flag_list})"
+                    ),
+                );
+                ev.correlation_keys = corr_keys;
+                ev.details = base_details;
+                events.push(ev);
+            }
+        }
     }
 
     events
@@ -607,14 +708,17 @@ mod tests {
 
     #[test]
     fn decode_amd_fch_s5_reset_status_all_bits_and_graceful_vs_fault_rules() {
+        // Linux arch/x86/kernel/cpu/amd.c calibrated bits:
+        // Bit 0 thermal_trip, Bit 2 shutdown, Bit 9 int_thermal_trip, Bit 23 triple_fault,
+        // Bit 24 pwr_good_fail, Bit 27 sync_flood, Bit 29 watchdog_rst.
         let fault_raw =
-            (1 << 2) | (1 << 18) | (1 << 21) | (1 << 24) | (1 << 25) | (1 << 27) | (1 << 29);
+            (1 << 0) | (1 << 2) | (1 << 9) | (1 << 23) | (1 << 24) | (1 << 27) | (1 << 29);
         let dec = decode_amd_fch_s5_reset_status(fault_raw);
         assert!(dec.thermal_trip);
         assert!(dec.int_thermal_trip);
+        assert!(dec.triple_fault);
         assert!(dec.sync_flood);
         assert!(dec.watchdog_rst);
-        assert!(dec.mp1_wdt);
         assert!(dec.pwr_good_fail);
         assert!(dec.shutdown);
 
@@ -626,17 +730,47 @@ mod tests {
             Some(&dec),
             None,
             None,
-            "amd_sysfs",
+            "boot0_kmsg",
         );
         let codes: Vec<&str> = evs.iter().map(|e| e.code.as_str()).collect();
         assert!(codes.contains(&CODE_CHIPSET_THERMAL_TRIP));
         assert!(codes.contains(&CODE_CHIPSET_PWR_GOOD_FAIL));
         assert!(codes.contains(&CODE_CHIPSET_AMD_SYNC_FLOOD));
+        assert!(codes.contains(&CODE_CHIPSET_AMD_TRIPLE_FAULT));
         assert!(codes.contains(&CODE_CHIPSET_WATCHDOG_RESET));
         assert!(!codes.contains(&CODE_CHIPSET_GRACEFUL_SHUTDOWN));
+        assert!(!codes.contains(&CODE_CHIPSET_AMD_S5_RESET_INFO));
 
-        // Clean shutdown/power_btn with zero fault bits -> Info CHIPSET_GRACEFUL_SHUTDOWN
-        let clean = decode_amd_fch_s5_reset_status((1 << 17) | (1 << 18));
+        // Non-fault register 0x00300800 (Bit 21 ACPI_PWR_STATE, Bit 20 SW_CF9, Bit 11)
+        // MUST NOT set watchdog_rst/shutdown/power_btn and emits only Info CHIPSET_AMD_S5_RESET_INFO.
+        let info_dec = decode_amd_fch_s5_reset_status(0x0030_0800);
+        assert!(!info_dec.watchdog_rst);
+        assert!(!info_dec.shutdown);
+        assert!(!info_dec.power_btn);
+        assert!(!info_dec.thermal_trip);
+        assert!(!info_dec.sync_flood);
+        assert!(!info_dec.triple_fault);
+        let info_evs = amd_chipset_reset_to_fault_events_with_raw(
+            "0000:00:14.0",
+            0x1022,
+            0x790B,
+            Some(&info_dec),
+            None,
+            None,
+            "boot0_kmsg",
+            Some("x86/amd: Previous system reset reason [0x00300800]: ..."),
+        );
+        assert_eq!(info_evs.len(), 1);
+        assert_eq!(info_evs[0].code, CODE_CHIPSET_AMD_S5_RESET_INFO);
+        assert_eq!(info_evs[0].severity, Severity::Info);
+        assert_eq!(info_evs[0].details["status_reg_hex"], "0x00300800");
+        assert!(info_evs[0].details["raw_line"]
+            .as_str()
+            .unwrap()
+            .contains("0x00300800"));
+
+        // Clean shutdown/power_btn (Bit 1 + Bit 2) with zero fault bits -> Info CHIPSET_GRACEFUL_SHUTDOWN
+        let clean = decode_amd_fch_s5_reset_status((1 << 1) | (1 << 2));
         let clean_evs = amd_chipset_reset_to_fault_events(
             "0000:00:14.3",
             0x1022,
@@ -667,13 +801,26 @@ mod tests {
     }
 
     #[test]
-    fn extract_amd_s5_reset_status_from_logs_handles_s5_pmxc0_and_syncflood() {
+    fn extract_amd_s5_reset_status_from_logs_handles_previous_reset_s5_pmxc0_and_syncflood() {
+        let lines_prev = vec![
+            "Booting Linux on node-sim-amd".to_string(),
+            "[    0.214560] x86/amd: Previous system reset reason [0x00300800]: software/ACPI state"
+                .to_string(),
+        ];
+        let (val_prev, matched_prev) = extract_amd_s5_reset_status_from_logs(&lines_prev).unwrap();
+        assert_eq!(val_prev, 0x0030_0800);
+        assert!(matched_prev.contains("Previous system reset reason"));
+
+        let lines_prev_colon = vec!["kernel: Previous system reset reason: 0x08000000".to_string()];
+        let (val_pc, _) = extract_amd_s5_reset_status_from_logs(&lines_prev_colon).unwrap();
+        assert_eq!(val_pc, 0x0800_0000);
+
         let lines_s5 = vec![
             "Booting Linux on node-sim-01".to_string(),
-            "amd_fch: S5_RESET_STATUS=0x01000004 detected".to_string(),
+            "amd_fch: S5_RESET_STATUS=0x08000001 detected".to_string(),
         ];
         let (val, matched) = extract_amd_s5_reset_status_from_logs(&lines_s5).unwrap();
-        assert_eq!(val, 0x0100_0004);
+        assert_eq!(val, 0x0800_0001);
         assert!(matched.contains("S5_RESET_STATUS"));
 
         let lines_pm = vec!["fch: PMxC0=0x08000000".to_string()];
@@ -683,7 +830,7 @@ mod tests {
         let lines_sf =
             vec!["kernel: [Hardware Error] AMD FCH SyncFlood reset detected".to_string()];
         let (val_sf, _) = extract_amd_s5_reset_status_from_logs(&lines_sf).unwrap();
-        assert_eq!(val_sf, 1 << 24);
+        assert_eq!(val_sf, 1 << 27);
 
         assert!(extract_amd_s5_reset_status_from_logs(&["normal boot".to_string()]).is_none());
     }

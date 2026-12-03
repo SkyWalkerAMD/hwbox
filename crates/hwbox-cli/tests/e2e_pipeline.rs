@@ -14,9 +14,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use flate2::read::{GzDecoder, ZlibDecoder};
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
+use hwbox_decode::classifier::{classify_incident, ClassificationInput};
 use hwbox_decode::cper::{
     GUID_IA32_X64_CACHE_CHECK, GUID_IA32_X64_PROC, GUID_PCIE_ERROR, GUID_PLATFORM_MEMORY,
 };
+use hwbox_decode::ipmi::{
+    calibrate_bmc_clock, decode_sel_record, ipmi_to_fault_events_with_clock_check, ChassisStatus,
+    RestartCause,
+};
+use hwbox_decode::timeline::build_timeline;
 use hwbox_decode::wtmp::{UTMP_RECORD_SIZE, UT_BOOT_TIME, UT_RUN_LVL};
 use hwbox_os::fs_atomic::write_file_atomic;
 use hwbox_proto::hash::sha256_hex;
@@ -29,6 +35,7 @@ use hwbox_proto::ingest::{
     PROVIDER_EXEC_JSON, PROVIDER_NATIVE, PROVIDER_STATE_FALLBACK, PROVIDER_STATE_OK,
     PROVIDER_TURBOSTAT, THROTTLE_PROCHOT, THROTTLE_PSU_REDUNDANCY_LOST, THROTTLE_THERMAL,
 };
+use hwbox_proto::report::{IncidentKind, RebootCategory, VerdictPriority};
 use hwbox_proto::udp::{
     compute_packet_hmac, HwboxUdpPacketV1, UDP_OFF_HMAC_SHA256, UDP_OFF_HOSTNAME,
     UDP_OFF_HOSTNAME_LEN,
@@ -4380,7 +4387,7 @@ fn e2e_25_chipset_reset_intel_pch_amd_fch_and_non_whitelist_e2e() {
         env.write_sysfs("sys/bus/pci/devices/0000_00_14.0/class", b"0x0c0500\n");
         env.write_sysfs(
             "var/log/journal_prev.log",
-            b"kernel: amd_fch: S5_RESET_STATUS=0x01000000\n",
+            b"kernel: amd_fch: S5_RESET_STATUS=0x08000000\n",
         );
 
         env.run_collect();
@@ -4394,7 +4401,7 @@ fn e2e_25_chipset_reset_intel_pch_amd_fch_and_non_whitelist_e2e() {
         );
     }
 
-    // (c) AMD FCH (S5_RESET_STATUS=0x00000004 thermal_trip via fixture)
+    // (c) AMD FCH (S5_RESET_STATUS=0x00000001 thermal_trip bit 0 via fixture)
     //     -> P1 + thermal_trip + CHIPSET_THERMAL_TRIP.
     {
         let env = TestEnv::new("25c-v020-amd-fch-thermtrip");
@@ -4411,7 +4418,7 @@ fn e2e_25_chipset_reset_intel_pch_amd_fch_and_non_whitelist_e2e() {
         env.write_sysfs("sys/bus/pci/devices/0000_00_14.0/vendor", b"0x1022\n");
         env.write_sysfs("sys/bus/pci/devices/0000_00_14.0/device", b"0x790b\n");
         env.write_sysfs("sys/bus/pci/devices/0000_00_14.0/class", b"0x0c0500\n");
-        env.write_sysfs("hwbox_fixture/chipset/amd_s5_reset_status", b"0x00000004\n");
+        env.write_sysfs("hwbox_fixture/chipset/amd_s5_reset_status", b"0x00000001\n");
 
         env.run_collect();
         let (_inc_dir, report) = env.load_latest_report();
@@ -4424,7 +4431,7 @@ fn e2e_25_chipset_reset_intel_pch_amd_fch_and_non_whitelist_e2e() {
         );
     }
 
-    // (d) AMD FCH (S5_RESET_STATUS=0x00200000 watchdog_rst via fixture)
+    // (d) AMD FCH (S5_RESET_STATUS=0x20000000 watchdog_rst bit 29 via fixture)
     //     -> P3 + watchdog_timeout + CHIPSET_WATCHDOG_RESET.
     {
         let env = TestEnv::new("25d-v020-amd-fch-watchdog");
@@ -4441,7 +4448,7 @@ fn e2e_25_chipset_reset_intel_pch_amd_fch_and_non_whitelist_e2e() {
         env.write_sysfs("sys/bus/pci/devices/0000_00_14.0/vendor", b"0x1022\n");
         env.write_sysfs("sys/bus/pci/devices/0000_00_14.0/device", b"0x790b\n");
         env.write_sysfs("sys/bus/pci/devices/0000_00_14.0/class", b"0x0c0500\n");
-        env.write_sysfs("hwbox_fixture/chipset/amd_s5_reset_status", b"0x00200000\n");
+        env.write_sysfs("hwbox_fixture/chipset/amd_s5_reset_status", b"0x20000000\n");
 
         env.run_collect();
         let (_inc_dir, report) = env.load_latest_report();
@@ -5282,6 +5289,1545 @@ fn e2e_29_intel_w790_espi_skip_c620_c610_and_func_guard() {
         assert!(
             events.is_empty(),
             "misplaced PMC ID on {bdf} must emit ZERO fault events: {events:?}"
+        );
+    }
+}
+
+fn decode_hex_16(hex: &str) -> [u8; 16] {
+    assert_eq!(hex.len(), 32, "expected 32 hex chars for 16B SEL record");
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).expect("valid hex byte");
+    }
+    out
+}
+
+#[test]
+fn e2e_30_journal_non_pid1_rejected() {
+    let env = TestEnv::new("30-v032-journal-non-pid1");
+    let prev_boot = "b3000000-0000-0000-0000-000000000001";
+    let curr_boot = "b3000000-0000-0000-0000-000000000002";
+    env.write_base_host(curr_boot, "node-sim-amd");
+    fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+        .expect("write last_boot_id");
+
+    // User-session systemd[3444] shutdown line MUST NOT be treated as host PID 1 shutdown.
+    env.write_sysfs(
+        "var/log/journal_prev.log",
+        b"1700300010.000000 node-sim-amd systemd[3444]: Reached target Shutdown.\n\
+          1700300025.000000 node-sim-amd kernel: normal workload running\n",
+    );
+
+    // Unclean wtmp: two consecutive UT_BOOT_TIME records with NO shutdown record between them.
+    let mut wtmp = Vec::with_capacity(UTMP_RECORD_SIZE * 2);
+    wtmp.extend_from_slice(&make_utmp_record(
+        UT_BOOT_TIME,
+        0,
+        "~",
+        "reboot",
+        "6.8.0-sim",
+        1_700_299_000,
+    ));
+    wtmp.extend_from_slice(&make_utmp_record(
+        UT_BOOT_TIME,
+        0,
+        "~",
+        "reboot",
+        "6.8.0-sim",
+        1_700_300_120,
+    ));
+    env.write_sysfs("var/log/wtmp", &wtmp);
+
+    // 10s of prev_boot blackbox frames (11 frames at 1s cadence).
+    let base_wall = 1_700_300_020_i64;
+    let mut frames = Vec::new();
+    for i in 0..=10u64 {
+        let mut f = IngestFrameV1::new_telemetry(
+            1 + i,
+            prev_boot,
+            (100 + i) * 1_000_000_000,
+            (base_wall + i as i64) * 1_000_000_000,
+        );
+        f.provider_kind = PROVIDER_EXEC_JSON;
+        f.provider_state = PROVIDER_STATE_OK;
+        f.set_pkg_power_mw(Some(290_000));
+        f.set_cpu_temp_max_mc(Some(77_500));
+        f.set_tjmax_mc(Some(100_000));
+        f.set_vcore_mv(Some(1_210));
+        f.set_cpu_busy_bp(Some(8_500));
+        frames.push(f);
+    }
+    env.write_ring(&frames, 32);
+
+    env.run_collect();
+    let (_inc_dir, report) = env.load_latest_report();
+    assert_eq!(report["verdict"]["priority"], "P4");
+    assert_eq!(report["verdict"]["category"], "silent_hard_reset");
+
+    let events = report["events"].as_array().expect("events array");
+    assert!(
+        !events.iter().any(|e| e["code"] == "OS_JOURNAL_SHUTDOWN"),
+        "non-PID1 systemd[3444] must emit 0 OS_JOURNAL_SHUTDOWN events: {events:?}"
+    );
+
+    let tail = &report["blackbox_tail_summary"];
+    assert!(
+        tail.is_object(),
+        "expected complete blackbox_tail_summary: {report}"
+    );
+    assert_eq!(tail["window_frames"], 11);
+    assert_eq!(tail["matched_frames"], 11);
+    assert!((tail["pkg_power_w"].as_f64().unwrap() - 290.0).abs() < 1e-3);
+    assert!((tail["cpu_temp_c"].as_f64().unwrap() - 77.5).abs() < 1e-3);
+    assert_eq!(tail["min_vcore_mv"], 1210);
+}
+
+#[test]
+fn e2e_31_journal_stale_pid1_superseded() {
+    let env = TestEnv::new("31-v032-journal-stale-pid1");
+    let prev_boot = "b3100000-0000-0000-0000-000000000001";
+    let curr_boot = "b3100000-0000-0000-0000-000000000002";
+    env.write_base_host(curr_boot, "node-sim-amd");
+    fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+        .expect("write last_boot_id");
+
+    // PID 1 shutdown line at T=1000 (1_700_001_000), while same-boot blackbox frames
+    // continue 39,000 seconds later up to T=40000 (1_700_040_000).
+    env.write_sysfs(
+        "var/log/journal_prev.log",
+        b"1700001000.000000 node-sim-amd systemd[1]: Reached target Shutdown.\n",
+    );
+
+    let mut frames = Vec::new();
+    for i in 0..10u64 {
+        let wall_s = 1_700_039_991_i64 + i as i64;
+        let mut f = IngestFrameV1::new_telemetry(
+            1 + i,
+            prev_boot,
+            (39_991 + i) * 1_000_000_000,
+            wall_s * 1_000_000_000,
+        );
+        f.set_pkg_power_mw(Some(260_000));
+        f.set_cpu_temp_max_mc(Some(72_000));
+        frames.push(f);
+    }
+    env.write_ring(&frames, 32);
+
+    env.run_collect();
+    let (_inc_dir, report) = env.load_latest_report();
+    assert_ne!(
+        report["verdict"]["priority"], "P0",
+        "stale PID 1 shutdown superseded by 39000s of blackbox frames must NOT verdict P0"
+    );
+    assert_eq!(report["verdict"]["priority"], "P4");
+    assert_eq!(report["verdict"]["category"], "silent_hard_reset");
+
+    let conflicts: Vec<&str> = report["verdict"]["conflicts"]
+        .as_array()
+        .expect("conflicts array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        conflicts.contains(&"stale_journal_shutdown_superseded_by_subsequent_activity"),
+        "expected stale_journal_shutdown_superseded_by_subsequent_activity conflict, got: {conflicts:?}"
+    );
+}
+
+#[test]
+fn e2e_32_amd_fch_boot0_kmsg_and_fallback() {
+    let setup_amd_fch = |env: &TestEnv, prev_boot: &str, curr_boot: &str| {
+        env.write_base_host(curr_boot, "node-sim-amd");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+        env.write_sysfs(
+            "sys/kernel/security/lockdown",
+            b"[none] integrity confidentiality\n",
+        );
+        env.write_sysfs("sys/bus/pci/devices/0000_00_14.0/vendor", b"0x1022\n");
+        env.write_sysfs("sys/bus/pci/devices/0000_00_14.0/device", b"0x790b\n");
+        env.write_sysfs("sys/bus/pci/devices/0000_00_14.0/class", b"0x0c0500\n");
+    };
+
+    // (A) boot 0 kmsg with [0x00300800] (ACPI power state transition) -> chipset_reset Ok,
+    //     Info CHIPSET_AMD_S5_RESET_INFO, NEVER overrides P4 to P0 or watchdog.
+    {
+        let env = TestEnv::new("32a-v032-amd-boot0-kmsg");
+        setup_amd_fch(
+            &env,
+            "b3200000-0000-0000-0000-000000000001",
+            "b3200000-0000-0000-0000-000000000002",
+        );
+        env.write_sysfs(
+            "hwbox_fixture/kmsg_boot0.log",
+            b"6,120,250000,-;x86/amd: Previous system reset reason [0x00300800]: ACPI power state transition occurred\n",
+        );
+
+        env.run_collect();
+        let (_inc_dir, report) = env.load_latest_report();
+        assert_eq!(report["verdict"]["priority"], "P4");
+        assert_eq!(report["verdict"]["category"], "silent_hard_reset");
+
+        let cs = report["collectors_status"]
+            .as_array()
+            .expect("collectors_status")
+            .iter()
+            .find(|c| c["name"] == "chipset_reset")
+            .expect("chipset_reset status");
+        assert_eq!(cs["status"], "ok");
+        assert!(
+            cs["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("boot0_kmsg"),
+            "expected boot0_kmsg source in chipset_reset detail: {cs}"
+        );
+
+        let events = report["events"].as_array().expect("events");
+        let info_ev = events
+            .iter()
+            .find(|e| e["code"] == "CHIPSET_AMD_S5_RESET_INFO")
+            .expect("expected CHIPSET_AMD_S5_RESET_INFO");
+        assert_eq!(info_ev["severity"], "info");
+        assert!(
+            !events.iter().any(|e| e["code"] == "CHIPSET_WATCHDOG_RESET"
+                || e["code"] == "CHIPSET_GRACEFUL_SHUTDOWN"),
+            "0x00300800 must not emit watchdog or graceful shutdown fault: {events:?}"
+        );
+    }
+
+    // (B) /dev/kmsg absent -> fallback to boot 0 journalctl -b 0 -k fixture with [0x00300800].
+    {
+        let env = TestEnv::new("32b-v032-amd-boot0-journal-fallback");
+        setup_amd_fch(
+            &env,
+            "b3200000-0000-0000-0000-000000000003",
+            "b3200000-0000-0000-0000-000000000004",
+        );
+        env.write_sysfs(
+            "hwbox_fixture/journal_boot0_kernel.log",
+            b"1700320001.000000 node-sim-amd kernel: x86/amd: Previous system reset reason [0x00300800]: ACPI power state transition occurred\n",
+        );
+
+        env.run_collect();
+        let (_inc_dir, report) = env.load_latest_report();
+        assert_eq!(report["verdict"]["priority"], "P4");
+        assert_eq!(report["verdict"]["category"], "silent_hard_reset");
+
+        let cs = report["collectors_status"]
+            .as_array()
+            .expect("collectors_status")
+            .iter()
+            .find(|c| c["name"] == "chipset_reset")
+            .expect("chipset_reset status");
+        assert_eq!(cs["status"], "ok");
+        assert!(
+            cs["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("boot0_journalctl"),
+            "expected boot0_journalctl fallback source in detail: {cs}"
+        );
+
+        let events = report["events"].as_array().expect("events");
+        let info_ev = events
+            .iter()
+            .find(|e| e["code"] == "CHIPSET_AMD_S5_RESET_INFO")
+            .expect("expected CHIPSET_AMD_S5_RESET_INFO from journal fallback");
+        assert_eq!(info_ev["severity"], "info");
+    }
+
+    // (C) [0x08000000] (bit 27 SyncFlood) -> P2 sync_flood.
+    {
+        let env = TestEnv::new("32c-v032-amd-sync-flood");
+        setup_amd_fch(
+            &env,
+            "b3200000-0000-0000-0000-000000000005",
+            "b3200000-0000-0000-0000-000000000006",
+        );
+        env.write_sysfs(
+            "hwbox_fixture/kmsg_boot0.log",
+            b"6,121,260000,-;x86/amd: Previous system reset reason [0x08000000]: SyncFlood\n",
+        );
+
+        env.run_collect();
+        let (_inc_dir, report) = env.load_latest_report();
+        assert_eq!(report["verdict"]["priority"], "P2");
+        assert_eq!(report["verdict"]["category"], "sync_flood");
+        let events = report["events"].as_array().expect("events");
+        assert!(events.iter().any(|e| e["code"] == "CHIPSET_AMD_SYNC_FLOOD"));
+    }
+
+    // (D) [0x00000001] (bit 0 BP_THERMTRIP_L) -> P1 thermal_trip.
+    {
+        let env = TestEnv::new("32d-v032-amd-thermal-trip");
+        setup_amd_fch(
+            &env,
+            "b3200000-0000-0000-0000-000000000007",
+            "b3200000-0000-0000-0000-000000000008",
+        );
+        env.write_sysfs(
+            "hwbox_fixture/kmsg_boot0.log",
+            b"6,122,270000,-;x86/amd: Previous system reset reason [0x00000001]: BP_THERMTRIP_L\n",
+        );
+
+        env.run_collect();
+        let (_inc_dir, report) = env.load_latest_report();
+        assert_eq!(report["verdict"]["priority"], "P1");
+        assert_eq!(report["verdict"]["category"], "thermal_trip");
+        let events = report["events"].as_array().expect("events");
+        assert!(events.iter().any(|e| e["code"] == "CHIPSET_THERMAL_TRIP"));
+    }
+}
+
+#[test]
+fn e2e_33_bmc_reset_does_not_mask_caterr_and_dual_clock_sel() {
+    let real_sel_hexes: [&str; 7] = [
+        "01000233ca106b2000042bf66f000000", // 1796262451 -> 01:47:31Z
+        "02000265cd106b2000042bf76f000000", // 1796263269 -> 02:01:09Z
+        "03000238cf106b20000407fd6f000000", // 1796263736 -> 02:08:56Z (CATERR)
+        "040002598a106b20000407fdef000000", // 1796246105 -> +17996 = 1796264101 (02:15:01Z, CATERR deasserted)
+        "0500025f8a106b20000407fd6f000000", // 1796246111 -> +17996 = 1796264107 (02:15:07Z, CATERR)
+        "0600026ae1106b2000042bf66f000000", // 1796268394 -> 03:26:34Z
+        "0700026ae1106b2000042bf66f000000", // 1796268394 -> 03:26:34Z
+    ];
+    let raw_records: Vec<[u8; 16]> = real_sel_hexes.iter().map(|h| decode_hex_16(h)).collect();
+
+    // Part A: Exact verbatim 7 real IPMI SEL raw_hex records at exact host_sample_s=1796277480,
+    // bmc_sample_s=1796259484 (delta_s=17996), iana_mfg_id=2623.
+    {
+        const HOST_SAMPLE_S: i64 = 1_796_277_480;
+        const BMC_SAMPLE_S: u32 = 1_796_259_484;
+        let sel_records: Vec<_> = raw_records
+            .iter()
+            .map(|r| decode_sel_record(r, Some(2623)).expect("decode real SEL record"))
+            .collect();
+        let mut clock = calibrate_bmc_clock(HOST_SAMPLE_S, BMC_SAMPLE_S);
+        assert_eq!(clock.delta_s, Some(17_996));
+
+        let chassis = ChassisStatus {
+            current_power_state: 0x01,
+            last_power_event: 0x01,
+            ac_failed: true,
+            power_overload: false,
+            power_interlock: false,
+            power_fault: false,
+            power_on_via_ipmi: false,
+        };
+        let events = ipmi_to_fault_events_with_clock_check(
+            Some(&chassis),
+            Some(RestartCause::ChassisControl),
+            &sel_records,
+            &mut clock,
+            None,
+        );
+        assert!(
+            clock.dual_clock_detected,
+            "expected dual_clock_detected == true on 7 real SEL records"
+        );
+
+        let expected_aligned: [(&str, i64); 7] = [
+            ("ipmi-sel-0001", 1_796_262_451),
+            ("ipmi-sel-0002", 1_796_263_269),
+            ("ipmi-sel-0003", 1_796_263_736),
+            ("ipmi-sel-0004", 1_796_264_101),
+            ("ipmi-sel-0005", 1_796_264_107),
+            ("ipmi-sel-0006", 1_796_268_394),
+            ("ipmi-sel-0007", 1_796_268_394),
+        ];
+        for (ev_id, exp_ts) in expected_aligned {
+            let ev = events
+                .iter()
+                .find(|e| e.event_id == ev_id)
+                .unwrap_or_else(|| panic!("missing {ev_id}"));
+            let ts = ev.aligned_ts_s.expect("aligned_ts_s present");
+            assert_eq!(ts, exp_ts, "wrong aligned_ts_s for {ev_id}");
+            assert!(
+                ts <= HOST_SAMPLE_S + 300,
+                "future timestamp leaked on {ev_id}: {ts} > {}",
+                HOST_SAMPLE_S + 300
+            );
+        }
+
+        let timeline = build_timeline(&events);
+        let sel_order: Vec<&str> = timeline
+            .iter()
+            .filter(|t| t.event_id.starts_with("ipmi-sel-"))
+            .map(|t| t.event_id.as_str())
+            .collect();
+        assert_eq!(
+            sel_order,
+            vec![
+                "ipmi-sel-0001",
+                "ipmi-sel-0002",
+                "ipmi-sel-0003",
+                "ipmi-sel-0004",
+                "ipmi-sel-0005",
+                "ipmi-sel-0006",
+                "ipmi-sel-0007",
+            ]
+        );
+
+        let out = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &events,
+            blackbox_frames: &[],
+            prev_boot_id: Some("b3300000-0000-0000-0000-000000000001"),
+            current_boot_id: "b3300000-0000-0000-0000-000000000002",
+            boot_changed: true,
+        });
+        assert_eq!(out.verdict.priority, VerdictPriority::P2);
+        assert_eq!(out.verdict.category, RebootCategory::HwMceFatal);
+        assert_eq!(
+            out.verdict.recovered_via.as_deref(),
+            Some("remote_bmc_reset")
+        );
+        assert!(
+            out.verdict
+                .summary
+                .ends_with("(recovered via remote_bmc_reset)"),
+            "expected summary ending with '(recovered via remote_bmc_reset)', got: {}",
+            out.verdict.summary
+        );
+    }
+
+    // Part B: Real `hwbox collect` binary with the exact same 7 SEL payload shapes shifted
+    // relative to live host wall clock so the full CLI binary exercises dual-clock alignment,
+    // timeline ordering, and CATERR-over-BMC-reset classification deterministically at any date.
+    {
+        let env = TestEnv::new("33b-v032-bmc-caterr-cli");
+        let prev_boot = "b3300000-0000-0000-0000-000000000003";
+        let curr_boot = "b3300000-0000-0000-0000-000000000004";
+        env.write_base_host(curr_boot, "node-sim-amd");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+
+        let now_s = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time")
+            .as_secs() as i64;
+        let shift_s = now_s - 1_796_277_480_i64;
+        let bmc_now_s = (1_796_259_484_i64 + shift_s) as u32;
+
+        env.write_sysfs(
+            "hwbox_fixture/ipmi/device_id.bin",
+            &build_ipmi_device_id(2623),
+        );
+        env.write_sysfs("hwbox_fixture/ipmi/chassis_status.bin", &[0x00, 0x01, 0x01]); // AC_FAILED
+        env.write_sysfs("hwbox_fixture/ipmi/restart_cause.bin", &[0x00, 0x01]); // ChassisControl
+        let mut sel_time = vec![0x00u8];
+        sel_time.extend_from_slice(&bmc_now_s.to_le_bytes());
+        env.write_sysfs("hwbox_fixture/ipmi/sel_time.bin", &sel_time);
+
+        let mut shifted_entries = Vec::with_capacity(16 * 7);
+        for rec in &raw_records {
+            let mut copy = *rec;
+            let orig_ts = u32::from_le_bytes([rec[3], rec[4], rec[5], rec[6]]) as i64;
+            let new_ts = (orig_ts + shift_s) as u32;
+            copy[3..7].copy_from_slice(&new_ts.to_le_bytes());
+            shifted_entries.extend_from_slice(&copy);
+        }
+        env.write_sysfs("hwbox_fixture/ipmi/sel_entries.bin", &shifted_entries);
+
+        env.run_collect();
+        let (_inc_dir, report) = env.load_latest_report();
+        assert_eq!(report["verdict"]["priority"], "P2");
+        assert_eq!(report["verdict"]["category"], "hw_mce_fatal");
+        assert_eq!(report["verdict"]["recovered_via"], "remote_bmc_reset");
+        assert!(
+            report["verdict"]["summary"]
+                .as_str()
+                .unwrap_or_default()
+                .ends_with("(recovered via remote_bmc_reset)"),
+            "unexpected CLI summary: {}",
+            report["verdict"]["summary"]
+        );
+        assert_eq!(report["bmc_clock"]["dual_clock_detected"], true);
+
+        let host_sample_s = report["bmc_clock"]["host_sample_s"]
+            .as_i64()
+            .expect("bmc_clock.host_sample_s");
+        let timeline = report["timeline"].as_array().expect("timeline array");
+        let sel_ids: Vec<&str> = timeline
+            .iter()
+            .filter_map(|t| {
+                let id = t["event_id"].as_str()?;
+                if id.starts_with("ipmi-sel-") {
+                    let ts = t["aligned_ts_s"].as_i64().expect("aligned_ts_s");
+                    assert!(
+                        ts <= host_sample_s + 300,
+                        "CLI timeline future timestamp on {id}: {ts} > {}",
+                        host_sample_s + 300
+                    );
+                    Some(id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(
+            sel_ids,
+            vec![
+                "ipmi-sel-0001",
+                "ipmi-sel-0002",
+                "ipmi-sel-0003",
+                "ipmi-sel-0004",
+                "ipmi-sel-0005",
+                "ipmi-sel-0006",
+                "ipmi-sel-0007",
+            ]
+        );
+    }
+}
+
+#[test]
+fn e2e_34_pure_bmc_reset_remains_p0() {
+    let env = TestEnv::new("34-v032-pure-bmc-reset-p0");
+    let prev_boot = "b3400000-0000-0000-0000-000000000001";
+    let curr_boot = "b3400000-0000-0000-0000-000000000002";
+    env.write_base_host(curr_boot, "node-sim-amd");
+    fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+        .expect("write last_boot_id");
+
+    env.write_sysfs(
+        "hwbox_fixture/ipmi/device_id.bin",
+        &build_ipmi_device_id(2623),
+    );
+    env.write_sysfs("hwbox_fixture/ipmi/restart_cause.bin", &[0x00, 0x01]); // ChassisControl only
+
+    env.run_collect();
+    let (_inc_dir, report) = env.load_latest_report();
+    assert_eq!(report["verdict"]["priority"], "P0");
+    assert_eq!(report["verdict"]["category"], "remote_bmc_reset");
+    assert!(
+        report["verdict"].get("recovered_via").is_none()
+            || report["verdict"]["recovered_via"].is_null(),
+        "pure BMC reset must keep recovered_via == None: {}",
+        report["verdict"]
+    );
+}
+
+#[test]
+fn e2e_35_ring_multi_boot_history_cli() {
+    let env = TestEnv::new("35-v032-ring-multi-boot-cli");
+    const OLD_HASH: u64 = 0x60a7_9058_25cd_ed35;
+    const NEW_HASH: u64 = 0x2f70_a2e5_da9f_8d64;
+
+    let mut frames = Vec::new();
+    let old_base_s = 1_700_350_000_i64;
+    for i in 0..20u64 {
+        let mut f = IngestFrameV1::new_telemetry(
+            100 + i,
+            "placeholder-old",
+            (10 + i) * 1_000_000_000,
+            (old_base_s + i as i64) * 1_000_000_000,
+        );
+        f.boot_id_hash = OLD_HASH;
+        f.provider_kind = PROVIDER_EXEC_JSON;
+        f.provider_state = PROVIDER_STATE_OK;
+        f.set_pkg_power_mw(Some(340_000));
+        f.set_cpu_temp_max_mc(Some(81_000));
+        f.set_vcore_mv(Some(1_180));
+        f.set_cpu_busy_bp(Some(9_000));
+        frames.push(f);
+    }
+
+    let new_base_s = 1_700_355_000_i64;
+    for i in 0..15u64 {
+        let mut f = IngestFrameV1::new_telemetry(
+            200 + i,
+            "placeholder-new",
+            (10 + i) * 1_000_000_000,
+            (new_base_s + i as i64) * 1_000_000_000,
+        );
+        f.boot_id_hash = NEW_HASH;
+        f.provider_kind = PROVIDER_EXEC_JSON;
+        f.provider_state = PROVIDER_STATE_OK;
+        f.set_pkg_power_mw(Some(180_000));
+        f.set_cpu_temp_max_mc(Some(58_000));
+        f.set_vcore_mv(Some(1_250));
+        f.set_cpu_busy_bp(Some(4_000));
+        frames.push(f);
+    }
+
+    // 64 slots keeps seq 100..=119 (slots 36..=55) and seq 200..=214 (slots 8..=22) disjoint.
+    env.write_ring(&frames, 64);
+    let ring_path = env.state_dir.join("blackbox.ring");
+    let ring_str = ring_path.to_string_lossy().into_owned();
+    assert_eq!(read_ring_frames(&ring_path).len(), 35);
+
+    let sha_before = sha256_hex(&fs::read(&ring_path).expect("read ring before"));
+    let mtime_before = fs::metadata(&ring_path)
+        .expect("ring metadata before")
+        .modified()
+        .expect("mtime before");
+
+    // 1. --list-boots (human + --json)
+    let list_human = env.run_hwbox(&["analyze", "--ring", &ring_str, "--list-boots"]);
+    assert!(
+        list_human.status.success(),
+        "--list-boots failed: {}",
+        String::from_utf8_lossy(&list_human.stderr)
+    );
+    let list_human_out = String::from_utf8_lossy(&list_human.stdout);
+    assert!(list_human_out.contains("0x60a7905825cded35"));
+    assert!(list_human_out.contains("0x2f70a2e5da9f8d64"));
+
+    let list_json_out = env.run_hwbox(&["analyze", "--ring", &ring_str, "--list-boots", "--json"]);
+    assert!(list_json_out.status.success());
+    let list_json: Value =
+        serde_json::from_slice(&list_json_out.stdout).expect("parse --list-boots --json");
+    assert_eq!(list_json["total_valid_frames"], 35);
+    let boots = list_json["boots"].as_array().expect("boots array");
+    assert_eq!(boots.len(), 2);
+    assert!(boots
+        .iter()
+        .any(|b| b["boot_id_hash_hex"] == "0x60a7905825cded35" && b["valid_frames"] == 20));
+    assert!(boots
+        .iter()
+        .any(|b| b["boot_id_hash_hex"] == "0x2f70a2e5da9f8d64" && b["valid_frames"] == 15));
+
+    // 2. --prev-boot --json
+    let prev_out = env.run_hwbox(&["analyze", "--ring", &ring_str, "--prev-boot", "--json"]);
+    assert!(
+        prev_out.status.success(),
+        "--prev-boot failed: {}",
+        String::from_utf8_lossy(&prev_out.stderr)
+    );
+    let prev_json: Value =
+        serde_json::from_slice(&prev_out.stdout).expect("parse --prev-boot --json");
+    assert_eq!(prev_json["boot_id_hash"], OLD_HASH);
+    assert_eq!(prev_json["boot_frames"], 20);
+    assert!(
+        (prev_json["blackbox_tail_summary"]["pkg_power_w"]
+            .as_f64()
+            .unwrap()
+            - 340.0)
+            .abs()
+            < 1e-3
+    );
+
+    // 3. --boot-hash <HEX> --tail-sec 5 --json
+    let hash_out = env.run_hwbox(&[
+        "analyze",
+        "--ring",
+        &ring_str,
+        "--boot-hash",
+        "0x60a7905825cded35",
+        "--tail-sec",
+        "5",
+        "--json",
+    ]);
+    assert!(
+        hash_out.status.success(),
+        "--boot-hash --tail-sec failed: {}",
+        String::from_utf8_lossy(&hash_out.stderr)
+    );
+    let hash_json: Value =
+        serde_json::from_slice(&hash_out.stdout).expect("parse --boot-hash --json");
+    assert_eq!(hash_json["boot_id_hash"], OLD_HASH);
+    assert_eq!(hash_json["tail_sec"], 5);
+    assert_eq!(hash_json["blackbox_tail_summary"]["window_sec"], 5);
+    assert_eq!(hash_json["blackbox_tail_summary"]["window_frames"], 6);
+
+    // 4. --dump-frames --json (must NOT swallow --json; defaults to 15 frames)
+    let dump_def = env.run_hwbox(&[
+        "analyze",
+        "--ring",
+        &ring_str,
+        "--prev-boot",
+        "--dump-frames",
+        "--json",
+    ]);
+    assert!(
+        dump_def.status.success(),
+        "--dump-frames --json failed: {}",
+        String::from_utf8_lossy(&dump_def.stderr)
+    );
+    let dump_def_json: Value =
+        serde_json::from_slice(&dump_def.stdout).expect("parse --dump-frames --json");
+    assert_eq!(
+        dump_def_json["dumped_frames"]
+            .as_array()
+            .expect("dumped_frames array")
+            .len(),
+        15
+    );
+
+    // 5. --dump-frames=5 --json and human
+    let dump_5_json_out = env.run_hwbox(&[
+        "analyze",
+        "--ring",
+        &ring_str,
+        "--prev-boot",
+        "--dump-frames=5",
+        "--json",
+    ]);
+    assert!(dump_5_json_out.status.success());
+    let dump_5_json: Value =
+        serde_json::from_slice(&dump_5_json_out.stdout).expect("parse --dump-frames=5 --json");
+    assert_eq!(
+        dump_5_json["dumped_frames"]
+            .as_array()
+            .expect("dumped_frames array")
+            .len(),
+        5
+    );
+
+    let dump_5_human = env.run_hwbox(&[
+        "analyze",
+        "--ring",
+        &ring_str,
+        "--prev-boot",
+        "--dump-frames=5",
+    ]);
+    assert!(dump_5_human.status.success());
+    let dump_5_text = String::from_utf8_lossy(&dump_5_human.stdout);
+    assert!(
+        dump_5_text.contains("Seq | Wall(UTC)"),
+        "expected frame table header in human --dump-frames output:\n{dump_5_text}"
+    );
+
+    // Verify source ring SHA-256 and mtime are completely untouched.
+    let sha_after = sha256_hex(&fs::read(&ring_path).expect("read ring after"));
+    let mtime_after = fs::metadata(&ring_path)
+        .expect("ring metadata after")
+        .modified()
+        .expect("mtime after");
+    assert_eq!(sha_before, sha_after, "analyze --ring modified ring bytes");
+    assert_eq!(
+        mtime_before, mtime_after,
+        "analyze --ring modified ring mtime"
+    );
+}
+
+#[test]
+fn e2e_36_p0_tail_summary_missing_metrics_and_same_boot_force() {
+    // (A) 8-field provider (throttle=null, prochot=null) on P0 shutdown ->
+    //     throttle_reported == false, analyze text shows "not reported by provider".
+    {
+        let env = TestEnv::new("36a-v032-8field-missing-throttle");
+        let boot_a = "b3600000-0000-0000-0000-000000000001";
+        let boot_b = "b3600000-0000-0000-0000-000000000002";
+        env.write_base_host(boot_a, "node-sim-w790");
+
+        let payload_path = env.root.join("p8.json");
+        fs::write(
+            &payload_path,
+            r#"{
+  "ok": true,
+  "data": {
+    "pkg_w": 240.0,
+    "cpu_c": 71.5,
+    "tjmax_c": 100.0,
+    "core_mhz_avg": 4100,
+    "core_mhz_max": 4500,
+    "vcore_v": 1.21,
+    "cpu_busy_pct": 64.0,
+    "mem_used_pct": 52.0,
+    "throttle": null,
+    "prochot": null
+  }
+}"#,
+        )
+        .expect("write p8.json");
+        let dropin = format!(
+            "name = \"mock-exec-mon\"\n\
+             priority = 10\n\
+             enabled = true\n\
+             command = {}\n\
+             ok_pointer = \"/ok\"\n\
+             require_root_owned = false\n\
+             \n\
+             [map]\n\
+             pkg_power_w = \"/data/pkg_w\"\n\
+             cpu_temp_max_c = \"/data/cpu_c\"\n\
+             tjmax_c = \"/data/tjmax_c\"\n\
+             core_mhz_avg = \"/data/core_mhz_avg\"\n\
+             core_mhz_max = \"/data/core_mhz_max\"\n\
+             vcore_v = \"/data/vcore_v\"\n\
+             cpu_busy_pct = \"/data/cpu_busy_pct\"\n\
+             mem_used_pct = \"/data/mem_used_pct\"\n\
+             throttle_text = \"/data/throttle\"\n\
+             prochot_bool = \"/data/prochot\"\n",
+            toml_string_array(&json_print_command(&payload_path)),
+        );
+        fs::write(env.providers_dir.join("10-p8.toml"), dropin).expect("write 10-p8.toml");
+        env.write_config(&[&env.providers_dir], None, 50);
+
+        let cfg = env.config_path.to_string_lossy().into_owned();
+        let state = env.state_dir.to_string_lossy().into_owned();
+        let w_out = env.run_hwbox(&["watch", "--once", "--config", &cfg, "--state-dir", &state]);
+        assert!(
+            w_out.status.success(),
+            "watch --once (36a) failed: {}",
+            String::from_utf8_lossy(&w_out.stderr)
+        );
+
+        // Append terminal MARKER_SHUTDOWN_SIGNAL on boot_a and transition to boot_b.
+        let mut ring_frames = read_ring_frames(&env.state_dir.join("blackbox.ring"));
+        let last = ring_frames.last().expect("watch frame").clone();
+        ring_frames.push(IngestFrameV1::new_marker(
+            last.seq + 1,
+            boot_a,
+            last.mono_ns.saturating_add(1_000_000_000),
+            last.wall_ns.saturating_add(1_000_000_000),
+            MARKER_SHUTDOWN_SIGNAL,
+            "host-shutdown",
+        ));
+        env.write_ring(&ring_frames, 32);
+
+        fs::write(env.state_dir.join("last_boot_id"), format!("{boot_a}\n"))
+            .expect("write last_boot_id");
+        env.write_base_host(boot_b, "node-sim-w790");
+        env.run_collect();
+
+        let (_inc_dir, report) = env.load_latest_report();
+        assert_eq!(report["verdict"]["priority"], "P0");
+        assert_eq!(report["verdict"]["category"], "graceful_shutdown");
+        assert_eq!(report["blackbox_tail_summary"]["throttle_reported"], false);
+
+        let analyze =
+            env.run_hwbox(&["analyze", "latest", "--config", &cfg, "--state-dir", &state]);
+        assert!(analyze.status.success());
+        let text = String::from_utf8_lossy(&analyze.stdout);
+        assert!(
+            text.contains("not reported by provider"),
+            "expected 'not reported by provider' in analyze text:\n{text}"
+        );
+    }
+
+    // (B) 14-field provider (throttle="none", psu_redundancy_lost=false, prochot=null) ->
+    //     throttle_reported == true, analyze text shows "(none)" while preserving pkg/psu/dimm/vcore.
+    {
+        let env = TestEnv::new("36b-v032-14field-throttle-none");
+        let boot_a = "b3600000-0000-0000-0000-000000000003";
+        let boot_b = "b3600000-0000-0000-0000-000000000004";
+        env.write_base_host(boot_a, "node-sim-w790");
+
+        let payload_path = env.root.join("p14.json");
+        fs::write(
+            &payload_path,
+            r#"{
+  "ok": true,
+  "data": {
+    "pkg_w": 517.3,
+    "dram_w": 48.0,
+    "psu_w": 1020.0,
+    "ppt_w": 550.0,
+    "cpu_c": 74.5,
+    "tjmax_c": 100.0,
+    "dimm_c": 52.0,
+    "vrm_c": 66.0,
+    "core_mhz_avg": 4300,
+    "core_mhz_max": 4750,
+    "uncore_mhz": 2400,
+    "mem_mts": 5600,
+    "vcore_v": 1.1912,
+    "cpu_busy_pct": 88.0,
+    "mem_used_pct": 61.0,
+    "throttle": "none",
+    "psu_arrangement": "redundant",
+    "prochot": null
+  }
+}"#,
+        )
+        .expect("write p14.json");
+        let dropin = format!(
+            "name = \"mock-exec-mon\"\n\
+             priority = 10\n\
+             enabled = true\n\
+             command = {}\n\
+             ok_pointer = \"/ok\"\n\
+             require_root_owned = false\n\
+             \n\
+             [map]\n\
+             pkg_power_w = \"/data/pkg_w\"\n\
+             dram_power_w = \"/data/dram_w\"\n\
+             psu_input_w = \"/data/psu_w\"\n\
+             ppt_limit_w = \"/data/ppt_w\"\n\
+             cpu_temp_max_c = \"/data/cpu_c\"\n\
+             tjmax_c = \"/data/tjmax_c\"\n\
+             dimm_temp_max_c = \"/data/dimm_c\"\n\
+             vrm_temp_max_c = \"/data/vrm_c\"\n\
+             core_mhz_avg = \"/data/core_mhz_avg\"\n\
+             core_mhz_max = \"/data/core_mhz_max\"\n\
+             uncore_mhz = \"/data/uncore_mhz\"\n\
+             mem_mts = \"/data/mem_mts\"\n\
+             vcore_v = \"/data/vcore_v\"\n\
+             cpu_busy_pct = \"/data/cpu_busy_pct\"\n\
+             mem_used_pct = \"/data/mem_used_pct\"\n\
+             throttle_text = \"/data/throttle\"\n\
+             psu_arrangement_kind = \"/data/psu_arrangement\"\n\
+             prochot_bool = \"/data/prochot\"\n",
+            toml_string_array(&json_print_command(&payload_path)),
+        );
+        fs::write(env.providers_dir.join("10-p14.toml"), dropin).expect("write 10-p14.toml");
+        env.write_config(&[&env.providers_dir], None, 50);
+
+        let cfg = env.config_path.to_string_lossy().into_owned();
+        let state = env.state_dir.to_string_lossy().into_owned();
+        let w_out = env.run_hwbox(&["watch", "--once", "--config", &cfg, "--state-dir", &state]);
+        assert!(
+            w_out.status.success(),
+            "watch --once (36b) failed: {}",
+            String::from_utf8_lossy(&w_out.stderr)
+        );
+
+        let mut ring_frames = read_ring_frames(&env.state_dir.join("blackbox.ring"));
+        let last = ring_frames.last().expect("watch frame").clone();
+        ring_frames.push(IngestFrameV1::new_marker(
+            last.seq + 1,
+            boot_a,
+            last.mono_ns.saturating_add(1_000_000_000),
+            last.wall_ns.saturating_add(1_000_000_000),
+            MARKER_SHUTDOWN_SIGNAL,
+            "host-shutdown",
+        ));
+        env.write_ring(&ring_frames, 32);
+
+        fs::write(env.state_dir.join("last_boot_id"), format!("{boot_a}\n"))
+            .expect("write last_boot_id");
+        env.write_base_host(boot_b, "node-sim-w790");
+        env.run_collect();
+
+        let (_inc_dir, report) = env.load_latest_report();
+        assert_eq!(report["verdict"]["priority"], "P0");
+        let tail = &report["blackbox_tail_summary"];
+        assert_eq!(tail["throttle_reported"], true);
+        assert_eq!(tail["throttle_flags"], 0);
+        assert!((tail["pkg_power_w"].as_f64().unwrap() - 517.3).abs() < 0.05);
+        assert!((tail["psu_input_w"].as_f64().unwrap() - 1020.0).abs() < 0.1);
+        assert!((tail["dimm_temp_c"].as_f64().unwrap() - 52.0).abs() < 0.1);
+        assert_eq!(tail["min_vcore_mv"], 1191);
+
+        let analyze =
+            env.run_hwbox(&["analyze", "latest", "--config", &cfg, "--state-dir", &state]);
+        assert!(analyze.status.success());
+        let text = String::from_utf8_lossy(&analyze.stdout);
+        assert!(
+            text.contains("0x00000000 (none)"),
+            "expected '0x00000000 (none)' in analyze text:\n{text}"
+        );
+    }
+
+    // (C) same-boot `collect --force` sets `same_boot_force == true` and keeps `prev_boot_id != boot_id`.
+    {
+        let env = TestEnv::new("36c-v032-same-boot-force");
+        let boot_a = "b3600000-0000-0000-0000-000000000005";
+        let boot_b = "b3600000-0000-0000-0000-000000000006";
+        env.write_base_host(boot_b, "node-sim-w790");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{boot_a}\n"))
+            .expect("write last_boot_id");
+
+        env.run_collect();
+        let (_inc1, rep1) = env.load_latest_report();
+        assert!(!rep1
+            .get("same_boot_force")
+            .and_then(Value::as_bool)
+            .unwrap_or(false));
+        assert_eq!(rep1["boot_id"], boot_b);
+        assert_eq!(rep1["prev_boot_id"], boot_a);
+
+        env.run_collect_force();
+        let (_inc2, rep2) = env.load_latest_report();
+        assert_eq!(rep2["same_boot_force"], true);
+        assert_eq!(rep2["boot_id"], boot_b);
+        assert_eq!(rep2["prev_boot_id"], boot_a);
+        assert_ne!(rep2["prev_boot_id"], rep2["boot_id"]);
+    }
+
+    // (D) ACPI HEST table present & no sysfs AER -> doctor reports `pcie_aer` as `[INFO]`.
+    {
+        let env = TestEnv::new("36d-v032-doctor-hest-info");
+        env.write_base_host("b3600000-0000-0000-0000-000000000007", "node-sim-w790");
+        env.write_sysfs("sys/firmware/acpi/tables/HEST", b"HEST-SIM-TABLE\n");
+
+        let cfg = env.config_path.to_string_lossy().into_owned();
+        let state = env.state_dir.to_string_lossy().into_owned();
+
+        let human = env.run_hwbox(&["doctor", "--config", &cfg, "--state-dir", &state]);
+        assert!(human.status.success());
+        let human_out = String::from_utf8_lossy(&human.stdout);
+        assert!(
+            human_out
+                .lines()
+                .any(|l| l.contains("[INFO]") && l.contains("pcie_aer")),
+            "expected [INFO] pcie_aer line when HEST is present:\n{human_out}"
+        );
+
+        let json_res =
+            env.run_hwbox(&["doctor", "--json", "--config", &cfg, "--state-dir", &state]);
+        assert!(json_res.status.success());
+        let doc: Value = serde_json::from_slice(&json_res.stdout).expect("parse doctor json");
+        let pcie_chk = doc["checks"]
+            .as_array()
+            .expect("checks array")
+            .iter()
+            .find(|c| c["name"] == "pcie_aer")
+            .expect("pcie_aer check");
+        assert_eq!(pcie_chk["status"], "info");
+    }
+}
+
+#[test]
+fn e2e_37_collect_raw_snapshots_bounded_with_large_bert() {
+    let env = TestEnv::new("37-v032-raw-snapshots-large-bert");
+    let prev_boot = "b3700000-0000-0000-0000-000000000001";
+    let curr_boot = "b3700000-0000-0000-0000-000000000002";
+    env.write_base_host(curr_boot, "node-sim-amd");
+    fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+        .expect("write last_boot_id");
+
+    // 1. 2 MiB previous-boot journal (with multi-byte UTF-8 lines) + >100 KiB kernel err + >100 KiB boot0 kmsg.
+    let mut big_journal = String::with_capacity(2 * 1024 * 1024 + 1024);
+    for idx in 0..22_000usize {
+        big_journal.push_str(&format!(
+            "1700370000.000000 node-sim-amd kernel: line-{idx:05} synthetic-telemetry-note-日本語-padding-abcdefghij\n"
+        ));
+    }
+    assert!(big_journal.len() >= 2 * 1024 * 1024);
+    env.write_sysfs("var/log/journal_prev.log", big_journal.as_bytes());
+
+    let mut big_kerr = String::with_capacity(110 * 1024);
+    for idx in 0..1_200usize {
+        big_kerr.push_str(&format!(
+            "1700370000.000000 node-sim-amd kernel: warning-entry-{idx:04} multi-byte-テスト-payload-0123456789abcdef\n"
+        ));
+    }
+    env.write_sysfs("var/log/journal_prev_kernel_err.log", big_kerr.as_bytes());
+
+    let mut big_boot0 = String::with_capacity(110 * 1024);
+    for idx in 0..1_200usize {
+        big_boot0.push_str(&format!(
+            "6,{idx},1000,-;boot0-early-log-{idx:04} multi-byte-文字-padding-0123456789abcdef0123456789\n"
+        ));
+    }
+    env.write_sysfs("hwbox_fixture/kmsg_boot0.log", big_boot0.as_bytes());
+
+    // 2. wtmp records + hwmon sensors.
+    let mut wtmp = Vec::with_capacity(UTMP_RECORD_SIZE * 12);
+    for i in 0..12i32 {
+        wtmp.extend_from_slice(&make_utmp_record(
+            UT_BOOT_TIME,
+            0,
+            "~",
+            "reboot",
+            "6.8.0-sim",
+            1_700_360_000 + i * 600,
+        ));
+    }
+    env.write_sysfs("var/log/wtmp", &wtmp);
+    env.write_sysfs("sys/class/hwmon/hwmon0/name", b"k10temp\n");
+    env.write_sysfs("sys/class/hwmon/hwmon0/temp1_label", b"Tctl\n");
+    env.write_sysfs("sys/class/hwmon/hwmon0/temp1_input", b"64500\n");
+
+    // 3. 5,000-frame prev_boot ring at 250ms cadence (1,250s total span; 1,201 frames inside
+    //    the 300s window, exercising BOTH the 300s window and the 600-frame cap).
+    let mut ring_buf = vec![0u8; 5_000 * FRAME_SIZE];
+    let base_wall_ns = 1_700_365_000_i64 * 1_000_000_000;
+    for i in 0..5_000u64 {
+        let seq = 1 + i;
+        let mut f = IngestFrameV1::new_telemetry(
+            seq,
+            prev_boot,
+            seq * 250_000_000,
+            base_wall_ns + (i as i64) * 250_000_000,
+        );
+        f.set_pkg_power_mw(Some(250_000));
+        let off = (i as usize) * FRAME_SIZE;
+        ring_buf[off..off + FRAME_SIZE].copy_from_slice(&f.encode());
+    }
+    fs::write(env.state_dir.join("blackbox.ring"), &ring_buf).expect("write 5000-frame ring");
+
+    // 4. 294,912 B acpi_bert_data.bin (valid 20B CPER block header + 0 entries + zero padding).
+    const LARGE_BERT_LEN: usize = 294_912;
+    let mut large_bert = vec![0u8; LARGE_BERT_LEN];
+    // Valid empty CPER status block header (block_status=0, data_length=0) padded to 294,912B.
+    large_bert[16..20].copy_from_slice(&3u32.to_le_bytes()); // severity=Info
+    let bert_hdr = build_bert_header(LARGE_BERT_LEN as u32);
+    env.write_sysfs("sys/firmware/acpi/tables/BERT", &bert_hdr);
+    env.write_sysfs("sys/firmware/acpi/tables/data/BERT", &large_bert);
+
+    env.run_collect();
+    let (inc_dir, report) = env.load_latest_report();
+    let raw_dir = inc_dir.join("raw");
+
+    // Verify all 6 bounded raw_snapshots are Ok and sum <= 512 KiB independently of BERT.
+    let snaps = report["raw_snapshots"]
+        .as_array()
+        .expect("raw_snapshots array");
+    assert_eq!(snaps.len(), 6, "expected 6 bounded raw_snapshots entries");
+    let mut bounded_sum = 0u64;
+    for snap in snaps {
+        assert_eq!(
+            snap["status"], "ok",
+            "expected bounded snapshot status == ok (must not be starved by BERT): {snap}"
+        );
+        bounded_sum += snap["bytes"].as_u64().expect("snapshot bytes");
+    }
+    assert!(
+        bounded_sum <= 512 * 1024,
+        "bounded raw snapshots exceeded 512 KiB quota: {bounded_sum}"
+    );
+
+    // Verify the 7th snapshot (294,912 B acpi_bert_data.bin) persisted intact.
+    let bert_saved = fs::read(raw_dir.join("acpi_bert_data.bin")).expect("read acpi_bert_data.bin");
+    assert_eq!(bert_saved.len(), LARGE_BERT_LEN);
+
+    // Verify blackbox_prev_tail.ring hits exact 600-frame cap (153,600 B) and every 256B frame has valid CRC32.
+    let tail_ring_bytes =
+        fs::read(raw_dir.join("blackbox_prev_tail.ring")).expect("read blackbox_prev_tail.ring");
+    assert_eq!(
+        tail_ring_bytes.len(),
+        600 * FRAME_SIZE,
+        "expected exact 153,600 B (600 frames) for blackbox_prev_tail.ring, got {} B",
+        tail_ring_bytes.len()
+    );
+    let tail_frame_count = tail_ring_bytes.len() / FRAME_SIZE;
+    assert_eq!(tail_frame_count, 600);
+    for (idx, chunk) in tail_ring_bytes.chunks_exact(FRAME_SIZE).enumerate() {
+        let dec = IngestFrameV1::decode(chunk).unwrap_or_else(|e| {
+            panic!("invalid CRC32 frame #{idx} in blackbox_prev_tail.ring: {e}")
+        });
+        assert_eq!(dec.seq, 4_401 + idx as u64);
+    }
+
+    // Verify log snapshots <= 64 KiB & valid UTF-8, hwmon <= 32 KiB & valid UTF-8, wtmp <= 32 KiB JSON.
+    for log_name in [
+        "prev_boot_journal_tail.log",
+        "prev_boot_kernel_err.log",
+        "curr_boot_kernel_head.log",
+    ] {
+        let bytes = fs::read(raw_dir.join(log_name))
+            .unwrap_or_else(|e| panic!("missing raw/{log_name}: {e}"));
+        assert!(
+            !bytes.is_empty() && bytes.len() <= 64 * 1024,
+            "raw/{log_name} size {} out of (0, 64 KiB]",
+            bytes.len()
+        );
+        assert!(
+            String::from_utf8(bytes).is_ok(),
+            "raw/{log_name} is not valid UTF-8 after truncation"
+        );
+    }
+
+    let hwmon_bytes =
+        fs::read(raw_dir.join("hwmon_snapshot.txt")).expect("read hwmon_snapshot.txt");
+    assert!(
+        !hwmon_bytes.is_empty() && hwmon_bytes.len() <= 32 * 1024,
+        "hwmon_snapshot.txt size {} out of (0, 32 KiB]",
+        hwmon_bytes.len()
+    );
+    assert!(String::from_utf8(hwmon_bytes).is_ok());
+
+    let wtmp_bytes = fs::read(raw_dir.join("wtmp_recent.json")).expect("read wtmp_recent.json");
+    assert!(!wtmp_bytes.is_empty() && wtmp_bytes.len() <= 32 * 1024);
+    let _: Value = serde_json::from_slice(&wtmp_bytes).expect("valid wtmp_recent.json");
+}
+
+#[test]
+fn e2e_38_one_click_triage_and_bundle_security() {
+    let env = TestEnv::new("38-v032-triage-and-bundle-psk");
+    let prev_boot = "b3800000-0000-0000-0000-000000000001";
+    let curr_boot = "b3800000-0000-0000-0000-000000000002";
+    env.write_base_host(curr_boot, "node-sim-amd");
+
+    // 30 lines of repeated DHCP spam + 1 distinct final line.
+    let mut spam_journal = String::new();
+    for i in 0..30usize {
+        spam_journal.push_str(&format!(
+            "170038{:04}.000000 node-sim-amd dhclient[812]: DHCPREQUEST for 192.0.2.10 on eth0 to 192.0.2.1 port 67\n",
+            1000 + i
+        ));
+    }
+    spam_journal.push_str("1700382000.000000 node-sim-amd kernel: final distinct pre-reset line\n");
+    env.write_sysfs("var/log/journal_prev.log", spam_journal.as_bytes());
+
+    // Place prev_boot blackbox frames so auto-collect captures raw/blackbox_prev_tail.ring
+    // while state_dir has ZERO incidents and NO last_boot_id (fresh state_dir).
+    let mut ring_frames = Vec::new();
+    for i in 0..5u64 {
+        let mut f = IngestFrameV1::new_telemetry(
+            1 + i,
+            prev_boot,
+            (10 + i) * 1_000_000_000,
+            (1_700_381_990 + i as i64) * 1_000_000_000,
+        );
+        f.set_pkg_power_mw(Some(275_000));
+        ring_frames.push(f);
+    }
+    env.write_ring(&ring_frames, 16);
+
+    // Enabled [remote_udp] with a 0600 PSK file containing a unique sentinel secret.
+    const SENTINEL_PSK: &str = "HWBOX-SENTINEL-PSK-NEVER-LEAK-9F8E7D6C5B4A";
+    let psk_path = env.root.join("remote_udp.psk");
+    write_test_psk_file(&psk_path, SENTINEL_PSK.as_bytes());
+
+    let mut cfg_text = fs::read_to_string(&env.config_path).expect("read hwbox.toml");
+    cfg_text.push_str(&format!(
+        "\n[remote_udp]\n\
+         enabled = true\n\
+         targets = [\"192.0.2.10:51400\"]\n\
+         psk_file = {}\n\
+         hostname_override = \"node-sim-amd\"\n\
+         send_every_n_frames = 1\n",
+        toml_quote(&psk_path),
+    ));
+    fs::write(&env.config_path, cfg_text).expect("write remote_udp hwbox.toml");
+
+    let cfg = env.config_path.to_string_lossy().into_owned();
+    let state = env.state_dir.to_string_lossy().into_owned();
+    assert!(env.list_incident_dirs().is_empty());
+
+    // 1. Single-command `hwbox triage` auto-collects and folds 30-line DHCP spam.
+    let triage = env.run_hwbox(&["triage", "--config", &cfg, "--state-dir", &state]);
+    assert!(
+        triage.status.success(),
+        "hwbox triage failed: {}",
+        String::from_utf8_lossy(&triage.stderr)
+    );
+    assert_eq!(
+        env.list_incident_dirs().len(),
+        1,
+        "hwbox triage must auto-collect when state_dir has no incident for current boot"
+    );
+    let triage_out = String::from_utf8_lossy(&triage.stdout);
+    assert!(
+        triage_out.contains("[x") && triage_out.contains("repeated:"),
+        "expected DHCP spam folded into [xN repeated: ...] in triage output:\n{triage_out}"
+    );
+    assert!(
+        !triage_out.contains(SENTINEL_PSK),
+        "triage output leaked PSK secret"
+    );
+
+    // 2. Single-command `hwbox bundle --redact` AND `hwbox bundle --raw-id`:
+    //    both must include SUMMARY.txt, doctor.json, raw/blackbox_prev_tail.ring and ZERO PSK secret.
+    for (flag, name, expect_redacted) in [
+        ("--redact", "bundle_redact.tar.gz", true),
+        ("--raw-id", "bundle_raw.tar.gz", false),
+    ] {
+        let out_tar = env.root.join(name);
+        let out_tar_str = out_tar.to_string_lossy().into_owned();
+        let b_out = env.run_hwbox(&[
+            "bundle",
+            flag,
+            "-o",
+            &out_tar_str,
+            "--config",
+            &cfg,
+            "--state-dir",
+            &state,
+        ]);
+        assert!(
+            b_out.status.success(),
+            "hwbox bundle {flag} failed: {}",
+            String::from_utf8_lossy(&b_out.stderr)
+        );
+
+        let raw_gz = fs::read(&out_tar).expect("read bundle tar.gz");
+        assert!(
+            !raw_gz
+                .windows(SENTINEL_PSK.len())
+                .any(|w| w == SENTINEL_PSK.as_bytes()),
+            "raw tar.gz bytes for {flag} leaked sentinel PSK secret"
+        );
+
+        let gz = GzDecoder::new(raw_gz.as_slice());
+        let mut archive = tar::Archive::new(gz);
+        let mut saw_summary = false;
+        let mut saw_doctor = false;
+        let mut saw_ring_tail = false;
+
+        for entry_res in archive.entries().expect("tar entries") {
+            let mut entry = entry_res.expect("tar entry");
+            let path_str = entry
+                .path()
+                .expect("entry path")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let mut content = Vec::new();
+            entry.read_to_end(&mut content).expect("read entry bytes");
+
+            assert!(
+                !path_str.contains(SENTINEL_PSK),
+                "tar entry path leaked PSK secret: {path_str}"
+            );
+            assert!(
+                !content
+                    .windows(SENTINEL_PSK.len())
+                    .any(|w| w == SENTINEL_PSK.as_bytes()),
+                "tar entry {path_str} ({flag}) leaked sentinel PSK secret"
+            );
+
+            if path_str.ends_with("/SUMMARY.txt") {
+                saw_summary = true;
+                let txt = String::from_utf8_lossy(&content);
+                if expect_redacted {
+                    assert!(
+                        !txt.contains("node-sim-amd"),
+                        "SUMMARY.txt under --redact leaked hostname"
+                    );
+                }
+            } else if path_str.ends_with("/doctor.json") {
+                saw_doctor = true;
+                let doc_txt = String::from_utf8_lossy(&content);
+                assert!(
+                    !doc_txt.contains("PSK loaded"),
+                    "bundle {flag} doctor.json must use metadata-only PSK check without reading PSK contents"
+                );
+            } else if path_str.ends_with("/raw/blackbox_prev_tail.ring") {
+                saw_ring_tail = true;
+            }
+        }
+
+        assert!(saw_summary, "bundle {flag} missing SUMMARY.txt");
+        assert!(saw_doctor, "bundle {flag} missing doctor.json");
+        assert!(
+            saw_ring_tail,
+            "bundle {flag} missing raw/blackbox_prev_tail.ring"
+        );
+    }
+}
+
+#[test]
+fn e2e_39_dropin_default_timeout_and_latency_headroom_warning() {
+    let payload_14_json = r#"{
+  "ok": true,
+  "data": {
+    "pkg_w": 517.3,
+    "dram_w": 48.0,
+    "psu_w": 1020.0,
+    "ppt_w": 550.0,
+    "cpu_c": 74.5,
+    "tjmax_c": 100.0,
+    "dimm_c": 52.0,
+    "vrm_c": 66.0,
+    "core_mhz_avg": 4300,
+    "core_mhz_max": 4750,
+    "uncore_mhz": 2400,
+    "mem_mts": 5600,
+    "vcore_v": 1.1912,
+    "cpu_busy_pct": 88.0,
+    "mem_used_pct": 61.0,
+    "throttle": "none"
+  }
+}"#;
+    let map_toml = "\
+[map]
+pkg_power_w = \"/data/pkg_w\"
+dram_power_w = \"/data/dram_w\"
+psu_input_w = \"/data/psu_w\"
+ppt_limit_w = \"/data/ppt_w\"
+cpu_temp_max_c = \"/data/cpu_c\"
+tjmax_c = \"/data/tjmax_c\"
+dimm_temp_max_c = \"/data/dimm_c\"
+vrm_temp_max_c = \"/data/vrm_c\"
+core_mhz_avg = \"/data/core_mhz_avg\"
+core_mhz_max = \"/data/core_mhz_max\"
+uncore_mhz = \"/data/uncore_mhz\"
+mem_mts = \"/data/mem_mts\"
+vcore_v = \"/data/vcore_v\"
+cpu_busy_pct = \"/data/cpu_busy_pct\"
+mem_used_pct = \"/data/mem_used_pct\"
+throttle_text = \"/data/throttle\"
+";
+
+    // (A) Omitted timeout_ms defaults to 4000ms.
+    {
+        let env = TestEnv::new("39a-v032-default-timeout-4000");
+        env.write_base_host("b3900000-0000-0000-0000-000000000001", "node-sim-w790");
+        let payload_path = env.root.join("p14_default.json");
+        fs::write(&payload_path, payload_14_json).expect("write p14_default.json");
+
+        let dropin = format!(
+            "name = \"mock-exec-mon\"\n\
+             priority = 10\n\
+             enabled = true\n\
+             command = {}\n\
+             ok_pointer = \"/ok\"\n\
+             require_root_owned = false\n\
+             \n\
+             {map_toml}",
+            toml_string_array(&json_print_command(&payload_path)),
+        );
+        fs::write(env.providers_dir.join("10-default.toml"), dropin)
+            .expect("write 10-default.toml");
+        env.write_config(&[&env.providers_dir], None, 50);
+
+        let cfg = env.config_path.to_string_lossy().into_owned();
+        let state = env.state_dir.to_string_lossy().into_owned();
+        let out = env.run_hwbox(&[
+            "doctor",
+            "--test-providers",
+            "--json",
+            "--config",
+            &cfg,
+            "--state-dir",
+            &state,
+        ]);
+        assert!(out.status.success());
+        let doc: Value = serde_json::from_slice(&out.stdout).expect("parse doctor json (39a)");
+        let entry = &doc["provider_tests"][0];
+        assert_eq!(entry["status"], "OK");
+        assert_eq!(entry["timeout_ms"], 4000);
+        assert!(entry.get("latency_warning").is_none() || entry["latency_warning"].is_null());
+        assert!(entry.get("cadence_note").is_none() || entry["cadence_note"].is_null());
+    }
+
+    // (B) Simulated 14-field exec-json provider taking ~1550ms under timeout_ms=2500 ->
+    //     doctor --test-providers (human + --json) outputs latency_warning (recommended >= 4000)
+    //     and low-cadence cadence_note.
+    {
+        let env = TestEnv::new("39b-v032-slow-provider-warn");
+        env.write_base_host("b3900000-0000-0000-0000-000000000002", "node-sim-w790");
+        let payload_path = env.root.join("p14_slow.json");
+        fs::write(&payload_path, payload_14_json).expect("write p14_slow.json");
+        let slow_py = env.root.join("mock_slow_mon.py");
+        fs::write(
+            &slow_py,
+            "import sys, time\ntime.sleep(1.55)\nwith open(sys.argv[1], 'r', encoding='utf-8') as f:\n    sys.stdout.write(f.read())\n",
+        )
+        .expect("write mock_slow_mon.py");
+
+        let py_exe = locate_real_python_exe();
+        let slow_cmd = vec![
+            py_exe.to_string_lossy().into_owned(),
+            slow_py.to_string_lossy().into_owned(),
+            payload_path.to_string_lossy().into_owned(),
+        ];
+        let dropin = format!(
+            "name = \"mock-exec-mon\"\n\
+             priority = 10\n\
+             enabled = true\n\
+             command = {}\n\
+             timeout_ms = 2500\n\
+             ok_pointer = \"/ok\"\n\
+             require_root_owned = false\n\
+             \n\
+             {map_toml}",
+            toml_string_array(&slow_cmd),
+        );
+        fs::write(env.providers_dir.join("10-slow.toml"), dropin).expect("write 10-slow.toml");
+        env.write_config(&[&env.providers_dir], None, 50);
+
+        let cfg = env.config_path.to_string_lossy().into_owned();
+        let state = env.state_dir.to_string_lossy().into_owned();
+
+        let json_out = env.run_hwbox(&[
+            "doctor",
+            "--test-providers",
+            "--json",
+            "--config",
+            &cfg,
+            "--state-dir",
+            &state,
+        ]);
+        assert!(
+            json_out.status.success(),
+            "doctor --test-providers --json (39b) failed: {}",
+            String::from_utf8_lossy(&json_out.stderr)
+        );
+        let doc: Value = serde_json::from_slice(&json_out.stdout).expect("parse doctor json (39b)");
+        let entry = &doc["provider_tests"][0];
+        assert_eq!(entry["status"], "OK");
+        assert_eq!(entry["timeout_ms"], 2500);
+        assert!(
+            entry["fields_populated"].as_u64().unwrap_or(0) >= 14,
+            "expected >= 14 fields populated: {entry}"
+        );
+        assert!(
+            entry["elapsed_ms"].as_u64().unwrap_or(0) >= 1400,
+            "expected elapsed_ms >= 1400: {entry}"
+        );
+        assert!(
+            entry["recommended_timeout_ms"].as_u64().unwrap_or(0) >= 4000,
+            "expected recommended_timeout_ms >= 4000: {entry}"
+        );
+        let lw = entry["latency_warning"]
+            .as_str()
+            .expect("expected non-null latency_warning");
+        assert!(
+            lw.contains("tight timeout headroom") && lw.contains("recommend timeout_ms >="),
+            "unexpected latency_warning: {lw}"
+        );
+        let cn = entry["cadence_note"]
+            .as_str()
+            .expect("expected non-null cadence_note");
+        assert!(
+            cn.contains("low sampling density"),
+            "unexpected cadence_note: {cn}"
+        );
+
+        let human_out = env.run_hwbox(&[
+            "doctor",
+            "--test-providers",
+            "--config",
+            &cfg,
+            "--state-dir",
+            &state,
+        ]);
+        assert!(human_out.status.success());
+        let text = String::from_utf8_lossy(&human_out.stdout);
+        assert!(
+            text.contains("[WARN] tight timeout headroom") && text.contains("low sampling density"),
+            "expected latency warning & cadence note in human output:\n{text}"
+        );
+        assert!(
+            text.contains("pkg=517.3W")
+                && text.contains("psu=1020.0W")
+                && text.contains("dimm=52.0C")
+                && text.contains("vcore=1191mV"),
+            "expected 14-field metrics in human doctor output:\n{text}"
+        );
+    }
+
+    // (C) timeout_ms=4000 with fast <= 200ms execution -> NO latency_warning and NO cadence_note.
+    {
+        let env = TestEnv::new("39c-v032-fast-provider-no-warn");
+        env.write_base_host("b3900000-0000-0000-0000-000000000003", "node-sim-w790");
+        let payload_path = env.root.join("p14_fast.json");
+        fs::write(&payload_path, payload_14_json).expect("write p14_fast.json");
+
+        let dropin = format!(
+            "name = \"mock-exec-mon\"\n\
+             priority = 10\n\
+             enabled = true\n\
+             command = {}\n\
+             timeout_ms = 4000\n\
+             ok_pointer = \"/ok\"\n\
+             require_root_owned = false\n\
+             \n\
+             {map_toml}",
+            toml_string_array(&json_print_command(&payload_path)),
+        );
+        fs::write(env.providers_dir.join("10-fast.toml"), dropin).expect("write 10-fast.toml");
+        env.write_config(&[&env.providers_dir], None, 50);
+
+        let cfg = env.config_path.to_string_lossy().into_owned();
+        let state = env.state_dir.to_string_lossy().into_owned();
+        let out = env.run_hwbox(&[
+            "doctor",
+            "--test-providers",
+            "--json",
+            "--config",
+            &cfg,
+            "--state-dir",
+            &state,
+        ]);
+        assert!(out.status.success());
+        let doc: Value = serde_json::from_slice(&out.stdout).expect("parse doctor json (39c)");
+        let entry = &doc["provider_tests"][0];
+        assert_eq!(entry["status"], "OK");
+        assert_eq!(entry["timeout_ms"], 4000);
+        assert!(
+            entry.get("latency_warning").is_none() || entry["latency_warning"].is_null(),
+            "fast provider under 4000ms must emit NO latency_warning: {entry}"
+        );
+        assert!(
+            entry.get("cadence_note").is_none() || entry["cadence_note"].is_null(),
+            "fast provider must emit NO cadence_note: {entry}"
         );
     }
 }

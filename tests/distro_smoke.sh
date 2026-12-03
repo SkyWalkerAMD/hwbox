@@ -10,7 +10,7 @@ if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
 fi
 
 PKG="$1"
-EXPECTED_VERSION="${2:-0.3.1}"
+EXPECTED_VERSION="${2:-0.3.2}"
 
 if [ ! -f "$PKG" ]; then
     echo "error: package file not found: $PKG" >&2
@@ -82,12 +82,13 @@ for unit in \
     fi
 done
 
-echo "[smoke] Running offline doctor/collect/analyze/api checks in temporary state dir"
+echo "[smoke] Running offline doctor/collect/analyze/triage/api checks in temporary state dir"
 TMP_STATE="$(mktemp -d /tmp/hwbox-smoke.XXXXXX)"
 
 /usr/bin/hwbox doctor --state-dir "${TMP_STATE}" >/dev/null
 /usr/bin/hwbox collect --force --state-dir "${TMP_STATE}" >/dev/null
 /usr/bin/hwbox analyze latest --state-dir "${TMP_STATE}" >/dev/null
+/usr/bin/hwbox triage --help >/dev/null
 
 API_STDOUT="${TMP_STATE}/api-status.out"
 API_STDERR="${TMP_STATE}/api-status.err"

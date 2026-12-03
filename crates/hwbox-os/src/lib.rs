@@ -12,6 +12,13 @@ pub mod traits;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
+pub use chipset_reset::probe_chipset_reset_with_logs_and_source;
+pub use kmsg_reader::read_boot_kmsg_head;
+pub use pstore_kdump::{
+    probe_hwmon_snapshot, read_current_boot_kernel_journal_head, read_previous_journald_kernel_err,
+    read_previous_journald_kernel_logs, read_previous_journald_last_line,
+    read_previous_journald_pid1_logs, read_previous_journald_tail, truncate_utf8_bytes,
+};
 pub use traits::{
     kernel_monotonic_ns, timespec_to_mono_ns, Clock, IpmiTransport, MockClock, NvmeTransport,
     OsError, ReadOnlyIpmiCmd, SysfsAccess, SystemClock,

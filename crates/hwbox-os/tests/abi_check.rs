@@ -254,6 +254,7 @@ fn chipset_reset_skips_on_integrity_and_confidentiality_lockdown() {
             watchdog_bootstatus: None,
             source: "pci_config_sysfs".to_string(),
             flags: vec!["PWR_FLR".to_string(), "SYSPWR_FLR".to_string()],
+            raw_line: None,
         })
     );
 

@@ -63,6 +63,35 @@
         }
       ]
     },
+    "blackbox_tail_summary": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/definitions/BlackboxTailSummary"
+        }
+      ]
+    },
+    "same_boot_force": {
+      "type": "boolean"
+    },
+    "boot_continuity": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/definitions/BootContinuity"
+        }
+      ]
+    },
+    "raw_snapshots": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/RawSnapshotEntry"
+      }
+    },
     "baseline_snapshot": {
       "description": "Optional baseline telemetry snapshot captured from a drop-in provider baseline_command, or null."
     },
@@ -207,6 +236,9 @@
           "items": {
             "type": "string"
           }
+        },
+        "recovered_via": {
+          "type": ["string", "null"]
         }
       }
     },
@@ -235,7 +267,164 @@
         },
         "bmc_sample_s": {
           "type": ["integer", "null"]
+        },
+        "dual_clock_detected": {
+          "type": "boolean"
         }
+      }
+    },
+    "BlackboxTailSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "boot_id_hash",
+        "matched_frames",
+        "window_sec",
+        "window_frames",
+        "tail_wall_utc",
+        "tail_mono_ns",
+        "provider_kind",
+        "provider_state",
+        "pkg_power_w",
+        "psu_input_w",
+        "cpu_temp_c",
+        "dimm_temp_c",
+        "vrm_temp_c",
+        "core_freq_mhz",
+        "min_vcore_mv",
+        "delta_pkg_power_w",
+        "delta_cpu_busy_pct",
+        "throttle_flags",
+        "throttle_reported",
+        "missing_metrics",
+        "precursor_soft_errors_5m"
+      ],
+      "properties": {
+        "boot_id_hash": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "matched_frames": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "window_sec": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "window_frames": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "tail_wall_utc": {
+          "type": ["string", "null"]
+        },
+        "tail_mono_ns": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "integer", "minimum": 0 }
+          ]
+        },
+        "provider_kind": {
+          "type": ["string", "null"]
+        },
+        "provider_state": {
+          "type": ["string", "null"]
+        },
+        "pkg_power_w": {
+          "type": ["number", "null"]
+        },
+        "psu_input_w": {
+          "type": ["number", "null"]
+        },
+        "cpu_temp_c": {
+          "type": ["number", "null"]
+        },
+        "dimm_temp_c": {
+          "type": ["number", "null"]
+        },
+        "vrm_temp_c": {
+          "type": ["number", "null"]
+        },
+        "core_freq_mhz": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+          ]
+        },
+        "min_vcore_mv": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+          ]
+        },
+        "delta_pkg_power_w": {
+          "type": ["number", "null"]
+        },
+        "delta_cpu_busy_pct": {
+          "type": ["number", "null"]
+        },
+        "throttle_flags": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "throttle_reported": {
+          "type": "boolean"
+        },
+        "missing_metrics": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "precursor_soft_errors_5m": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "BootContinuity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "prev_boot_start_s",
+        "prev_boot_start_utc",
+        "prev_boot_end_s",
+        "prev_boot_end_utc",
+        "prev_boot_end_source",
+        "prev_boot_uptime_s",
+        "curr_boot_start_s",
+        "curr_boot_start_utc",
+        "downtime_s",
+        "consecutive_unclean_boots",
+        "recent_boots_examined"
+      ],
+      "properties": {
+        "prev_boot_start_s": { "type": ["integer", "null"] },
+        "prev_boot_start_utc": { "type": ["string", "null"] },
+        "prev_boot_end_s": { "type": ["integer", "null"] },
+        "prev_boot_end_utc": { "type": ["string", "null"] },
+        "prev_boot_end_source": { "type": ["string", "null"] },
+        "prev_boot_uptime_s": { "type": ["integer", "null"] },
+        "curr_boot_start_s": { "type": ["integer", "null"] },
+        "curr_boot_start_utc": { "type": ["string", "null"] },
+        "downtime_s": { "type": ["integer", "null"] },
+        "consecutive_unclean_boots": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "recent_boots_examined": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "RawSnapshotEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "filename",
+        "status",
+        "bytes"
+      ],
+      "properties": {
+        "filename": { "type": "string", "minLength": 1 },
+        "status": { "$ref": "#/definitions/CollectorState" },
+        "bytes": { "type": "integer", "minimum": 0 },
+        "detail": { "type": ["string", "null"] }
       }
     },
     "SilentResetSummary": {

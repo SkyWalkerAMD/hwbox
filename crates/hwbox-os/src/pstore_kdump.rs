@@ -19,6 +19,18 @@ pub const JOURNALCTL_TIMEOUT_MS: u64 = 5_000;
 /// Hard upper bound (4 MiB) on captured `journalctl` stdout bytes.
 pub const MAX_JOURNALCTL_STDOUT_BYTES: usize = 4 * 1024 * 1024;
 
+/// Truncate `s` to at most `max_bytes` UTF-8 bytes on a valid character boundary (never panics).
+pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
 #[cfg(any(target_os = "linux", test))]
 const MAX_JOURNALCTL_STDERR_BYTES: usize = 64 * 1024;
 
@@ -369,6 +381,57 @@ fn run_command_bounded(
     })
 }
 
+#[cfg(target_os = "linux")]
+fn run_journalctl_bounded(
+    args: &[&str],
+    timeout_ms: u64,
+    max_bytes: usize,
+    not_found_label: &str,
+) -> Result<String, OsError> {
+    if max_bytes == 0 {
+        return Ok(String::new());
+    }
+
+    let bin = ["/usr/bin/journalctl", "/bin/journalctl"]
+        .into_iter()
+        .find(|p| Path::new(p).is_file())
+        .unwrap_or("journalctl");
+
+    let mut cmd = Command::new(bin);
+    cmd.env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("LC_ALL", "C")
+        .args(args);
+
+    let output = run_command_bounded(
+        &mut cmd,
+        "journalctl",
+        Duration::from_millis(timeout_ms),
+        max_bytes.saturating_add(4),
+        MAX_JOURNALCTL_STDERR_BYTES,
+    )?;
+
+    if output.status.success() {
+        let text = String::from_utf8_lossy(&output.stdout);
+        return Ok(truncate_utf8_bytes(&text, max_bytes));
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("no persistent journal")
+        || lower.contains("failed to look up boot")
+        || lower.contains("not found")
+        || lower.contains("no entries")
+    {
+        return Err(OsError::NotFound(format!("{not_found_label}: {stderr}")));
+    }
+
+    Err(OsError::Io(format!(
+        "journalctl exited with {}: {stderr}",
+        output.status
+    )))
+}
+
 /// Read previous-boot kernel/system logs via `journalctl -b -1 --no-pager -o short-unix -n 5000`
 /// using a sanitized environment, a 5-second wall-clock timeout, and a 4 MiB stdout cap. Returns
 /// [`OsError::NotFound`] if `journalctl` or previous-boot journal data is unavailable.
@@ -380,43 +443,254 @@ pub fn read_previous_journald_logs() -> Result<String, OsError> {
 
     #[cfg(target_os = "linux")]
     {
-        let bin = ["/usr/bin/journalctl", "/bin/journalctl"]
-            .into_iter()
-            .find(|p| Path::new(p).is_file())
-            .unwrap_or("journalctl");
-
-        let mut cmd = Command::new(bin);
-        cmd.env_clear()
-            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-            .env("LC_ALL", "C")
-            .args(["-b", "-1", "--no-pager", "-o", "short-unix", "-n", "5000"]);
-
-        let output = run_command_bounded(
-            &mut cmd,
-            "journalctl",
-            Duration::from_millis(JOURNALCTL_TIMEOUT_MS),
+        run_journalctl_bounded(
+            &["-b", "-1", "--no-pager", "-o", "short-unix", "-n", "5000"],
+            JOURNALCTL_TIMEOUT_MS,
             MAX_JOURNALCTL_STDOUT_BYTES,
-            MAX_JOURNALCTL_STDERR_BYTES,
-        )?;
-
-        if output.status.success() {
-            return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
-        }
-
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let lower = stderr.to_ascii_lowercase();
-        if lower.contains("no persistent journal")
-            || lower.contains("failed to look up boot")
-            || lower.contains("not found")
-        {
-            return Err(OsError::NotFound(format!("journald -b -1: {stderr}")));
-        }
-
-        Err(OsError::Io(format!(
-            "journalctl exited with {}: {stderr}",
-            output.status
-        )))
+            "journald -b -1",
+        )
     }
+}
+
+/// Read previous-boot PID 1 (`systemd[1]`) logs via
+/// `journalctl -b -1 _PID=1 --no-pager -o short-unix -n 5000` (CentOS 7.9 `systemd 219`
+/// compatible), filtering out user-session `systemd[<pid!=1>]` shutdown noise.
+pub fn read_previous_journald_pid1_logs() -> Result<String, OsError> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(OsError::NotFound("journalctl".to_string()))
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        run_journalctl_bounded(
+            &[
+                "-b",
+                "-1",
+                "_PID=1",
+                "--no-pager",
+                "-o",
+                "short-unix",
+                "-n",
+                "5000",
+            ],
+            JOURNALCTL_TIMEOUT_MS,
+            MAX_JOURNALCTL_STDOUT_BYTES,
+            "journald -b -1 _PID=1",
+        )
+    }
+}
+
+/// Read previous-boot kernel logs via `journalctl -b -1 -k --no-pager -o short-unix -n 5000`.
+pub fn read_previous_journald_kernel_logs() -> Result<String, OsError> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(OsError::NotFound("journalctl".to_string()))
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        run_journalctl_bounded(
+            &[
+                "-b",
+                "-1",
+                "-k",
+                "--no-pager",
+                "-o",
+                "short-unix",
+                "-n",
+                "5000",
+            ],
+            JOURNALCTL_TIMEOUT_MS,
+            MAX_JOURNALCTL_STDOUT_BYTES,
+            "journald -b -1 -k",
+        )
+    }
+}
+
+/// Read the single final entry of the previous boot via
+/// `journalctl -b -1 --no-pager -o short-unix -n 1` to obtain the exact terminal timestamp.
+pub fn read_previous_journald_last_line() -> Result<String, OsError> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(OsError::NotFound("journalctl".to_string()))
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        run_journalctl_bounded(
+            &["-b", "-1", "--no-pager", "-o", "short-unix", "-n", "1"],
+            2_000,
+            4096,
+            "journald -b -1 -n 1",
+        )
+    }
+}
+
+/// Read the trailing `max_lines` entries of the previous boot (`journalctl -b -1 -n <max_lines>
+/// --no-pager`) with strict timeout and UTF-8 char-boundary byte cap.
+pub fn read_previous_journald_tail(
+    max_lines: usize,
+    max_bytes: usize,
+    timeout_ms: u64,
+) -> Result<String, OsError> {
+    if max_lines == 0 || max_bytes == 0 {
+        return Ok(String::new());
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (max_lines, max_bytes, timeout_ms);
+        Err(OsError::NotFound("journalctl".to_string()))
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let n_str = max_lines.to_string();
+        run_journalctl_bounded(
+            &["-b", "-1", "-n", &n_str, "--no-pager"],
+            timeout_ms,
+            max_bytes,
+            "journald -b -1 tail",
+        )
+    }
+}
+
+/// Read previous-boot warning-or-higher kernel errors
+/// (`journalctl -b -1 -k -p warning..emerg -n <max_lines> --no-pager`) with strict timeout and
+/// UTF-8 char-boundary byte cap.
+pub fn read_previous_journald_kernel_err(
+    max_lines: usize,
+    max_bytes: usize,
+    timeout_ms: u64,
+) -> Result<String, OsError> {
+    if max_lines == 0 || max_bytes == 0 {
+        return Ok(String::new());
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (max_lines, max_bytes, timeout_ms);
+        Err(OsError::NotFound("journalctl".to_string()))
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let n_str = max_lines.to_string();
+        run_journalctl_bounded(
+            &[
+                "-b",
+                "-1",
+                "-k",
+                "-p",
+                "warning..emerg",
+                "-n",
+                &n_str,
+                "--no-pager",
+            ],
+            timeout_ms,
+            max_bytes,
+            "journald -b -1 -k warning..emerg",
+        )
+    }
+}
+
+/// Read current-boot kernel journal entries (`journalctl -b 0 -k --no-pager -n <max_lines>`)
+/// with strict timeout and UTF-8 char-boundary byte cap (used as fallback when `/dev/kmsg` head
+/// lacks early boot messages).
+pub fn read_current_boot_kernel_journal_head(
+    max_lines: usize,
+    max_bytes: usize,
+    timeout_ms: u64,
+) -> Result<String, OsError> {
+    if max_lines == 0 || max_bytes == 0 {
+        return Ok(String::new());
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (max_lines, max_bytes, timeout_ms);
+        Err(OsError::NotFound("journalctl".to_string()))
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let n_str = max_lines.to_string();
+        run_journalctl_bounded(
+            &["-b", "0", "-k", "--no-pager", "-n", &n_str],
+            timeout_ms,
+            max_bytes,
+            "journald -b 0 -k",
+        )
+    }
+}
+
+/// Pure read-only walk of `sys/class/hwmon/hwmon*` (0 subprocesses, sorted, capped at `max_bytes`
+/// on a UTF-8 character boundary), reading `name`, `temp*_input`, `power*_input`, `fan*_input`,
+/// and optional `*_label` attributes.
+pub fn probe_hwmon_snapshot(sysfs: &dyn SysfsAccess, max_bytes: usize) -> Option<String> {
+    if max_bytes == 0 {
+        return None;
+    }
+
+    let entries = sysfs.list_dir("sys/class/hwmon").ok()?;
+    let mut out = String::new();
+
+    for hwmon in entries {
+        if !hwmon.starts_with("hwmon") {
+            continue;
+        }
+        let dir = format!("sys/class/hwmon/{hwmon}");
+        let name = sysfs
+            .read_to_string(&format!("{dir}/name"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unknown".to_string());
+
+        let Ok(files) = sysfs.list_dir(&dir) else {
+            continue;
+        };
+
+        for file in files {
+            let is_target_input = file.ends_with("_input")
+                && (file.starts_with("temp")
+                    || file.starts_with("power")
+                    || file.starts_with("fan"));
+            if !is_target_input {
+                continue;
+            }
+            let Ok(val_raw) = sysfs.read_to_string(&format!("{dir}/{file}")) else {
+                continue;
+            };
+            let val = val_raw.trim();
+            if val.is_empty() {
+                continue;
+            }
+
+            let label = file
+                .strip_suffix("_input")
+                .and_then(|prefix| sysfs.read_to_string(&format!("{dir}/{prefix}_label")).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            let line = match label {
+                Some(lbl) => format!("{hwmon} ({name}) {file} [{lbl}] = {val}\n"),
+                None => format!("{hwmon} ({name}) {file} = {val}\n"),
+            };
+
+            if out.len() + line.len() > max_bytes {
+                let remaining = max_bytes.saturating_sub(out.len());
+                if remaining > 0 {
+                    out.push_str(&truncate_utf8_bytes(&line, remaining));
+                }
+                return (!out.is_empty()).then_some(out);
+            }
+            out.push_str(&line);
+        }
+    }
+
+    (!out.is_empty()).then_some(out)
 }
 
 #[cfg(test)]
@@ -691,6 +965,63 @@ mod tests {
         assert!(is_host_shutting_down_with_override(&sysfs, None));
         // Override "0" forces false even when scheduled file exists
         assert!(!is_host_shutting_down_with_override(&sysfs, Some("0")));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn truncate_utf8_bytes_never_panics_on_multibyte_boundaries() {
+        let s = "abc中文🔥def";
+        for cap in 0..=s.len() + 2 {
+            let cut = truncate_utf8_bytes(s, cap);
+            assert!(cut.len() <= cap);
+            assert!(s.starts_with(&cut));
+        }
+        assert_eq!(truncate_utf8_bytes("hello", 10), "hello");
+        assert_eq!(truncate_utf8_bytes("中文", 2), "");
+        assert_eq!(truncate_utf8_bytes("中文", 3), "中");
+        assert_eq!(truncate_utf8_bytes("中文", 5), "中");
+        assert_eq!(truncate_utf8_bytes("中文", 6), "中文");
+    }
+
+    #[test]
+    fn probe_hwmon_snapshot_walks_sorted_sensors_and_respects_cap() {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "hwbox-hwmon-probe-test-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let sysfs = RealSysfs::with_root(&root);
+        assert!(probe_hwmon_snapshot(&sysfs, 32 * 1024).is_none());
+
+        fs::create_dir_all(root.join("sys/class/hwmon/hwmon0")).unwrap();
+        fs::write(root.join("sys/class/hwmon/hwmon0/name"), b"k10temp\n").unwrap();
+        fs::write(root.join("sys/class/hwmon/hwmon0/temp1_label"), b"Tctl\n").unwrap();
+        fs::write(root.join("sys/class/hwmon/hwmon0/temp1_input"), b"64500\n").unwrap();
+        fs::write(
+            root.join("sys/class/hwmon/hwmon0/power1_input"),
+            b"285000000\n",
+        )
+        .unwrap();
+        fs::write(root.join("sys/class/hwmon/hwmon0/ignored_attr"), b"99\n").unwrap();
+
+        fs::create_dir_all(root.join("sys/class/hwmon/hwmon1")).unwrap();
+        fs::write(root.join("sys/class/hwmon/hwmon1/name"), b"nct6775\n").unwrap();
+        fs::write(root.join("sys/class/hwmon/hwmon1/fan1_label"), b"CPU_FAN\n").unwrap();
+        fs::write(root.join("sys/class/hwmon/hwmon1/fan1_input"), b"1850\n").unwrap();
+
+        let snap = probe_hwmon_snapshot(&sysfs, 32 * 1024).expect("hwmon snapshot");
+        assert!(snap.contains("hwmon0 (k10temp) power1_input = 285000000"));
+        assert!(snap.contains("hwmon0 (k10temp) temp1_input [Tctl] = 64500"));
+        assert!(snap.contains("hwmon1 (nct6775) fan1_input [CPU_FAN] = 1850"));
+        assert!(!snap.contains("ignored_attr"));
+
+        // Verify strict byte cap
+        let capped = probe_hwmon_snapshot(&sysfs, 32).expect("capped snapshot");
+        assert!(capped.len() <= 32);
 
         let _ = fs::remove_dir_all(&root);
     }

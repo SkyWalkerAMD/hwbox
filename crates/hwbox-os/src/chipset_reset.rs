@@ -67,6 +67,8 @@ pub struct ChipsetResetReading {
     pub watchdog_bootstatus: Option<u32>,
     pub source: String,
     pub flags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_line: Option<String>,
 }
 
 /// Outcome of probing chipset reset registers in read-only mode.
@@ -330,20 +332,22 @@ fn decode_intel_pmcon_flags(gen_pmcon_a: u32, gen_pmcon_b: u32) -> Vec<String> {
     flags
 }
 
-fn decode_amd_s5_flags(raw: u32) -> Vec<String> {
-    let bits: [(u32, &str); 12] = [
-        (2, "THERMAL_TRIP"),
+/// Decode AMD FCH `S5_RESET_STATUS` bits calibrated to Linux `arch/x86/kernel/cpu/amd.c`.
+pub fn decode_amd_s5_flags(raw: u32) -> Vec<String> {
+    let bits: [(u32, &str); 13] = [
+        (0, "THERMAL_TRIP"),
+        (1, "POWER_BTN"),
+        (2, "SHUTDOWN"),
         (4, "USER_RESET"),
-        (9, "FAIL_BOOT_RST"),
+        (9, "INT_THERMAL_TRIP"),
         (16, "PIN_RST"),
-        (17, "POWER_BTN"),
-        (18, "SHUTDOWN"),
-        (21, "WATCHDOG_RST"),
+        (20, "SW_CF9"),
+        (21, "ACPI_PWR_STATE"),
         (22, "SOFTWARE_RST"),
-        (24, "SYNC_FLOOD"),
-        (25, "MP1_WDT"),
-        (27, "PWR_GOOD_FAIL"),
-        (29, "INT_THERMAL_TRIP"),
+        (23, "TRIPLE_FAULT"),
+        (24, "PWR_GOOD_FAIL"),
+        (27, "SYNC_FLOOD"),
+        (29, "WATCHDOG_RST"),
     ];
     let mut flags = Vec::new();
     for (bit, name) in bits {
@@ -357,8 +361,8 @@ fn decode_amd_s5_flags(raw: u32) -> Vec<String> {
 fn extract_hex_after_marker(line: &str, marker_lower: &str) -> Option<u32> {
     let lower = line.to_ascii_lowercase();
     let idx = lower.find(marker_lower)?;
-    let rest = &line[idx + marker_lower.len()..];
-    let trimmed = rest.trim_start_matches([' ', '\t', '=', ':']);
+    let rest = line.get(idx + marker_lower.len()..)?;
+    let trimmed = rest.trim_start_matches([' ', '\t', '=', ':', '[']);
     let token: String = trimmed
         .chars()
         .take_while(|c| c.is_ascii_hexdigit() || *c == 'x' || *c == 'X')
@@ -376,25 +380,32 @@ fn extract_hex_after_marker(line: &str, marker_lower: &str) -> Option<u32> {
     u32::from_str_radix(hex, 16).ok()
 }
 
-fn extract_amd_s5_from_log_lines(lines: &[String]) -> Option<u32> {
-    let mut saw_sync_flood = false;
+/// Extract an AMD FCH `S5_RESET_STATUS` value and its raw kernel/journal log line (0 regex).
+///
+/// Supports `Previous system reset reason [0x...]`, `Previous system reset reason: 0x...`,
+/// `S5_RESET_STATUS=0x...`, `PMxC0=0x...`, and a `SyncFlood` text fallback (`1 << 27`).
+pub fn extract_amd_s5_from_log_lines(lines: &[String]) -> Option<(u32, String)> {
+    let mut sync_flood_line: Option<String> = None;
     for line in lines {
-        if let Some(val) = extract_hex_after_marker(line, "s5_reset_status")
+        if let Some(val) = extract_hex_after_marker(line, "previous system reset reason")
+            .or_else(|| extract_hex_after_marker(line, "s5_reset_status"))
             .or_else(|| extract_hex_after_marker(line, "pmxc0"))
         {
             if val != u32::MAX {
-                return Some(val);
+                return Some((val, line.trim().to_string()));
             }
         }
-        let lower = line.to_ascii_lowercase();
-        if lower.contains("syncflood")
-            || lower.contains("sync flood")
-            || lower.contains("sync_flood")
-        {
-            saw_sync_flood = true;
+        if sync_flood_line.is_none() {
+            let lower = line.to_ascii_lowercase();
+            if lower.contains("syncflood")
+                || lower.contains("sync flood")
+                || lower.contains("sync_flood")
+            {
+                sync_flood_line = Some(line.trim().to_string());
+            }
         }
     }
-    saw_sync_flood.then_some(1u32 << 24)
+    sync_flood_line.map(|raw| (1u32 << 27, raw))
 }
 
 fn read_amd_s5_sysfs_attr(sysfs: &dyn SysfsAccess, bdf: &str) -> Option<u32> {
@@ -439,11 +450,21 @@ pub fn probe_chipset_reset(sysfs: &dyn SysfsAccess) -> ChipsetResetStatus {
 }
 
 /// Probe chipset reset status registers with optional kernel/journal log lines (used to extract
-/// AMD FCH `S5_RESET_STATUS` / `PMxC0` / `SyncFlood` messages without accessing raw physical
-/// memory or legacy I/O ports).
+/// AMD FCH `S5_RESET_STATUS` / `PMxC0` / `Previous system reset reason` / `SyncFlood` messages
+/// without accessing raw physical memory or legacy I/O ports).
 pub fn probe_chipset_reset_with_logs(
     sysfs: &dyn SysfsAccess,
     log_lines: &[String],
+) -> ChipsetResetStatus {
+    probe_chipset_reset_with_logs_and_source(sysfs, log_lines, "amd_kmsg_log")
+}
+
+/// Probe chipset reset status registers with optional kernel/journal log lines and an explicit
+/// `log_source` label (e.g. `"boot0_kmsg"`, `"boot0_journalctl"`, `"amd_kmsg_log"`).
+pub fn probe_chipset_reset_with_logs_and_source(
+    sysfs: &dyn SysfsAccess,
+    log_lines: &[String],
+    log_source: &str,
 ) -> ChipsetResetStatus {
     // STEP 1: Enforce kernel lockdown gate before touching any PCI device files.
     let mode = detect_lockdown_mode(sysfs);
@@ -578,6 +599,7 @@ pub fn probe_chipset_reset_with_logs(
                 watchdog_bootstatus,
                 source: "pci_config_sysfs".to_string(),
                 flags,
+                raw_line: None,
             });
         }
 
@@ -591,20 +613,34 @@ pub fn probe_chipset_reset_with_logs(
             let watchdog_bootstatus = sp5100.and_then(|w| w.bootstatus);
             let has_wdt_status = watchdog_bootstatus.is_some_and(|v| v != 0);
 
-            let mut combined_logs: Vec<String> = log_lines.to_vec();
-            if let Ok(fixture_log) = sysfs.read_to_string("hwbox_fixture/chipset/amd_kmsg.log") {
-                combined_logs.extend(fixture_log.lines().map(ToOwned::to_owned));
-            }
-            let log_s5 = extract_amd_s5_from_log_lines(&combined_logs);
-
-            let (amd_s5, source) = if let Some(val) = sysfs_s5 {
-                (Some(val), Some("amd_sysfs"))
-            } else if let Some(val) = log_s5 {
-                (Some(val), Some("amd_kmsg_log"))
-            } else if has_wdt_status {
-                (None, Some("watchdog_bootstatus"))
+            let direct_log_s5 = extract_amd_s5_from_log_lines(log_lines);
+            let fixture_log_s5 = if direct_log_s5.is_none() {
+                sysfs
+                    .read_to_string("hwbox_fixture/chipset/amd_kmsg.log")
+                    .ok()
+                    .and_then(|text| {
+                        let lines: Vec<String> = text.lines().map(ToOwned::to_owned).collect();
+                        extract_amd_s5_from_log_lines(&lines)
+                    })
             } else {
-                (None, None)
+                None
+            };
+
+            let (amd_s5, source, raw_line) = if let Some(val) = sysfs_s5 {
+                (Some(val), Some("amd_sysfs"), None)
+            } else if let Some((val, raw)) = direct_log_s5 {
+                let src = if log_source.is_empty() {
+                    "amd_kmsg_log"
+                } else {
+                    log_source
+                };
+                (Some(val), Some(src), Some(raw))
+            } else if let Some((val, raw)) = fixture_log_s5 {
+                (Some(val), Some("amd_kmsg_log"), Some(raw))
+            } else if has_wdt_status {
+                (None, Some("watchdog_bootstatus"), None)
+            } else {
+                (None, None, None)
             };
 
             if let Some(src) = source {
@@ -622,6 +658,7 @@ pub fn probe_chipset_reset_with_logs(
                     watchdog_bootstatus,
                     source: src.to_string(),
                     flags,
+                    raw_line,
                 });
             }
 
@@ -653,6 +690,7 @@ pub fn probe_chipset_reset_with_logs(
                 watchdog_bootstatus,
                 source: "watchdog_bootstatus".to_string(),
                 flags: Vec::new(),
+                raw_line: None,
             });
         }
         return ChipsetResetStatus::SkippedRequiresKernelInterface {
@@ -968,6 +1006,7 @@ mod tests {
                     "HOST_RST_STS".to_string(),
                     "DISB".to_string(),
                 ],
+                raw_line: None,
             })
         );
 
@@ -1223,34 +1262,72 @@ mod tests {
             "AMD FCH config must not be opened"
         );
 
-        // 2. AMD FCH with read-only sysfs attribute (SyncFlood + ThermalTrip)
+        // 2. AMD FCH with read-only sysfs attribute (SyncFlood bit 27 + ThermalTrip bit 0)
         let mut sysfs_amd = MemSysfs::default();
         sysfs_amd.insert_dir("sys/bus/pci/devices", &["0000:00:14.3"]);
         sysfs_amd.insert_text("sys/bus/pci/devices/0000:00:14.3/vendor", "0x1022\n");
         sysfs_amd.insert_text("sys/bus/pci/devices/0000:00:14.3/device", "0x790e\n");
         sysfs_amd.insert_text(
             "sys/bus/pci/devices/0000:00:14.3/s5_reset_status",
-            "0x01000004\n",
+            "0x08000001\n",
         );
         let ChipsetResetStatus::Ok(reading) = probe_chipset_reset(&sysfs_amd) else {
             panic!("expected Ok from AMD sysfs attr");
         };
         assert_eq!(reading.platform, ChipsetPlatform::AmdFch);
         assert_eq!(reading.source, "amd_sysfs");
-        assert_eq!(reading.amd_s5_reset_status, Some(0x0100_0004));
+        assert_eq!(reading.amd_s5_reset_status, Some(0x0800_0001));
+        assert_eq!(reading.raw_line, None);
         assert!(reading.flags.contains(&"SYNC_FLOOD".to_string()));
         assert!(reading.flags.contains(&"THERMAL_TRIP".to_string()));
 
-        // 3. AMD FCH with kmsg/journal log extraction
-        let logs = vec!["kernel: amd_fch: S5_RESET_STATUS=0x28000000".to_string()];
+        // 3. AMD FCH with kmsg/journal log extraction (Watchdog bit 29 + PwrGoodFail bit 24 + TripleFault bit 23)
+        let logs = vec!["kernel: amd_fch: S5_RESET_STATUS=0x21800000".to_string()];
         let ChipsetResetStatus::Ok(log_reading) = probe_chipset_reset_with_logs(&mmio, &logs)
         else {
             panic!("expected Ok from AMD kmsg log");
         };
         assert_eq!(log_reading.source, "amd_kmsg_log");
-        assert_eq!(log_reading.amd_s5_reset_status, Some(0x2800_0000));
+        assert_eq!(log_reading.amd_s5_reset_status, Some(0x2180_0000));
+        assert_eq!(
+            log_reading.raw_line.as_deref(),
+            Some("kernel: amd_fch: S5_RESET_STATUS=0x21800000")
+        );
+        assert!(log_reading.flags.contains(&"WATCHDOG_RST".to_string()));
         assert!(log_reading.flags.contains(&"PWR_GOOD_FAIL".to_string()));
-        assert!(log_reading.flags.contains(&"INT_THERMAL_TRIP".to_string()));
+        assert!(log_reading.flags.contains(&"TRIPLE_FAULT".to_string()));
+
+        // 3b. Real Linux kernel x86/amd boot0 line: Previous system reset reason [0x00300800]
+        let boot0_logs = vec![
+            "6,120,250000,-;x86/amd: Previous system reset reason [0x00300800]: ACPI power state / SW CF9"
+                .to_string(),
+        ];
+        let ChipsetResetStatus::Ok(boot0_reading) =
+            probe_chipset_reset_with_logs_and_source(&mmio, &boot0_logs, "boot0_kmsg")
+        else {
+            panic!("expected Ok from boot0_kmsg");
+        };
+        assert_eq!(boot0_reading.source, "boot0_kmsg");
+        assert_eq!(boot0_reading.amd_s5_reset_status, Some(0x0030_0800));
+        assert!(boot0_reading
+            .raw_line
+            .as_deref()
+            .unwrap_or("")
+            .contains("Previous system reset reason [0x00300800]"));
+        assert_eq!(
+            boot0_reading.flags,
+            vec!["SW_CF9".to_string(), "ACPI_PWR_STATE".to_string()]
+        );
+
+        // 3c. SyncFlood text fallback sets calibrated bit 27 (0x0800_0000)
+        let sf_logs = vec!["kernel: [0.123] amd_fch: SyncFlood reset detected".to_string()];
+        assert_eq!(
+            extract_amd_s5_from_log_lines(&sf_logs),
+            Some((
+                1u32 << 27,
+                "kernel: [0.123] amd_fch: SyncFlood reset detected".to_string()
+            ))
+        );
 
         // 4. AMD FCH with sp5100_tco watchdog bootstatus fallback
         let mut wdt_amd = MemSysfs::default();

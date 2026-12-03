@@ -59,6 +59,62 @@ impl IncidentStore {
             .map_err(|e| format!("failed to write last_boot_id: {e}"))
     }
 
+    pub fn read_prev_boot_id(&self) -> Option<String> {
+        let path = self.state_dir.join("prev_boot_id");
+        let raw = fs::read_to_string(path).ok()?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+
+    pub fn write_prev_boot_id(&self, boot_id: &str) -> Result<(), String> {
+        fs::create_dir_all(&self.state_dir).map_err(|e| {
+            format!(
+                "failed to create state dir {}: {e}",
+                self.state_dir.display()
+            )
+        })?;
+        let path = self.state_dir.join("prev_boot_id");
+        let payload = format!("{}\n", boot_id.trim());
+        write_file_atomic(&path, payload.as_bytes())
+            .map_err(|e| format!("failed to write prev_boot_id: {e}"))
+    }
+
+    /// Resolve the most recent distinct previous `boot_id` (`!= current_boot_id`) across
+    /// persisted `prev_boot_id`, `last_boot_id`, and stored incident history so same-boot
+    /// `collect --force` never overwrites `prev_boot_id` with `current_boot_id`.
+    pub fn resolve_prev_distinct_boot_id(&self, current_boot_id: &str) -> Option<String> {
+        let cur = current_boot_id.trim();
+        if let Some(prev) = self.read_prev_boot_id() {
+            if prev != cur {
+                return Some(prev);
+            }
+        }
+        if let Some(last) = self.read_last_boot_id() {
+            if last != cur {
+                return Some(last);
+            }
+        }
+        if let Ok(ids) = self.list_incidents() {
+            for id in ids {
+                if let Ok(Some(report)) = self.try_load_incident(&id) {
+                    if !report.boot_id.is_empty() && report.boot_id != cur {
+                        return Some(report.boot_id);
+                    }
+                    if let Some(prev) = report.prev_boot_id {
+                        if !prev.is_empty() && prev != cur {
+                            return Some(prev);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub fn read_last_sel_record_id(&self) -> Option<u16> {
         let path = self.state_dir.join("last_sel_record_id");
         let raw = fs::read_to_string(path).ok()?;
@@ -424,9 +480,14 @@ mod tests {
                 primary_evidence_ids: Vec::new(),
                 secondary_evidence_ids: Vec::new(),
                 conflicts: Vec::new(),
+                recovered_via: None,
             },
             bmc_clock: BmcClockInfo::default(),
             silent_reset_summary: None,
+            blackbox_tail_summary: None,
+            same_boot_force: false,
+            boot_continuity: None,
+            raw_snapshots: Vec::new(),
             baseline_snapshot: None,
             correlations: Vec::new(),
             timeline: Vec::new(),
@@ -543,6 +604,48 @@ mod tests {
             .write_last_sel_record_id(0x0123)
             .expect("write sel id");
         assert_eq!(store.read_last_sel_record_id(), Some(0x0123));
+
+        assert_eq!(store.read_prev_boot_id(), None);
+        store
+            .write_prev_boot_id("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+            .expect("write prev boot id");
+        assert_eq!(
+            store.read_prev_boot_id().as_deref(),
+            Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_prev_distinct_boot_id_preserves_distinct_boot_and_falls_back_to_incidents() {
+        let dir = temp_state_dir("prev-distinct");
+        let store = IncidentStore::new(dir.clone(), 10);
+
+        // First boot with no prior history -> None (never returns current boot)
+        store.write_last_boot_id("boot-a").expect("write last");
+        assert_eq!(store.resolve_prev_distinct_boot_id("boot-a"), None);
+
+        // Save an incident for boot-a, then move last_boot_id to boot-b without writing prev_boot_id
+        // (simulates legacy v0.3.1 state_dir upgrade).
+        let id_a = store.allocate_incident_id(1_700_000_000, "boot-a");
+        let rep_a = sample_report(id_a, 1_700_000_000, "boot-a");
+        store.save_incident(&rep_a, &[]).expect("save boot-a");
+        store.write_last_boot_id("boot-b").expect("write boot-b");
+
+        assert_eq!(
+            store.resolve_prev_distinct_boot_id("boot-b").as_deref(),
+            Some("boot-a")
+        );
+
+        // Explicit prev_boot_id wins when distinct
+        store
+            .write_prev_boot_id("boot-prev-explicit")
+            .expect("write explicit prev");
+        assert_eq!(
+            store.resolve_prev_distinct_boot_id("boot-b").as_deref(),
+            Some("boot-prev-explicit")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

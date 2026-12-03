@@ -94,6 +94,32 @@ pub enum Confidence {
     Low,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// Convert Unix epoch seconds to UTC ISO-8601 `YYYY-MM-DDTHH:MM:SSZ` (zero external deps).
+pub fn format_utc_iso8601(unix_s: i64) -> String {
+    let days = unix_s.div_euclid(86_400);
+    let secs_of_day = unix_s.rem_euclid(86_400) as u32;
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = y + i64::from(month <= 2);
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Verdict {
     pub priority: VerdictPriority,
@@ -103,6 +129,8 @@ pub struct Verdict {
     pub primary_evidence_ids: Vec<String>,
     pub secondary_evidence_ids: Vec<String>,
     pub conflicts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovered_via: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +140,59 @@ pub struct BmcClockInfo {
     pub delta_s: Option<i64>,
     pub host_sample_s: Option<i64>,
     pub bmc_sample_s: Option<i64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dual_clock_detected: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BlackboxTailSummary {
+    pub boot_id_hash: u64,
+    pub matched_frames: usize,
+    pub window_sec: u64,
+    pub window_frames: usize,
+    pub tail_wall_utc: Option<String>,
+    pub tail_mono_ns: Option<u64>,
+    pub provider_kind: Option<String>,
+    pub provider_state: Option<String>,
+    pub pkg_power_w: Option<f64>,
+    pub psu_input_w: Option<f64>,
+    pub cpu_temp_c: Option<f64>,
+    pub dimm_temp_c: Option<f64>,
+    pub vrm_temp_c: Option<f64>,
+    pub core_freq_mhz: Option<u32>,
+    pub min_vcore_mv: Option<u32>,
+    pub delta_pkg_power_w: Option<f64>,
+    pub delta_cpu_busy_pct: Option<f64>,
+    pub throttle_flags: u32,
+    pub throttle_reported: bool,
+    #[serde(default)]
+    pub missing_metrics: Vec<String>,
+    #[serde(default)]
+    pub precursor_soft_errors_5m: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootContinuity {
+    pub prev_boot_start_s: Option<i64>,
+    pub prev_boot_start_utc: Option<String>,
+    pub prev_boot_end_s: Option<i64>,
+    pub prev_boot_end_utc: Option<String>,
+    pub prev_boot_end_source: Option<String>,
+    pub prev_boot_uptime_s: Option<i64>,
+    pub curr_boot_start_s: Option<i64>,
+    pub curr_boot_start_utc: Option<String>,
+    pub downtime_s: Option<i64>,
+    pub consecutive_unclean_boots: u32,
+    pub recent_boots_examined: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawSnapshotEntry {
+    pub filename: String,
+    pub status: CollectorState,
+    pub bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -176,6 +257,14 @@ pub struct IncidentReport {
     pub verdict: Verdict,
     pub bmc_clock: BmcClockInfo,
     pub silent_reset_summary: Option<SilentResetSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blackbox_tail_summary: Option<BlackboxTailSummary>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub same_boot_force: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_continuity: Option<BootContinuity>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raw_snapshots: Vec<RawSnapshotEntry>,
     pub baseline_snapshot: Option<Value>,
     pub correlations: Vec<CorrelationGroup>,
     pub timeline: Vec<TimelineEntry>,

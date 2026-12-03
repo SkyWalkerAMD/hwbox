@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{
     discover_all_dropin_providers, load_psk_file, DiscoveredDropin, HwboxConfig,
-    MAX_REMOTE_UDP_TARGETS,
+    DEFAULT_DROPIN_TIMEOUT_MS, MAX_REMOTE_UDP_TARGETS,
 };
 use crate::telemetry::dropin_exec::{
     apply_json_map_to_frame, execute_dropin, run_baseline_command_checked, DropinExecError,
@@ -83,6 +83,16 @@ pub struct ProviderTestResult {
     pub security_detail: String,
     pub status: String,
     pub elapsed_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headroom_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cadence_note: Option<String>,
     pub fields_populated: usize,
     pub metrics_summary: Option<ProviderMetricsSummary>,
     pub baseline_status: Option<String>,
@@ -177,7 +187,13 @@ pub fn run(args: &[String]) -> i32 {
 
 /// Fast, zero-subprocess read-only readiness check (`test_providers = false`).
 pub fn run_doctor(cfg: &HwboxConfig, sysfs: &RealSysfs) -> DoctorReport {
-    run_doctor_with_options(cfg, sysfs, false, &SystemClock)
+    run_doctor_internal(cfg, sysfs, false, &SystemClock, true)
+}
+
+/// Fast, zero-subprocess read-only readiness check for `hwbox bundle` that NEVER opens or
+/// reads `remote_udp.psk_file` contents (inspects `symlink_metadata` only).
+pub fn run_doctor_no_secret_read(cfg: &HwboxConfig, sysfs: &RealSysfs) -> DoctorReport {
+    run_doctor_internal(cfg, sysfs, false, &SystemClock, false)
 }
 
 /// Full readiness check with optional live drop-in provider verification (`test_providers`).
@@ -189,6 +205,16 @@ pub fn run_doctor_with_options(
     sysfs: &RealSysfs,
     test_providers: bool,
     clock: &dyn Clock,
+) -> DoctorReport {
+    run_doctor_internal(cfg, sysfs, test_providers, clock, true)
+}
+
+fn run_doctor_internal(
+    cfg: &HwboxConfig,
+    sysfs: &RealSysfs,
+    test_providers: bool,
+    clock: &dyn Clock,
+    read_psk_contents: bool,
 ) -> DoctorReport {
     let mut checks = Vec::new();
 
@@ -397,6 +423,13 @@ pub fn run_doctor_with_options(
             ),
             hint: None,
         });
+    } else if sysfs.exists("sys/firmware/acpi/tables/HEST") {
+        checks.push(DoctorCheck {
+            name: "pcie_aer".to_string(),
+            status: "info".to_string(),
+            detail: "no PCIe AER counters in sysfs (APEI/HEST firmware-first; PCIe AER counters typically owned by firmware)".to_string(),
+            hint: None,
+        });
     } else {
         checks.push(DoctorCheck {
             name: "pcie_aer".to_string(),
@@ -476,7 +509,7 @@ pub fn run_doctor_with_options(
     }
 
     // 11. Remote UDP blackbox mirroring configuration (`[remote_udp]`)
-    checks.push(check_remote_udp_config(cfg));
+    checks.push(check_remote_udp_config(cfg, read_psk_contents));
 
     // 12. Telemetry provider discovery chain (read-only: never touch live watch ingest socket)
     let tm_clock = Arc::new(SystemClock);
@@ -499,7 +532,7 @@ pub fn run_doctor_with_options(
     }
 }
 
-fn check_remote_udp_config(cfg: &HwboxConfig) -> DoctorCheck {
+fn check_remote_udp_config(cfg: &HwboxConfig, read_psk_contents: bool) -> DoctorCheck {
     let ru = &cfg.remote_udp;
     if !ru.enabled {
         return DoctorCheck {
@@ -548,19 +581,42 @@ fn check_remote_udp_config(cfg: &HwboxConfig) -> DoctorCheck {
         }
     }
 
-    let mut psk_len: Option<usize> = None;
+    enum PskCheckOutcome {
+        NoneConfigured,
+        LoadedBytes(usize),
+        MetadataOnlyPresent,
+    }
+
+    let mut psk_outcome = PskCheckOutcome::NoneConfigured;
     if let Some(ref psk_path) = ru.psk_file {
-        match load_psk_file(psk_path) {
-            Ok(bytes) => {
-                psk_len = Some(bytes.len());
+        if read_psk_contents {
+            match load_psk_file(psk_path) {
+                Ok(bytes) => {
+                    psk_outcome = PskCheckOutcome::LoadedBytes(bytes.len());
+                }
+                Err(e) => {
+                    issues.push(format!("psk_file invalid: {e}"));
+                    hints.push(format!(
+                        "Ensure {} is a regular file with >= 16 bytes and owner-only permissions (`chmod 600 {}`)",
+                        psk_path.display(),
+                        psk_path.display()
+                    ));
+                }
             }
-            Err(e) => {
-                issues.push(format!("psk_file invalid: {e}"));
-                hints.push(format!(
-                    "Ensure {} is a regular file with >= 16 bytes and owner-only permissions (`chmod 600 {}`)",
-                    psk_path.display(),
-                    psk_path.display()
-                ));
+        } else {
+            // Strict metadata-only inspection: ZERO open()/read() calls on psk_file.
+            match check_psk_metadata_only(psk_path) {
+                Ok(()) => {
+                    psk_outcome = PskCheckOutcome::MetadataOnlyPresent;
+                }
+                Err(e) => {
+                    issues.push(format!("psk_file invalid: {e}"));
+                    hints.push(format!(
+                        "Ensure {} is a regular file with owner-only permissions (`chmod 600 {}`)",
+                        psk_path.display(),
+                        psk_path.display()
+                    ));
+                }
             }
         }
     }
@@ -574,8 +630,8 @@ fn check_remote_udp_config(cfg: &HwboxConfig) -> DoctorCheck {
         };
     }
 
-    match psk_len {
-        Some(len) => DoctorCheck {
+    match psk_outcome {
+        PskCheckOutcome::LoadedBytes(len) => DoctorCheck {
             name: "remote_udp".to_string(),
             status: "ok".to_string(),
             detail: format!(
@@ -584,7 +640,16 @@ fn check_remote_udp_config(cfg: &HwboxConfig) -> DoctorCheck {
             ),
             hint: None,
         },
-        None => DoctorCheck {
+        PskCheckOutcome::MetadataOnlyPresent => DoctorCheck {
+            name: "remote_udp".to_string(),
+            status: "ok".to_string(),
+            detail: format!(
+                "enabled with {} target(s), HMAC-SHA256 PSK path present (contents not read during bundle)",
+                non_empty_targets.len()
+            ),
+            hint: None,
+        },
+        PskCheckOutcome::NoneConfigured => DoctorCheck {
             name: "remote_udp".to_string(),
             status: "ok".to_string(),
             detail: format!(
@@ -599,12 +664,82 @@ fn check_remote_udp_config(cfg: &HwboxConfig) -> DoctorCheck {
     }
 }
 
+/// Strictly inspect `psk_file` using `fs::symlink_metadata` ONLY (zero `open`/`read` syscalls).
+fn check_psk_metadata_only(path: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("failed to stat PSK file {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("PSK file {} must not be a symlink", path.display()));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "PSK file {} must be a regular file",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        crate::config::check_psk_unix_mode(meta.permissions().mode(), path)?;
+    }
+    Ok(())
+}
+
 fn run_provider_tests(dirs: &[PathBuf], clock: &dyn Clock) -> Vec<ProviderTestResult> {
     let discovered = discover_all_dropin_providers(dirs);
     discovered
         .into_iter()
         .map(|item| test_single_dropin(item, clock))
         .collect()
+}
+
+/// Evaluate drop-in probe latency against configured `timeout_ms` for headroom and cadence diagnostics.
+pub(crate) fn evaluate_provider_latency(
+    elapsed_ms: u64,
+    configured_timeout_ms: u64,
+) -> (u64, u64, Option<u64>, Option<String>, Option<String>) {
+    let t = if configured_timeout_ms == 0 {
+        DEFAULT_DROPIN_TIMEOUT_MS
+    } else {
+        configured_timeout_ms
+    };
+    let headroom = t.saturating_sub(elapsed_ms);
+
+    let (recommended_timeout_ms, latency_warning) = if elapsed_ms.saturating_mul(100)
+        >= t.saturating_mul(55)
+        || headroom < 1500
+    {
+        let rec = (((elapsed_ms.saturating_mul(25) / 10).saturating_add(499)) / 500)
+            .saturating_mul(500)
+            .max(DEFAULT_DROPIN_TIMEOUT_MS);
+        let pct = elapsed_ms.saturating_mul(100).checked_div(t).unwrap_or(100);
+        (
+                Some(rec),
+                Some(format!(
+                    "[WARN] tight timeout headroom (elapsed={elapsed_ms}ms vs timeout_ms={t}, {pct}% used); recommend timeout_ms >= {rec}"
+                )),
+            )
+    } else {
+        (None, None)
+    };
+
+    let cadence_note = if elapsed_ms >= 1400 {
+        let period_ms = elapsed_ms.saturating_add(1000).max(elapsed_ms).max(1);
+        let approx_frames = (10_000u64 / period_ms).max(1);
+        Some(format!(
+            "low sampling density (~{approx_frames} frames/10s; near 3s slope 2-frame floor)"
+        ))
+    } else {
+        None
+    };
+
+    (
+        t,
+        headroom,
+        recommended_timeout_ms,
+        latency_warning,
+        cadence_note,
+    )
 }
 
 fn test_single_dropin(item: DiscoveredDropin, clock: &dyn Clock) -> ProviderTestResult {
@@ -630,6 +765,11 @@ fn test_single_dropin(item: DiscoveredDropin, clock: &dyn Clock) -> ProviderTest
             security_detail: err_msg.clone(),
             status: "FAILED".to_string(),
             elapsed_ms: None,
+            timeout_ms: None,
+            headroom_ms: None,
+            recommended_timeout_ms: None,
+            latency_warning: None,
+            cadence_note: None,
             fields_populated: 0,
             metrics_summary: None,
             baseline_status: None,
@@ -660,6 +800,11 @@ fn test_single_dropin(item: DiscoveredDropin, clock: &dyn Clock) -> ProviderTest
             security_detail,
             status: "DISABLED".to_string(),
             elapsed_ms: None,
+            timeout_ms: None,
+            headroom_ms: None,
+            recommended_timeout_ms: None,
+            latency_warning: None,
+            cadence_note: None,
             fields_populated: 0,
             metrics_summary: None,
             baseline_status: None,
@@ -678,6 +823,11 @@ fn test_single_dropin(item: DiscoveredDropin, clock: &dyn Clock) -> ProviderTest
             security_detail: security_detail.clone(),
             status: "FAILED".to_string(),
             elapsed_ms: None,
+            timeout_ms: None,
+            headroom_ms: None,
+            recommended_timeout_ms: None,
+            latency_warning: None,
+            cadence_note: None,
             fields_populated: 0,
             metrics_summary: None,
             baseline_status: None,
@@ -687,7 +837,10 @@ fn test_single_dropin(item: DiscoveredDropin, clock: &dyn Clock) -> ProviderTest
 
     let start_ms = clock.now_monotonic_ms();
     let probe_res = execute_dropin(&pcfg, clock);
-    let elapsed_ms = Some(clock.now_monotonic_ms().saturating_sub(start_ms));
+    let elapsed_val = clock.now_monotonic_ms().saturating_sub(start_ms);
+    let elapsed_ms = Some(elapsed_val);
+    let (eff_timeout, headroom, recommended_timeout_ms, latency_warning, cadence_note) =
+        evaluate_provider_latency(elapsed_val, pcfg.timeout_ms);
 
     let (status, fields_populated, metrics_summary, detail) = match probe_res {
         Ok(val) => {
@@ -743,6 +896,11 @@ fn test_single_dropin(item: DiscoveredDropin, clock: &dyn Clock) -> ProviderTest
         security_detail,
         status,
         elapsed_ms,
+        timeout_ms: Some(eff_timeout),
+        headroom_ms: Some(headroom),
+        recommended_timeout_ms,
+        latency_warning,
+        cadence_note,
         fields_populated,
         metrics_summary,
         baseline_status,
@@ -921,6 +1079,12 @@ fn print_human_report(report: &DoctorReport) {
                 }
                 if let Some(ref baseline) = t.baseline_status {
                     println!("             baseline: {baseline}");
+                }
+                if let Some(ref warn) = t.latency_warning {
+                    println!("             latency:  {warn}");
+                }
+                if let Some(ref note) = t.cadence_note {
+                    println!("             cadence:  {note}");
                 }
             }
         }
@@ -1453,6 +1617,86 @@ mod tests {
         assert!(c_bad.detail.contains("invalid hostname_override"));
         assert!(c_bad.detail.contains("psk_file invalid"));
         assert!(c_bad.hint.as_deref().unwrap_or("").contains("chmod 600"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn doctor_latency_headroom_and_cadence_thresholds() {
+        // Comfortable headroom: 500ms vs 4000ms -> 12% used, 3500ms headroom -> no warnings
+        let (t, hr, rec, warn, note) = evaluate_provider_latency(500, 4000);
+        assert_eq!(t, 4000);
+        assert_eq!(hr, 3500);
+        assert!(rec.is_none());
+        assert!(warn.is_none());
+        assert!(note.is_none());
+
+        // >= 55% used (2200ms / 4000ms = 55%) + >= 1400ms cadence note
+        let (t2, hr2, rec2, warn2, note2) = evaluate_provider_latency(2200, 4000);
+        assert_eq!(t2, 4000);
+        assert_eq!(hr2, 1800);
+        assert_eq!(rec2, Some(5500));
+        let w2 = warn2.expect("tight headroom warning");
+        assert!(w2.contains("[WARN] tight timeout headroom"));
+        assert!(w2.contains("55% used"));
+        assert!(w2.contains("timeout_ms >= 5500"));
+        let n2 = note2.expect("low cadence note");
+        assert!(n2.contains("low sampling density"));
+        assert!(n2.contains("frames/10s"));
+
+        // < 1500ms headroom (1000ms vs 2000ms = 50% used, headroom 1000ms < 1500ms) -> rec floored to 4000
+        let (_t3, hr3, rec3, warn3, note3) = evaluate_provider_latency(1000, 2000);
+        assert_eq!(hr3, 1000);
+        assert_eq!(rec3, Some(4000));
+        assert!(warn3.is_some());
+        assert!(note3.is_none());
+
+        // High timeout (10000ms) with 1400ms elapsed -> no headroom warning, but cadence note triggers
+        let (_t4, hr4, rec4, warn4, note4) = evaluate_provider_latency(1400, 10_000);
+        assert_eq!(hr4, 8600);
+        assert!(rec4.is_none());
+        assert!(warn4.is_none());
+        assert!(note4.is_some());
+    }
+
+    #[test]
+    fn doctor_pcie_aer_downgrades_to_info_under_apei_hest_firmware_first() {
+        let base = temp_dir("hest-aer");
+        let sysroot = base.join("sysroot");
+        fs::create_dir_all(&sysroot).expect("mkdir sysroot");
+        let cfg = HwboxConfig {
+            state_dir: base.join("state"),
+            providers_dirs: Vec::new(),
+            enable_turbostat: false,
+            enable_sensors: false,
+            ..HwboxConfig::default()
+        };
+
+        // Without HEST -> warn
+        let sysfs_no_hest = RealSysfs::with_root(&sysroot);
+        let r_no = run_doctor(&cfg, &sysfs_no_hest);
+        let aer_no = r_no
+            .checks
+            .iter()
+            .find(|c| c.name == "pcie_aer")
+            .expect("pcie_aer check");
+        assert_eq!(aer_no.status, "warn");
+        assert!(aer_no.hint.is_some());
+
+        // With ACPI HEST table -> info, hint = None
+        let acpi_dir = sysroot.join("sys/firmware/acpi/tables");
+        fs::create_dir_all(&acpi_dir).expect("mkdir acpi tables");
+        fs::write(acpi_dir.join("HEST"), b"HEST\x28\x00\x00\x00").expect("write HEST");
+        let sysfs_hest = RealSysfs::with_root(&sysroot);
+        let r_yes = run_doctor(&cfg, &sysfs_hest);
+        let aer_yes = r_yes
+            .checks
+            .iter()
+            .find(|c| c.name == "pcie_aer")
+            .expect("pcie_aer check");
+        assert_eq!(aer_yes.status, "info");
+        assert!(aer_yes.detail.contains("APEI/HEST firmware-first"));
+        assert!(aer_yes.hint.is_none());
 
         let _ = fs::remove_dir_all(&base);
     }

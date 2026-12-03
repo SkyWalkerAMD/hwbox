@@ -36,7 +36,7 @@ priority = 10
 enabled = false
 command = ["/usr/local/bin/example-monitor", "--json"]
 baseline_command = ["/usr/local/bin/example-monitor", "--info-json"]
-timeout_ms = 1500
+timeout_ms = 4000
 require_root_owned = true
 ok_pointer = "/ok"
 
@@ -80,7 +80,7 @@ fan_fault_bool = ["any_true:/data/fans/*/fault", "/metrics/fans/fault_active"]
 | `enabled` | bool | `false` | Must be `true` to activate. |
 | `command` | array of string | `[]` | Executable path (`command[0]`) and arguments for periodic telemetry polling. |
 | `baseline_command` | optional array of string | `null` | Optional one-shot command run during `hwbox collect`; parsed JSON stdout is stored in `IncidentReport.baseline_snapshot`. Also honors `ok_pointer`: if `ok_pointer` evaluates to `false`, `baseline_snapshot` is NOT populated and `collectors_status` records `dropin_baseline` as `degraded`. |
-| `timeout_ms` | u64 | `1500` | Monotonic execution timeout in milliseconds. Timed-out processes are killed and reaped (zero zombies). |
+| `timeout_ms` | u64 | `4000` | Monotonic execution timeout in milliseconds (`v0.3.2+` default raised from `1500` to `4000`; `0` also resolves to `4000`, while `baseline_command` applies a `5000 ms` floor). Timed-out processes are killed and reaped (zero zombies). |
 | `require_root_owned` | bool | `true` | Enforces strict root ownership and non-writable permission checks on `command[0]` / `baseline_command[0]`. |
 | `ok_pointer` | optional string | `null` | RFC 6901 JSON Pointer to a boolean health flag in stdout JSON. When present and evaluating to `false`, `execute_dropin` treats the sample as a degraded fallback (`DropinExecError::NotOk`) and `run_baseline_command_checked` rejects error envelopes from entering `baseline_snapshot`. |
 | `[map]` | table | `{}` | Mapping from `hwbox` metric keys to `StringOrList` JSON Pointer / wildcard aggregation expressions. |
@@ -152,7 +152,12 @@ sudo hwbox doctor --test-providers
 sudo hwbox doctor --test-providers --json
 ```
 
-`--test-providers` discovers every `*.toml` across `providers_dirs` (including disabled and malformed files), verifies `verify_trusted_executable` rules, runs each enabled trusted provider once under its configured `timeout_ms`, reports elapsed milliseconds, populated `presence_mask` field count, a compact summary of extracted physical values, and `baseline_command` health (`ok` or `degraded: <reason>`, without dumping full baseline payloads).
+`--test-providers` discovers every `*.toml` across `providers_dirs` (including disabled and malformed files), verifies `verify_trusted_executable` rules, runs each enabled trusted provider once under its configured `timeout_ms`, reports elapsed milliseconds, remaining timeout headroom (`headroom_ms`), populated `presence_mask` field count, a compact summary of extracted physical values, and `baseline_command` health (`ok` or `degraded: <reason>`, without dumping full baseline payloads).
+
+In `v0.3.2+`, `--test-providers` also emits proactive latency diagnostics (both in human output and as optional JSON fields on each `ProviderTestResult`):
+
+- **Tight Timeout Headroom Warning (`latency_warning` & `recommended_timeout_ms`)**: Triggered whenever `elapsed_ms >= 55%` of `timeout_ms` OR `timeout_ms - elapsed_ms < 1500 ms`. Recommends rounding `2.5 * elapsed_ms` up to the next `500 ms` boundary (floor `4000 ms`).
+- **Low Sampling Cadence Note (`cadence_note`)**: Triggered whenever `elapsed_ms >= 1400 ms`, noting estimated sampling density (`frames/10s`) relative to the 3-second slope 2-frame floor.
 
 ---
 
@@ -288,12 +293,14 @@ For surviving instant PSU/VRM power loss before local disks flush, `hwbox watch`
 ### Authentication, PSK & Receiver Security Rules
 
 1. **Constant-Time Verification**: `HwboxUdpPacketV1::decode` verifies `hmac_sha256` using constant-time XOR-fold comparison (`constant_time_eq`) over `packet[0..76] || packet[108..364]` whenever a PSK is configured or `--require-auth` is enabled, AND strictly validates the inner 256-byte `IngestFrameV1` CRC32.
-2. **PSK File Hygiene (`load_psk_file`)**: Pre-shared key files MUST be regular non-symlink files of `16..=4096` bytes (after trimming leading/trailing `\r`/`\n`) and on Unix MUST have zero group/other permission bits (`chmod 600`, `(mode & 0o077) == 0`).
+2. **PSK File Hygiene (`load_psk_file`) & Absolute Zero-PSK Bundle Guarantee**:
+   - Pre-shared key files MUST be regular non-symlink files of `16..=4096` bytes (after trimming leading/trailing `\r`/`\n`) and on Unix MUST have zero group/other permission bits (`chmod 600`, `(mode & 0o077) == 0`).
+   - **Zero-PSK Export Rule (`v0.3.2+`)**: `hwbox bundle` **NEVER** opens, reads, or embeds the contents of `remote_udp.psk_file` under **ANY** flag (including `--raw-id` and non-redacted runs). The exported `config_redacted.toml` records strictly the configured path plus non-secret existence/permission metadata.
 3. **Strict Receiver Guards (`hwbox receiver`)**:
    - `--require-auth` refuses startup unless a valid `--psk-file` is loaded, and rejects both unsigned 364B packets and legacy 256B `HWBX` packets.
    - `--max-hosts <N>` (default `256`) rejects unknown hostnames before creating directories on disk.
    - `--rate-limit-pps <N>` (default `20`) enforces a per-host monotonic token bucket.
    - `--ring-size-mib <N>` (default `4`, valid range `1..=64`) caps per-host ring allocation size.
-4. **Offline Inspection**: Mirrored per-host ring files at `<data-dir>/<hostname>/blackbox.ring` can be inspected strictly read-only via `hwbox analyze --ring <data-dir>/<hostname>/blackbox.ring [--json]` or `hwbox api status --api 1 --state-dir <data-dir>/<hostname>`.
+4. **Offline Inspection (`v0.3.2+` Multi-Boot)**: Mirrored per-host ring files at `<data-dir>/<hostname>/blackbox.ring` can be inspected strictly read-only via `hwbox analyze --ring <data-dir>/<hostname>/blackbox.ring [--list-boots | --prev-boot | --boot-hash <HEX>] [--tail-sec <N>] [--dump-frames [N]] [--json]` or `hwbox api status --api 1 --state-dir <data-dir>/<hostname>`.
 
-*(Protocol wire layouts `hwbox-ingest-v1` [256B] and `hwbox-udp-v1` [364B] remain frozen and 100% backward-compatible in `v0.3.1`.)*
+*(Protocol wire layouts `hwbox-ingest-v1` [256B] and `hwbox-udp-v1` [364B] remain frozen and 100% backward-compatible in `v0.3.2`.)*

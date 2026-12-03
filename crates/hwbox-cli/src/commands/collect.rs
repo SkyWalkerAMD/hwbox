@@ -5,10 +5,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use hwbox_decode::chipset_reset::{
-    amd_chipset_reset_to_fault_events, decode_amd_fch_s5_reset_status, decode_intel_gen_pmcon,
-    intel_chipset_reset_to_fault_events,
+    amd_chipset_reset_to_fault_events_with_raw, decode_amd_fch_s5_reset_status,
+    decode_intel_gen_pmcon, intel_chipset_reset_to_fault_events,
 };
-use hwbox_decode::classifier::{classify_incident, ClassificationInput};
+use hwbox_decode::classifier::{classify_incident_with_journal_tail, ClassificationInput};
 use hwbox_decode::cper::{
     cper_block_to_fault_events, parse_bert_table_header, parse_cper_status_block,
 };
@@ -17,9 +17,9 @@ use hwbox_decode::edac::{EdacDimmSample, EdacMonitorState};
 use hwbox_decode::ipmi::{
     calibrate_bmc_clock, decode_chassis_status, decode_device_id, decode_restart_cause,
     decode_sel_entry_response, decode_sel_info, decode_sel_record, decode_sel_time,
-    ipmi_to_fault_events, walk_sel_chain, SelRecord,
+    ipmi_to_fault_events_with_clock_check, walk_sel_chain, SelRecord,
 };
-use hwbox_decode::kmsg::parse_kernel_logs;
+use hwbox_decode::kmsg::{extract_last_journal_timestamp_s, parse_kernel_logs};
 use hwbox_decode::nvme::{
     evaluate_block_ioerr_snapshot, is_filtered_virtual_or_removable_block, nvme_to_fault_events,
     parse_block_ioerr_cnt, parse_nvme_error_log, parse_nvme_identify_elpe, parse_nvme_smart_log,
@@ -32,16 +32,24 @@ use hwbox_decode::pstore::{decode_pstore_file, pstore_to_fault_events};
 use hwbox_decode::smbios::{parse_smbios_dmi, SmbiosDimm};
 use hwbox_decode::timeline::{build_correlations, build_timeline};
 use hwbox_decode::watchdog::{parse_bootstatus_str, watchdog_to_fault_events};
-use hwbox_decode::wtmp::{parse_wtmp_binary, wtmp_to_fault_events};
+use hwbox_decode::wtmp::{
+    compute_boot_continuity, parse_wtmp_binary, recent_wtmp_records, wtmp_to_fault_events,
+    WtmpSummary,
+};
 use hwbox_os::chipset_reset::{
-    detect_lockdown_mode, probe_chipset_reset_with_logs, ChipsetPlatform, ChipsetResetStatus,
+    detect_lockdown_mode, extract_amd_s5_from_log_lines, probe_chipset_reset_with_logs_and_source,
+    ChipsetPlatform, ChipsetResetStatus,
 };
 use hwbox_os::ipmi_ioctl::{LinuxIpmiDevice, IPMI_SESSION_DEADLINE_MS};
-use hwbox_os::kmsg_reader::KmsgReader;
+use hwbox_os::kmsg_reader::read_boot_kmsg_head;
 use hwbox_os::nvme_ioctl::LinuxNvmeDevice;
 use hwbox_os::pstore_kdump::{
-    probe_block_devices, probe_kdump_dir, probe_thermal_throttle, probe_watchdog_bootstatus,
-    read_previous_journald_logs, read_wtmp_bytes, salvage_pstore,
+    probe_block_devices, probe_hwmon_snapshot, probe_kdump_dir, probe_thermal_throttle,
+    probe_watchdog_bootstatus, read_current_boot_kernel_journal_head,
+    read_previous_journald_kernel_err, read_previous_journald_kernel_logs,
+    read_previous_journald_last_line, read_previous_journald_logs,
+    read_previous_journald_pid1_logs, read_previous_journald_tail, read_wtmp_bytes, salvage_pstore,
+    truncate_utf8_bytes,
 };
 use hwbox_os::sysfs::{read_pcie_parent_max_link_width, RealSysfs};
 use hwbox_os::{Clock, IpmiTransport, NvmeTransport, ReadOnlyIpmiCmd, SysfsAccess, SystemClock};
@@ -50,7 +58,7 @@ use hwbox_proto::fault::{FaultEvent, Severity, Subsystem};
 use hwbox_proto::ingest::{boot_id_hash, IngestFrameV1};
 use hwbox_proto::report::{
     BmcClockInfo, CollectorState, CollectorStatus, HostSummary, IncidentKind, IncidentReport,
-    REPORT_SCHEMA_VERSION,
+    RawSnapshotEntry, REPORT_SCHEMA_VERSION,
 };
 use serde_json::json;
 
@@ -70,20 +78,37 @@ pub enum CollectOutcome {
     },
 }
 
+const NEW_RAW_SNAPSHOTS_BUDGET_BYTES: usize = 512 * 1024;
+const SNAPSHOT_BLACKBOX_MAX_FRAMES: usize = 600;
+const SNAPSHOT_BLACKBOX_WINDOW_NS: u64 = 300 * 1_000_000_000;
+const SNAPSHOT_JOURNAL_TAIL_LINES: usize = 120;
+const SNAPSHOT_JOURNAL_TAIL_BYTES: usize = 64 * 1024;
+const SNAPSHOT_KERNEL_ERR_LINES: usize = 100;
+const SNAPSHOT_KERNEL_ERR_BYTES: usize = 64 * 1024;
+const SNAPSHOT_BOOT0_HEAD_LINES: usize = 250;
+const SNAPSHOT_BOOT0_HEAD_BYTES: usize = 64 * 1024;
+const SNAPSHOT_WTMP_RECENT_BYTES: usize = 32 * 1024;
+const SNAPSHOT_HWMON_BYTES: usize = 32 * 1024;
+
 pub fn run(args: &[String]) -> i32 {
     let mut config_path: Option<PathBuf> = None;
     let mut state_dir: Option<PathBuf> = None;
     let mut force = false;
+    let mut no_raw_snapshots = false;
 
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
         if arg == "-h" || arg == "--help" {
-            println!("Usage: hwbox collect [--config PATH] [--force] [--state-dir DIR]");
+            println!(
+                "Usage: hwbox collect [--config PATH] [--force] [--no-raw-snapshots] [--state-dir DIR]"
+            );
             return 0;
         }
         if arg == "--force" {
             force = true;
+        } else if arg == "--no-raw-snapshots" {
+            no_raw_snapshots = true;
         } else if let Some(val) = arg.strip_prefix("--config=") {
             config_path = Some(PathBuf::from(val));
         } else if arg == "--config" {
@@ -123,10 +148,10 @@ pub fn run(args: &[String]) -> i32 {
     let sysfs = RealSysfs::from_env();
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
 
-    match run_collect_with(&cfg, &sysfs, clock, force) {
+    match run_collect_with_options(&cfg, &sysfs, clock, force, no_raw_snapshots) {
         Ok(CollectOutcome::SkippedAlreadyCollected { boot_id }) => {
             println!(
-                "hwbox collect: boot_id {boot_id} already collected; skipping (use --force to override)"
+                "hwbox collect: boot_id {boot_id} already collected; skipping (hint: run 'hwbox triage' to inspect or '--force' to re-collect)"
             );
             0
         }
@@ -155,14 +180,32 @@ pub fn run_collect_with(
     clock: Arc<dyn Clock>,
     force: bool,
 ) -> Result<CollectOutcome, String> {
+    run_collect_with_options(cfg, sysfs, clock, force, false)
+}
+
+/// Core testable collector with explicit control over raw snapshot capture (`--no-raw-snapshots`).
+pub fn run_collect_with_options(
+    cfg: &HwboxConfig,
+    sysfs: &RealSysfs,
+    clock: Arc<dyn Clock>,
+    force: bool,
+    no_raw_snapshots: bool,
+) -> Result<CollectOutcome, String> {
     let store = IncidentStore::new(cfg.state_dir.clone(), cfg.retention_max_incidents);
     let boot_id = read_boot_id(sysfs, clock.as_ref());
-    let prev_boot_id = store.read_last_boot_id();
-    let boot_changed = prev_boot_id.as_deref() != Some(boot_id.as_str());
+    let last_boot_id = store.read_last_boot_id();
+    let boot_changed = last_boot_id.as_deref() != Some(boot_id.as_str());
 
     if !boot_changed && !force {
         return Ok(CollectOutcome::SkippedAlreadyCollected { boot_id });
     }
+
+    let same_boot_force = !boot_changed && force;
+    let effective_prev_boot_id = if boot_changed {
+        last_boot_id.filter(|p| p != &boot_id)
+    } else {
+        store.resolve_prev_distinct_boot_id(&boot_id)
+    };
 
     let host = read_host_summary(sysfs);
     let mut events: Vec<FaultEvent> = Vec::new();
@@ -196,10 +239,10 @@ pub fn run_collect_with(
     collect_kdump(sysfs, &mut events, &mut raw_files, &mut collectors_status);
 
     // 5. wtmp
-    collect_wtmp(sysfs, &mut events, &mut collectors_status);
+    let wtmp_summary = collect_wtmp(sysfs, &mut events, &mut collectors_status);
 
-    // 6. journald -b -1 (or var/log/journal_prev.log under custom sysfs root)
-    let mut chipset_log_lines =
+    // 6. journald -b -1 (PID 1 + kernel logs, or var/log/journal_prev.log under custom sysfs root)
+    let (journal_prev_lines, journal_prev_text, last_journal_ts_s) =
         collect_journald(sysfs, &mut events, &mut raw_files, &mut collectors_status);
 
     // 7. Watchdog bootstatus
@@ -230,17 +273,26 @@ pub fn run_collect_with(
         &mut collectors_status,
     );
 
-    // 13. Chipset reset (lockdown-aware whitelisted Intel PCH / AMD FCH read-only probe)
-    if !sysfs.is_custom_root() {
-        if let Ok(mut kmsg) = KmsgReader::open() {
-            if let Ok(lines) = kmsg.read_available_lines(4096) {
-                chipset_log_lines.extend(lines);
-            }
-        }
-    }
-    collect_chipset_reset(
+    // 13. Shared boot0 kernel head + Chipset reset (lockdown-aware Intel PCH / AMD FCH probe)
+    let boot0_probe = acquire_boot0_kernel_head(sysfs);
+    let (chipset_lines, chipset_log_source): (&[String], &str) = if boot0_probe.kmsg_matched_amd {
+        (&boot0_probe.kmsg_lines, "boot0_kmsg")
+    } else if boot0_probe.journal_matched_amd {
+        (&boot0_probe.journal_lines, "boot0_journalctl")
+    } else if extract_amd_s5_from_log_lines(&journal_prev_lines).is_some() {
+        (&journal_prev_lines, "amd_kmsg_log")
+    } else if !boot0_probe.kmsg_lines.is_empty() {
+        (&boot0_probe.kmsg_lines, "boot0_kmsg")
+    } else if !boot0_probe.journal_lines.is_empty() {
+        (&boot0_probe.journal_lines, "boot0_journalctl")
+    } else {
+        (&journal_prev_lines, "amd_kmsg_log")
+    };
+
+    collect_chipset_reset_with_source(
         sysfs,
-        &chipset_log_lines,
+        chipset_lines,
+        chipset_log_source,
         &mut events,
         &mut collectors_status,
     );
@@ -253,7 +305,7 @@ pub fn run_collect_with(
                 let total_valid = frames.len();
                 let matched = filter_blackbox_frames_for_collect(
                     frames,
-                    prev_boot_id.as_deref(),
+                    effective_prev_boot_id.as_deref(),
                     &boot_id,
                     boot_changed,
                 );
@@ -305,16 +357,70 @@ pub fn run_collect_with(
     // Correlate, build timeline, classify P0-P4
     let correlations = build_correlations(&events, &dimms);
     let timeline = build_timeline(&events);
-    let class_out = classify_incident(&ClassificationInput {
-        kind: IncidentKind::BootCollect,
-        events: &events,
-        blackbox_frames: &blackbox_frames,
-        prev_boot_id: prev_boot_id.as_deref(),
-        current_boot_id: &boot_id,
-        boot_changed,
-    });
+    let mut class_out = classify_incident_with_journal_tail(
+        &ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &events,
+            blackbox_frames: &blackbox_frames,
+            prev_boot_id: effective_prev_boot_id.as_deref(),
+            current_boot_id: &boot_id,
+            boot_changed,
+        },
+        last_journal_ts_s,
+    );
 
+    if bmc_clock.dual_clock_detected
+        && !class_out
+            .verdict
+            .conflicts
+            .iter()
+            .any(|c| c == "bmc_sel_dual_clock_detected")
+    {
+        class_out
+            .verdict
+            .conflicts
+            .push("bmc_sel_dual_clock_detected".to_string());
+    }
+
+    // Boot continuity summary (wtmp + blackbox/journal prev-boot tail)
+    let blackbox_tail_wall_s = blackbox_frames
+        .iter()
+        .max_by_key(|f| (f.seq, f.mono_ns))
+        .and_then(|f| (f.wall_ns > 0).then(|| f.wall_ns.div_euclid(1_000_000_000)));
+    let (prev_tail_s, prev_tail_src) = match (blackbox_tail_wall_s, last_journal_ts_s) {
+        (Some(ts), _) => (Some(ts), Some("blackbox_ring")),
+        (None, Some(ts)) => (Some(ts), Some("journald")),
+        (None, None) => (None, None),
+    };
     let created_at_s = clock.now_realtime_s();
+    let curr_boot_fallback_s = read_proc_stat_btime(sysfs).or(Some(created_at_s));
+    let boot_continuity = if wtmp_summary.is_some() || prev_tail_s.is_some() {
+        let empty = WtmpSummary::default();
+        let wtmp_ref = wtmp_summary.as_ref().unwrap_or(&empty);
+        Some(compute_boot_continuity(
+            wtmp_ref,
+            prev_tail_s,
+            prev_tail_src,
+            curr_boot_fallback_s,
+        ))
+    } else {
+        None
+    };
+
+    // 16. Feature 7.1: 6 bounded raw snapshots (independent <= 512 KiB budget)
+    let raw_snapshots = if no_raw_snapshots {
+        Vec::new()
+    } else {
+        collect_bounded_raw_snapshots(
+            sysfs,
+            &blackbox_frames,
+            journal_prev_text.as_deref(),
+            boot0_probe.snapshot_text(),
+            wtmp_summary.as_ref(),
+            &mut raw_files,
+        )
+    };
+
     let incident_id = store.allocate_incident_id(created_at_s, &boot_id);
 
     let report = IncidentReport {
@@ -323,11 +429,15 @@ pub fn run_collect_with(
         kind: IncidentKind::BootCollect,
         created_at_s,
         boot_id: boot_id.clone(),
-        prev_boot_id,
+        prev_boot_id: effective_prev_boot_id.clone(),
         host,
         verdict: class_out.verdict,
         bmc_clock,
         silent_reset_summary: class_out.silent_reset_summary,
+        blackbox_tail_summary: class_out.blackbox_tail_summary,
+        same_boot_force,
+        boot_continuity,
+        raw_snapshots,
         baseline_snapshot,
         correlations,
         timeline,
@@ -336,6 +446,11 @@ pub fn run_collect_with(
     };
 
     let path = store.save_incident(&report, &raw_files)?;
+    if boot_changed {
+        if let Some(ref prev) = effective_prev_boot_id {
+            store.write_prev_boot_id(prev)?;
+        }
+    }
     store.write_last_boot_id(&boot_id)?;
     if let Some(sel_id) = max_sel_record_id {
         let _ = store.write_last_sel_record_id(sel_id);
@@ -697,7 +812,7 @@ fn collect_wtmp(
     sysfs: &dyn SysfsAccess,
     events: &mut Vec<FaultEvent>,
     status: &mut Vec<CollectorStatus>,
-) {
+) -> Option<WtmpSummary> {
     match read_wtmp_bytes(sysfs) {
         Ok(bytes) => {
             let summary = parse_wtmp_binary(&bytes);
@@ -712,6 +827,7 @@ fn collect_wtmp(
                     summary.records.len()
                 )),
             });
+            Some(summary)
         }
         Err(_) => {
             status.push(CollectorStatus {
@@ -719,6 +835,7 @@ fn collect_wtmp(
                 status: CollectorState::Unavailable,
                 detail: Some("var/log/wtmp unavailable".to_string()),
             });
+            None
         }
     }
 }
@@ -728,32 +845,48 @@ fn collect_journald(
     events: &mut Vec<FaultEvent>,
     raw_files: &mut Vec<(String, Vec<u8>)>,
     status: &mut Vec<CollectorStatus>,
-) -> Vec<String> {
+) -> (Vec<String>, Option<String>, Option<i64>) {
     if sysfs.is_custom_root() {
         if let Ok(text) = sysfs.read_to_string("var/log/journal_prev.log") {
+            let last_ts = extract_last_journal_timestamp_s(&text);
             let lines: Vec<String> = text.lines().map(str::to_string).collect();
             let evs = parse_kernel_logs("journald", &text, None);
             let count = evs.len();
             events.extend(evs);
-            raw_files.push(("journal_prev.log".to_string(), text.into_bytes()));
+            raw_files.push(("journal_prev.log".to_string(), text.as_bytes().to_vec()));
             status.push(CollectorStatus {
                 name: "journald".to_string(),
                 status: CollectorState::Ok,
                 detail: Some(format!("fixture journal_prev.log ({count} events)")),
             });
-            return lines;
+            return (lines, Some(text), last_ts);
         } else {
             status.push(CollectorStatus {
                 name: "journald".to_string(),
                 status: CollectorState::Unavailable,
                 detail: Some("no fixture var/log/journal_prev.log".to_string()),
             });
-            return Vec::new();
+            return (Vec::new(), None, None);
         }
     }
 
-    match read_previous_journald_logs() {
-        Ok(text) => {
+    let pid1 = read_previous_journald_pid1_logs().ok();
+    let kernel = read_previous_journald_kernel_logs().ok();
+    let last_line = read_previous_journald_last_line().ok();
+
+    let combined = match (pid1, kernel) {
+        (Some(p), Some(k)) => Some(format!("{p}\n{k}")),
+        (Some(p), None) => Some(p),
+        (None, Some(k)) => Some(k),
+        (None, None) => read_previous_journald_logs().ok(),
+    };
+
+    match combined {
+        Some(text) => {
+            let last_ts = last_line
+                .as_deref()
+                .and_then(extract_last_journal_timestamp_s)
+                .or_else(|| extract_last_journal_timestamp_s(&text));
             let lines: Vec<String> = text.lines().map(str::to_string).collect();
             let evs = parse_kernel_logs("journald", &text, None);
             let count = evs.len();
@@ -761,17 +894,17 @@ fn collect_journald(
             status.push(CollectorStatus {
                 name: "journald".to_string(),
                 status: CollectorState::Ok,
-                detail: Some(format!("journalctl -b -1 ({count} events)")),
+                detail: Some(format!("journalctl -b -1 _PID=1 + -k ({count} events)")),
             });
-            lines
+            (lines, Some(text), last_ts)
         }
-        Err(_) => {
+        None => {
             status.push(CollectorStatus {
                 name: "journald".to_string(),
                 status: CollectorState::Unavailable,
                 detail: Some("previous boot journal unavailable".to_string()),
             });
-            Vec::new()
+            (Vec::new(), None, None)
         }
     }
 }
@@ -1317,7 +1450,7 @@ fn collect_ipmi(
         }
         *max_sel_record_id = sel_records.iter().map(|r| r.record_id).max();
 
-        let evs = ipmi_to_fault_events(
+        let evs = ipmi_to_fault_events_with_clock_check(
             chassis.as_ref(),
             cause,
             &sel_records,
@@ -1326,14 +1459,18 @@ fn collect_ipmi(
         );
         let ev_count = evs.len();
         events.extend(evs);
+        let mut detail = format!(
+            "fixture IPMI: {} SEL records, {} events",
+            sel_records.len(),
+            ev_count
+        );
+        if bmc_clock.dual_clock_detected {
+            detail.push_str("; bmc_sel_dual_clock_detected");
+        }
         status.push(CollectorStatus {
             name: "ipmi".to_string(),
             status: CollectorState::Ok,
-            detail: Some(format!(
-                "fixture IPMI: {} SEL records, {} events",
-                sel_records.len(),
-                ev_count
-            )),
+            detail: Some(detail),
         });
         return;
     }
@@ -1394,7 +1531,7 @@ fn collect_ipmi(
     .unwrap_or_default();
 
     *max_sel_record_id = sel_records.iter().map(|r| r.record_id).max();
-    let evs = ipmi_to_fault_events(
+    let evs = ipmi_to_fault_events_with_clock_check(
         chassis.as_ref(),
         cause,
         &sel_records,
@@ -1403,14 +1540,14 @@ fn collect_ipmi(
     );
     let ev_count = evs.len();
     events.extend(evs);
+    let mut detail = format!("{} SEL records, {} events", sel_records.len(), ev_count);
+    if bmc_clock.dual_clock_detected {
+        detail.push_str("; bmc_sel_dual_clock_detected");
+    }
     status.push(CollectorStatus {
         name: "ipmi".to_string(),
         status: CollectorState::Ok,
-        detail: Some(format!(
-            "{} SEL records, {} events",
-            sel_records.len(),
-            ev_count
-        )),
+        detail: Some(detail),
     });
 }
 
@@ -1454,13 +1591,102 @@ fn decode_sel_entries_fixture(bytes: &[u8], iana_mfg_id: Option<u32>) -> Vec<Sel
     Vec::new()
 }
 
+struct Boot0KernelHead {
+    kmsg_text: Option<String>,
+    kmsg_lines: Vec<String>,
+    kmsg_matched_amd: bool,
+    journal_text: Option<String>,
+    journal_lines: Vec<String>,
+    journal_matched_amd: bool,
+}
+
+impl Boot0KernelHead {
+    fn snapshot_text(&self) -> Option<&str> {
+        if self.journal_matched_amd && !self.kmsg_matched_amd {
+            return self.journal_text.as_deref();
+        }
+        self.kmsg_text.as_deref().or(self.journal_text.as_deref())
+    }
+}
+
+fn acquire_boot0_kernel_head(sysfs: &RealSysfs) -> Boot0KernelHead {
+    let kmsg_text = read_boot_kmsg_head(sysfs, SNAPSHOT_BOOT0_HEAD_BYTES)
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let kmsg_lines: Vec<String> = kmsg_text
+        .as_deref()
+        .map(|s| s.lines().map(str::to_string).collect())
+        .unwrap_or_default();
+    let kmsg_matched_amd = extract_amd_s5_from_log_lines(&kmsg_lines).is_some();
+
+    let journal_text = if !kmsg_matched_amd {
+        if sysfs.is_custom_root() {
+            sysfs
+                .read_bytes_bounded(
+                    "hwbox_fixture/journal_boot0_kernel.log",
+                    SNAPSHOT_BOOT0_HEAD_BYTES.saturating_add(4),
+                )
+                .ok()
+                .map(|b| {
+                    let s = String::from_utf8_lossy(&b);
+                    truncate_utf8_bytes(&s, SNAPSHOT_BOOT0_HEAD_BYTES)
+                })
+                .filter(|s| !s.trim().is_empty())
+        } else {
+            read_current_boot_kernel_journal_head(400, SNAPSHOT_BOOT0_HEAD_BYTES, 1_000)
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        }
+    } else {
+        None
+    };
+
+    let journal_lines: Vec<String> = journal_text
+        .as_deref()
+        .map(|s| s.lines().map(str::to_string).collect())
+        .unwrap_or_default();
+    let journal_matched_amd = extract_amd_s5_from_log_lines(&journal_lines).is_some();
+
+    Boot0KernelHead {
+        kmsg_text,
+        kmsg_lines,
+        kmsg_matched_amd,
+        journal_text,
+        journal_lines,
+        journal_matched_amd,
+    }
+}
+
+fn is_amd_fault_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "THERMAL_TRIP"
+            | "INT_THERMAL_TRIP"
+            | "SYNC_FLOOD"
+            | "TRIPLE_FAULT"
+            | "WATCHDOG_RST"
+            | "PWR_GOOD_FAIL"
+    )
+}
+
+#[cfg(test)]
 fn collect_chipset_reset(
     sysfs: &dyn SysfsAccess,
     log_lines: &[String],
     events: &mut Vec<FaultEvent>,
     status: &mut Vec<CollectorStatus>,
 ) {
-    match probe_chipset_reset_with_logs(sysfs, log_lines) {
+    collect_chipset_reset_with_source(sysfs, log_lines, "amd_kmsg_log", events, status);
+}
+
+fn collect_chipset_reset_with_source(
+    sysfs: &dyn SysfsAccess,
+    log_lines: &[String],
+    log_source: &str,
+    events: &mut Vec<FaultEvent>,
+    status: &mut Vec<CollectorStatus>,
+) {
+    match probe_chipset_reset_with_logs_and_source(sysfs, log_lines, log_source) {
         ChipsetResetStatus::Ok(reading) => {
             let emitted = match reading.platform {
                 ChipsetPlatform::IntelPch => {
@@ -1483,7 +1709,7 @@ fn collect_chipset_reset(
                     let decoded = reading
                         .amd_s5_reset_status
                         .map(decode_amd_fch_s5_reset_status);
-                    amd_chipset_reset_to_fault_events(
+                    amd_chipset_reset_to_fault_events_with_raw(
                         &reading.bdf,
                         reading.vendor_id,
                         reading.device_id,
@@ -1491,22 +1717,46 @@ fn collect_chipset_reset(
                         reading.watchdog_identity.as_deref(),
                         reading.watchdog_bootstatus,
                         &reading.source,
+                        reading.raw_line.as_deref(),
                     )
                 }
             };
             let emitted_count = emitted.len();
             events.extend(emitted);
-            let platform_str = match reading.platform {
-                ChipsetPlatform::IntelPch => "intel_pch",
-                ChipsetPlatform::AmdFch => "amd_fch",
+            let detail = match reading.platform {
+                ChipsetPlatform::IntelPch => format!(
+                    "platform=intel_pch bdf={} source={} status_reg=0x{:08x} events={emitted_count}",
+                    reading.bdf, reading.source, reading.status_reg
+                ),
+                ChipsetPlatform::AmdFch => {
+                    let mut fault_flags: Vec<String> = Vec::new();
+                    let mut info_flags: Vec<String> = Vec::new();
+                    for f in &reading.flags {
+                        if is_amd_fault_flag(f) {
+                            fault_flags.push(f.to_ascii_lowercase());
+                        } else {
+                            info_flags.push(f.to_ascii_lowercase());
+                        }
+                    }
+                    let fault_desc = if fault_flags.is_empty() {
+                        if info_flags.is_empty() {
+                            "fault_bits=none".to_string()
+                        } else {
+                            format!("fault_bits=none ({})", info_flags.join(","))
+                        }
+                    } else {
+                        format!("fault_bits={}", fault_flags.join(","))
+                    };
+                    format!(
+                        "platform=amd_fch bdf={} source={} status_reg=0x{:08x} {fault_desc} events={emitted_count}",
+                        reading.bdf, reading.source, reading.status_reg
+                    )
+                }
             };
             status.push(CollectorStatus {
                 name: "chipset_reset".to_string(),
                 status: CollectorState::Ok,
-                detail: Some(format!(
-                    "platform={platform_str} bdf={} source={} status_reg=0x{:08x} events={emitted_count}",
-                    reading.bdf, reading.source, reading.status_reg
-                )),
+                detail: Some(detail),
             });
         }
         ChipsetResetStatus::PermissionDenied { bdf, reason } => {
@@ -1540,6 +1790,301 @@ fn collect_chipset_reset(
             });
         }
     }
+}
+
+fn read_proc_stat_btime(sysfs: &dyn SysfsAccess) -> Option<i64> {
+    let text = sysfs.read_to_string("proc/stat").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("btime ") {
+            if let Ok(ts) = rest.trim().parse::<i64>() {
+                if ts > 0 {
+                    return Some(ts);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn slice_blackbox_tail_ring_bytes(frames: &[IngestFrameV1]) -> (Vec<u8>, usize) {
+    if frames.is_empty() {
+        return (Vec::new(), 0);
+    }
+
+    let mut ordered: Vec<&IngestFrameV1> = frames.iter().collect();
+    ordered.sort_by_key(|f| (f.seq, f.mono_ns));
+
+    let anchor = ordered[ordered.len() - 1];
+    let mut picked: Vec<&IngestFrameV1> =
+        Vec::with_capacity(ordered.len().min(SNAPSHOT_BLACKBOX_MAX_FRAMES));
+    picked.push(anchor);
+
+    const WALL_SKEW_NS: i64 = 2_000_000_000;
+    let mut prev_mono = anchor.mono_ns;
+
+    for &f in ordered[..ordered.len() - 1].iter().rev() {
+        if picked.len() >= SNAPSHOT_BLACKBOX_MAX_FRAMES {
+            break;
+        }
+        if anchor.wall_ns > 0 {
+            if f.wall_ns <= 0 {
+                continue;
+            }
+            if f.wall_ns > anchor.wall_ns {
+                if f.wall_ns.saturating_sub(anchor.wall_ns) <= WALL_SKEW_NS {
+                    picked.push(f);
+                }
+                continue;
+            }
+            let delta = u64::try_from(anchor.wall_ns.saturating_sub(f.wall_ns)).unwrap_or(u64::MAX);
+            if delta <= SNAPSHOT_BLACKBOX_WINDOW_NS {
+                picked.push(f);
+            } else {
+                break;
+            }
+        } else {
+            if f.mono_ns > prev_mono {
+                break;
+            }
+            if anchor.mono_ns.saturating_sub(f.mono_ns) <= SNAPSHOT_BLACKBOX_WINDOW_NS {
+                picked.push(f);
+                prev_mono = f.mono_ns;
+            } else {
+                break;
+            }
+        }
+    }
+
+    picked.reverse();
+    let count = picked.len();
+    let mut bytes = Vec::with_capacity(count * hwbox_proto::ingest::FRAME_SIZE);
+    for f in picked {
+        bytes.extend_from_slice(&f.encode());
+    }
+    (bytes, count)
+}
+
+fn take_first_lines_utf8(text: &str, max_lines: usize, max_bytes: usize) -> String {
+    if max_lines == 0 || max_bytes == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    for line in text.lines().take(max_lines) {
+        let remaining = max_bytes.saturating_sub(out.len());
+        if remaining == 0 {
+            break;
+        }
+        if line.len() < remaining {
+            out.push_str(line);
+            out.push('\n');
+        } else {
+            out.push_str(&truncate_utf8_bytes(line, remaining));
+            break;
+        }
+    }
+    out
+}
+
+fn take_last_lines_utf8(text: &str, max_lines: usize, max_bytes: usize) -> String {
+    if max_lines == 0 || max_bytes == 0 {
+        return String::new();
+    }
+    let all_lines: Vec<&str> = text.lines().collect();
+    let start = all_lines.len().saturating_sub(max_lines);
+    let tail = &all_lines[start..];
+
+    let mut chosen_rev: Vec<&str> = Vec::with_capacity(tail.len());
+    let mut used = 0usize;
+    for &line in tail.iter().rev() {
+        let line_bytes = line.len().saturating_add(1);
+        if used + line_bytes > max_bytes {
+            if chosen_rev.is_empty() {
+                return truncate_utf8_bytes(line, max_bytes);
+            }
+            break;
+        }
+        chosen_rev.push(line);
+        used += line_bytes;
+    }
+    chosen_rev.reverse();
+    let mut out = String::with_capacity(used);
+    for line in chosen_rev {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+fn record_raw_snapshot(
+    entries: &mut Vec<RawSnapshotEntry>,
+    remaining_budget: &mut usize,
+    raw_files: &mut Vec<(String, Vec<u8>)>,
+    filename: &str,
+    data: Option<Vec<u8>>,
+    ok_detail: Option<String>,
+    unavail_detail: &str,
+) {
+    match data {
+        Some(bytes) if !bytes.is_empty() => {
+            if bytes.len() <= *remaining_budget {
+                let len = bytes.len();
+                *remaining_budget -= len;
+                raw_files.push((filename.to_string(), bytes));
+                entries.push(RawSnapshotEntry {
+                    filename: filename.to_string(),
+                    status: CollectorState::Ok,
+                    bytes: len,
+                    detail: ok_detail,
+                });
+            } else {
+                entries.push(RawSnapshotEntry {
+                    filename: filename.to_string(),
+                    status: CollectorState::Skipped,
+                    bytes: 0,
+                    detail: Some("512 KiB raw snapshot budget exhausted".to_string()),
+                });
+            }
+        }
+        _ => {
+            entries.push(RawSnapshotEntry {
+                filename: filename.to_string(),
+                status: CollectorState::Unavailable,
+                bytes: 0,
+                detail: Some(unavail_detail.to_string()),
+            });
+        }
+    }
+}
+
+fn collect_bounded_raw_snapshots(
+    sysfs: &RealSysfs,
+    blackbox_frames: &[IngestFrameV1],
+    journal_prev_text: Option<&str>,
+    boot0_text: Option<&str>,
+    wtmp_summary: Option<&WtmpSummary>,
+    raw_files: &mut Vec<(String, Vec<u8>)>,
+) -> Vec<RawSnapshotEntry> {
+    let mut entries = Vec::with_capacity(6);
+    let mut remaining_budget = NEW_RAW_SNAPSHOTS_BUDGET_BYTES;
+
+    // 1. blackbox_prev_tail.ring (<= 600 frames within 300s, <= 153,600 B)
+    let (ring_bytes, ring_count) = slice_blackbox_tail_ring_bytes(blackbox_frames);
+    record_raw_snapshot(
+        &mut entries,
+        &mut remaining_budget,
+        raw_files,
+        "blackbox_prev_tail.ring",
+        (!ring_bytes.is_empty()).then_some(ring_bytes),
+        Some(format!("{ring_count} frames")),
+        "no matched blackbox frames",
+    );
+
+    // 2. prev_boot_journal_tail.log (last 120 lines, <= 64 KiB)
+    let tail_cap = remaining_budget.min(SNAPSHOT_JOURNAL_TAIL_BYTES);
+    let journal_tail_raw = if sysfs.is_custom_root() {
+        sysfs
+            .read_to_string("var/log/journal_prev_tail.log")
+            .ok()
+            .or_else(|| journal_prev_text.map(str::to_string))
+    } else {
+        read_previous_journald_tail(SNAPSHOT_JOURNAL_TAIL_LINES, tail_cap, 2_000).ok()
+    };
+    let journal_tail_bytes = journal_tail_raw
+        .map(|s| take_last_lines_utf8(&s, SNAPSHOT_JOURNAL_TAIL_LINES, tail_cap))
+        .filter(|s| !s.is_empty())
+        .map(String::into_bytes);
+    record_raw_snapshot(
+        &mut entries,
+        &mut remaining_budget,
+        raw_files,
+        "prev_boot_journal_tail.log",
+        journal_tail_bytes,
+        Some("previous boot trailing journal lines".to_string()),
+        "previous boot journal tail unavailable",
+    );
+
+    // 3. prev_boot_kernel_err.log (last 100 warning..emerg lines, <= 64 KiB)
+    let kerr_cap = remaining_budget.min(SNAPSHOT_KERNEL_ERR_BYTES);
+    let kerr_raw = if sysfs.is_custom_root() {
+        sysfs
+            .read_to_string("var/log/journal_prev_kernel_err.log")
+            .ok()
+    } else {
+        read_previous_journald_kernel_err(SNAPSHOT_KERNEL_ERR_LINES, kerr_cap, 2_000).ok()
+    };
+    let kerr_bytes = kerr_raw
+        .map(|s| take_last_lines_utf8(&s, SNAPSHOT_KERNEL_ERR_LINES, kerr_cap))
+        .filter(|s| !s.is_empty())
+        .map(String::into_bytes);
+    record_raw_snapshot(
+        &mut entries,
+        &mut remaining_budget,
+        raw_files,
+        "prev_boot_kernel_err.log",
+        kerr_bytes,
+        Some("previous boot warning..emerg kernel journal".to_string()),
+        "previous boot kernel error journal unavailable",
+    );
+
+    // 4. curr_boot_kernel_head.log (first 250 lines, <= 64 KiB, shared with boot0 AMD probe)
+    let boot0_cap = remaining_budget.min(SNAPSHOT_BOOT0_HEAD_BYTES);
+    let boot0_bytes = boot0_text
+        .map(|s| take_first_lines_utf8(s, SNAPSHOT_BOOT0_HEAD_LINES, boot0_cap))
+        .filter(|s| !s.is_empty())
+        .map(String::into_bytes);
+    record_raw_snapshot(
+        &mut entries,
+        &mut remaining_budget,
+        raw_files,
+        "curr_boot_kernel_head.log",
+        boot0_bytes,
+        Some("current boot early kernel log head".to_string()),
+        "current boot kernel log head unavailable",
+    );
+
+    // 5. wtmp_recent.json (last 10 wtmp lifecycle records, <= 32 KiB)
+    let wtmp_cap = remaining_budget.min(SNAPSHOT_WTMP_RECENT_BYTES);
+    let wtmp_bytes = wtmp_summary.and_then(|summary| {
+        let mut limit = 10usize;
+        while limit > 0 {
+            let recs = recent_wtmp_records(summary, limit);
+            if recs.is_empty() {
+                return None;
+            }
+            if let Ok(mut buf) = serde_json::to_vec_pretty(&recs) {
+                buf.push(b'\n');
+                if buf.len() <= wtmp_cap {
+                    return Some(buf);
+                }
+            }
+            limit /= 2;
+        }
+        None
+    });
+    record_raw_snapshot(
+        &mut entries,
+        &mut remaining_budget,
+        raw_files,
+        "wtmp_recent.json",
+        wtmp_bytes,
+        Some("recent wtmp boot/shutdown lifecycle records".to_string()),
+        "wtmp records unavailable",
+    );
+
+    // 6. hwmon_snapshot.txt (pure sysfs walk, <= 32 KiB, 0 subprocesses)
+    let hwmon_cap = remaining_budget.min(SNAPSHOT_HWMON_BYTES);
+    let hwmon_bytes = probe_hwmon_snapshot(sysfs, hwmon_cap).map(String::into_bytes);
+    record_raw_snapshot(
+        &mut entries,
+        &mut remaining_budget,
+        raw_files,
+        "hwmon_snapshot.txt",
+        hwmon_bytes,
+        Some("sysfs hwmon sensor snapshot".to_string()),
+        "sys/class/hwmon sensors unavailable",
+    );
+
+    entries
 }
 
 fn read_u64_sysfs(sysfs: &dyn SysfsAccess, rel: &str) -> Option<u64> {
@@ -2210,7 +2755,7 @@ mod tests {
         write_fixture(
             &sysroot_amd,
             "var/log/journal_prev.log",
-            b"amd_fch: S5_RESET_STATUS=0x01000000\n",
+            b"amd_fch: S5_RESET_STATUS=0x08000000\n",
         );
 
         let cfg_amd = HwboxConfig {
@@ -2514,6 +3059,350 @@ mod tests {
                 .contains("DIMM_B2"),
             "acpi_bert detail should include matched DIMM locator: {:?}",
             bert_status.detail
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collect_v032_same_boot_force_preserves_prev_boot_id_and_captures_six_snapshots() {
+        let base = temp_dir("v032-snapshots-and-force");
+        let sysroot = base.join("sysroot");
+        let state_dir = base.join("state");
+        let run_dir = base.join("run");
+        fs::create_dir_all(&sysroot).expect("mkdir sysroot");
+        fs::create_dir_all(&state_dir).expect("mkdir state");
+
+        let boot_a = "aaaa1111-2222-3333-4444-555566667777";
+        let boot_b = "bbbb1111-2222-3333-4444-555566667777";
+
+        write_fixture(&sysroot, "proc/sys/kernel/hostname", b"node-sim-amd\n");
+        write_fixture(&sysroot, "proc/sys/kernel/osrelease", b"6.8.0-sim\n");
+        write_fixture(&sysroot, "proc/stat", b"cpu 0 0 0 0\nbtime 1700001000\n");
+        write_fixture(
+            &sysroot,
+            "sys/kernel/security/lockdown",
+            b"[none] integrity confidentiality\n",
+        );
+        write_fixture(
+            &sysroot,
+            "sys/bus/pci/devices/0000_00_14.0/vendor",
+            b"0x1022\n",
+        );
+        write_fixture(
+            &sysroot,
+            "sys/bus/pci/devices/0000_00_14.0/device",
+            b"0x790b\n",
+        );
+        // Boot0 kmsg with AMD info-only reset status 0x00300800 (SW_CF9 + ACPI_PWR_STATE)
+        write_fixture(
+            &sysroot,
+            "hwbox_fixture/kmsg_boot0.log",
+            b"6,10,1200,-;x86/amd: Previous system reset reason [0x00300800]: ACPI power state\n6,11,1500,-;ipmi_si: Unable to find any System Interface(s)\n",
+        );
+        // Previous boot journal with non-PID-1 user session shutdown (MUST be ignored!) + real activity
+        write_fixture(
+            &sysroot,
+            "var/log/journal_prev.log",
+            b"1700000500.000 node-sim-amd systemd[3444]: Reached target Shutdown.\n1700000900.000 node-sim-amd kernel: workload running\n",
+        );
+        write_fixture(
+            &sysroot,
+            "var/log/journal_prev_kernel_err.log",
+            b"1700000899.000 node-sim-amd kernel: thermal warning test\n",
+        );
+        // hwmon sensor fixture
+        write_fixture(&sysroot, "sys/class/hwmon/hwmon0/name", b"k10temp\n");
+        write_fixture(&sysroot, "sys/class/hwmon/hwmon0/temp1_label", b"Tctl\n");
+        write_fixture(&sysroot, "sys/class/hwmon/hwmon0/temp1_input", b"58250\n");
+
+        // Write a 384B UTMP boot record into wtmp (BOOT_TIME=2 at ts=1700000100, and current BOOT_TIME at 1700001000)
+        let mut wtmp = vec![0u8; 384 * 2];
+        wtmp[0..4].copy_from_slice(&2i32.to_le_bytes()); // BOOT_TIME
+        wtmp[8..10].copy_from_slice(b"~~");
+        wtmp[44..50].copy_from_slice(b"reboot");
+        wtmp[340..344].copy_from_slice(&1_700_000_100i32.to_le_bytes());
+        wtmp[384..388].copy_from_slice(&2i32.to_le_bytes()); // BOOT_TIME
+        wtmp[384 + 8..384 + 10].copy_from_slice(b"~~");
+        wtmp[384 + 44..384 + 50].copy_from_slice(b"reboot");
+        wtmp[384 + 340..384 + 344].copy_from_slice(&1_700_001_000i32.to_le_bytes());
+        write_fixture(&sysroot, "var/log/wtmp", &wtmp);
+
+        // Seed blackbox.ring with boot_a telemetry frames
+        let ring_path = state_dir.join("blackbox.ring");
+        let mut ring = RingBuffer::open_or_create(&ring_path, 64 * 1024).expect("ring");
+        for i in 0..5u64 {
+            let mut f = IngestFrameV1::new_telemetry(
+                i + 1,
+                boot_a,
+                (100 + i) * 1_000_000_000,
+                (1_700_000_895 + i as i64) * 1_000_000_000,
+            );
+            f.pkg_power_mw = 250_000;
+            f.presence_mask = hwbox_proto::ingest::PRESENCE_PKG_POWER;
+            ring.write_frame(&f).expect("write frame");
+        }
+        drop(ring);
+
+        let cfg = HwboxConfig {
+            state_dir: state_dir.clone(),
+            run_dir,
+            providers_dirs: Vec::new(),
+            enable_turbostat: false,
+            enable_sensors: false,
+            ..HwboxConfig::default()
+        };
+        let sysfs = RealSysfs::with_root(&sysroot);
+        let clock: Arc<dyn Clock> = Arc::new(MockClock::from_secs(1_700_001_050, 50));
+
+        // 1. Collect on boot_a first
+        write_fixture(
+            &sysroot,
+            "proc/sys/kernel/random/boot_id",
+            format!("{boot_a}\n").as_bytes(),
+        );
+        let CollectOutcome::Saved { report: rep_a, .. } =
+            run_collect_with_options(&cfg, &sysfs, clock.clone(), false, false)
+                .expect("collect boot_a")
+        else {
+            panic!("expected Saved on boot_a");
+        };
+        assert!(!rep_a.same_boot_force);
+        assert_eq!(rep_a.prev_boot_id, None);
+
+        // 2. Reboot to boot_b and collect -> prev_boot_id == boot_a, AMD 0x00300800 info-only stays P4,
+        //    systemd[3444] shutdown ignored, all 6 raw snapshots written within 512 KiB budget
+        write_fixture(
+            &sysroot,
+            "proc/sys/kernel/random/boot_id",
+            format!("{boot_b}\n").as_bytes(),
+        );
+        let CollectOutcome::Saved {
+            report: rep_b,
+            path: dir_b,
+        } = run_collect_with_options(&cfg, &sysfs, clock.clone(), false, false)
+            .expect("collect boot_b")
+        else {
+            panic!("expected Saved on boot_b");
+        };
+        assert!(!rep_b.same_boot_force);
+        assert_eq!(rep_b.prev_boot_id.as_deref(), Some(boot_a));
+        assert_eq!(rep_b.verdict.priority, VerdictPriority::P4);
+        assert_eq!(rep_b.verdict.category, RebootCategory::SilentHardReset);
+        assert!(
+            !rep_b.events.iter().any(|e| e.code == "OS_JOURNAL_SHUTDOWN"),
+            "non-PID-1 systemd[3444] shutdown must not emit OS_JOURNAL_SHUTDOWN"
+        );
+        let cs = rep_b
+            .collectors_status
+            .iter()
+            .find(|c| c.name == "chipset_reset")
+            .expect("chipset_reset status");
+        assert_eq!(cs.status, CollectorState::Ok);
+        let cs_detail = cs.detail.as_deref().unwrap_or("");
+        assert!(cs_detail.contains("platform=amd_fch"), "detail={cs_detail}");
+        assert!(
+            cs_detail.contains("source=boot0_kmsg"),
+            "detail={cs_detail}"
+        );
+        assert!(
+            cs_detail.contains("status_reg=0x00300800"),
+            "detail={cs_detail}"
+        );
+        assert!(cs_detail.contains("fault_bits=none"), "detail={cs_detail}");
+
+        assert!(rep_b.boot_continuity.is_some());
+        assert_eq!(rep_b.raw_snapshots.len(), 6);
+        let snap_total: usize = rep_b.raw_snapshots.iter().map(|s| s.bytes).sum();
+        assert!(snap_total <= NEW_RAW_SNAPSHOTS_BUDGET_BYTES);
+        for name in [
+            "blackbox_prev_tail.ring",
+            "prev_boot_journal_tail.log",
+            "prev_boot_kernel_err.log",
+            "curr_boot_kernel_head.log",
+            "wtmp_recent.json",
+            "hwmon_snapshot.txt",
+        ] {
+            assert!(
+                dir_b.join("raw").join(name).is_file(),
+                "missing raw snapshot {name}"
+            );
+        }
+        // Verify blackbox_prev_tail.ring is valid 256B ring readable by RingBuffer::read_valid_frames
+        let tail_frames = RingBuffer::read_valid_frames(&dir_b.join("raw/blackbox_prev_tail.ring"))
+            .expect("read tail ring");
+        assert_eq!(tail_frames.len(), 5);
+
+        // 3. Same-boot `collect --force --no-raw-snapshots` on boot_b:
+        //    must set same_boot_force=true, preserve prev_boot_id == boot_a (NEVER boot_b!),
+        //    and skip the 6 new raw snapshots cleanly.
+        let CollectOutcome::Saved {
+            report: rep_b_force,
+            path: dir_b_force,
+        } = run_collect_with_options(&cfg, &sysfs, clock, true, true)
+            .expect("force collect boot_b")
+        else {
+            panic!("expected Saved on force collect boot_b");
+        };
+        assert!(rep_b_force.same_boot_force);
+        assert_eq!(rep_b_force.prev_boot_id.as_deref(), Some(boot_a));
+        assert!(rep_b_force.raw_snapshots.is_empty());
+        assert!(!dir_b_force.join("raw/hwmon_snapshot.txt").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collect_v032_amd_falls_back_to_boot0_journalctl_when_kmsg_lacks_reason() {
+        let base = temp_dir("v032-amd-journal-fallback");
+        let sysroot = base.join("sysroot");
+        write_fixture(
+            &sysroot,
+            "proc/sys/kernel/random/boot_id",
+            b"cccc1111-2222-3333-4444-555566667777\n",
+        );
+        write_fixture(&sysroot, "proc/sys/kernel/hostname", b"node-sim-amd\n");
+        write_fixture(
+            &sysroot,
+            "sys/bus/pci/devices/0000_00_14.0/vendor",
+            b"0x1022\n",
+        );
+        write_fixture(
+            &sysroot,
+            "sys/bus/pci/devices/0000_00_14.0/device",
+            b"0x790b\n",
+        );
+        // kmsg_boot0 exists but rolled over (no reset reason)
+        write_fixture(
+            &sysroot,
+            "hwbox_fixture/kmsg_boot0.log",
+            b"6,500,5000000,-;later runtime line only\n",
+        );
+        // journal_boot0_kernel has the early boot AMD reset reason (bit 23 TripleFault)
+        write_fixture(
+            &sysroot,
+            "hwbox_fixture/journal_boot0_kernel.log",
+            b"x86/amd: Previous system reset reason [0x00800000]: triple fault\n",
+        );
+
+        let cfg = HwboxConfig {
+            state_dir: base.join("state"),
+            run_dir: base.join("run"),
+            providers_dirs: Vec::new(),
+            enable_turbostat: false,
+            enable_sensors: false,
+            ..HwboxConfig::default()
+        };
+        let sysfs = RealSysfs::with_root(&sysroot);
+        let clock: Arc<dyn Clock> = Arc::new(MockClock::from_secs(1_700_002_000, 50));
+
+        let CollectOutcome::Saved { report, .. } =
+            run_collect_with(&cfg, &sysfs, clock, false).expect("collect")
+        else {
+            panic!("expected Saved");
+        };
+        assert_eq!(report.verdict.priority, VerdictPriority::P2);
+        assert_eq!(report.verdict.category, RebootCategory::HwMceFatal);
+        let cs = report
+            .collectors_status
+            .iter()
+            .find(|c| c.name == "chipset_reset")
+            .expect("chipset_reset status");
+        assert!(
+            cs.detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("source=boot0_journalctl"),
+            "expected boot0_journalctl fallback, got {:?}",
+            cs.detail
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collect_v032_ipmi_dual_clock_flags_status_and_verdict_conflict() {
+        let base = temp_dir("v032-ipmi-dual-clock");
+        let sysroot = base.join("sysroot");
+        write_fixture(
+            &sysroot,
+            "proc/sys/kernel/random/boot_id",
+            b"dddd1111-2222-3333-4444-555566667777\n",
+        );
+        write_fixture(&sysroot, "proc/sys/kernel/hostname", b"node-sim-w790\n");
+
+        // IPMI sel_time response (cc=0x00, 4B LE bmc_now = 1_796_259_484; host clock = 1_796_277_480 -> delta = +17_996s)
+        let mut sel_time_resp = vec![0x00u8];
+        sel_time_resp.extend_from_slice(&1_796_259_484u32.to_le_bytes());
+        write_fixture(&sysroot, "hwbox_fixture/ipmi/sel_time.bin", &sel_time_resp);
+
+        // Two 16-byte SEL records:
+        // - record 1 at raw BMC-clock time (1_796_259_400 + 17_996 <= host+300 -> delta_aligned)
+        // - record 2 at host UTC time (1_796_277_400 + 17_996 > host+300 -> raw_utc_fallback)
+        // Mixed alignment modes -> dual_clock_detected == true.
+        let mut rec1 = [0u8; 16];
+        rec1[0..2].copy_from_slice(&1u16.to_le_bytes());
+        rec1[2] = 0x02;
+        rec1[3..7].copy_from_slice(&1_796_259_400u32.to_le_bytes());
+        rec1[10] = 0x07; // Processor
+        rec1[11] = 0x01;
+        rec1[12] = 0x6F;
+        rec1[13] = 0x00; // IERR/CATERR
+
+        let mut rec2 = [0u8; 16];
+        rec2[0..2].copy_from_slice(&2u16.to_le_bytes());
+        rec2[2] = 0x02;
+        rec2[3..7].copy_from_slice(&1_796_277_400u32.to_le_bytes());
+        rec2[10] = 0x07;
+        rec2[11] = 0x01;
+        rec2[12] = 0x6F;
+        rec2[13] = 0x00;
+
+        let mut sel_entries = Vec::with_capacity(32);
+        sel_entries.extend_from_slice(&rec1);
+        sel_entries.extend_from_slice(&rec2);
+        write_fixture(&sysroot, "hwbox_fixture/ipmi/sel_entries.bin", &sel_entries);
+
+        let cfg = HwboxConfig {
+            state_dir: base.join("state"),
+            run_dir: base.join("run"),
+            providers_dirs: Vec::new(),
+            enable_turbostat: false,
+            enable_sensors: false,
+            ..HwboxConfig::default()
+        };
+        let sysfs = RealSysfs::with_root(&sysroot);
+        let clock: Arc<dyn Clock> = Arc::new(MockClock::from_secs(1_796_277_480, 100));
+
+        let CollectOutcome::Saved { report, .. } =
+            run_collect_with(&cfg, &sysfs, clock, false).expect("collect ipmi dual clock")
+        else {
+            panic!("expected Saved");
+        };
+
+        assert!(report.bmc_clock.dual_clock_detected);
+        assert!(
+            report
+                .verdict
+                .conflicts
+                .iter()
+                .any(|c| c == "bmc_sel_dual_clock_detected"),
+            "expected bmc_sel_dual_clock_detected in conflicts: {:?}",
+            report.verdict.conflicts
+        );
+        let ipmi_st = report
+            .collectors_status
+            .iter()
+            .find(|c| c.name == "ipmi")
+            .expect("ipmi status");
+        assert!(
+            ipmi_st
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("bmc_sel_dual_clock_detected"),
+            "expected dual clock marker in ipmi detail: {:?}",
+            ipmi_st.detail
         );
 
         let _ = fs::remove_dir_all(&base);

@@ -6,20 +6,27 @@ use std::collections::BTreeSet;
 use hwbox_proto::fault::{FaultEvent, Severity, Subsystem};
 use hwbox_proto::hash::boot_id_hash;
 use hwbox_proto::ingest::{
-    IngestFrameV1, FRAME_TYPE_TELEMETRY, MARKER_PREPARE_FOR_SHUTDOWN, MARKER_SHUTDOWN_SIGNAL,
-    MARKER_WATCH_START, THROTTLE_PROCHOT, THROTTLE_PSU_REDUNDANCY_LOST, THROTTLE_VRM_ALERT,
+    provider_kind_name, provider_state_name, IngestFrameV1, FRAME_TYPE_TELEMETRY,
+    MARKER_PREPARE_FOR_SHUTDOWN, MARKER_SHUTDOWN_SIGNAL, MARKER_WATCH_START, PRESENCE_CPU_BUSY,
+    PRESENCE_THROTTLE, THROTTLE_PROCHOT, THROTTLE_PSU_REDUNDANCY_LOST, THROTTLE_VRM_ALERT,
 };
 use hwbox_proto::report::{
-    Confidence, IncidentKind, RebootCategory, SilentResetSummary, Verdict, VerdictPriority,
+    format_utc_iso8601, BlackboxTailSummary, Confidence, IncidentKind, RebootCategory,
+    SilentResetSummary, Verdict, VerdictPriority,
 };
 
 const WINDOW_10S_NS: u64 = 10 * 1_000_000_000;
 const WINDOW_3S_NS: u64 = 3 * 1_000_000_000;
 const WINDOW_5M_NS: u64 = 300 * 1_000_000_000;
+const DEFAULT_TAIL_SUMMARY_WINDOW_SEC: u64 = 10;
 const SHUTDOWN_SUPERSEDED_TELEMETRY_NS: u64 = 1_000_000_000;
 const WALL_CLOCK_SKEW_TOLERANCE_NS: i64 = 2_000_000_000;
 const TJMAX_MARGIN_MC: i32 = 2_000; // 2.0 C in milli-Celsius
 const STALE_SHUTDOWN_CONFLICT: &str = "stale_shutdown_marker_superseded_by_subsequent_activity";
+const STALE_JOURNAL_SHUTDOWN_CONFLICT: &str =
+    "stale_journal_shutdown_superseded_by_subsequent_activity";
+const STALE_JOURNAL_ACTIVITY_WINDOW_S: i64 = 60;
+const STALE_JOURNAL_TELEMETRY_WINDOW_S: i64 = 15;
 
 /// Inputs required for deterministic incident classification.
 #[derive(Debug, Clone)]
@@ -32,11 +39,12 @@ pub struct ClassificationInput<'a> {
     pub boot_changed: bool,
 }
 
-/// Output verdict plus optional blackbox telemetry summary for P1/P4 diagnostics.
+/// Output verdict plus optional blackbox telemetry summary for P0-P4 diagnostics.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClassificationOutput {
     pub verdict: Verdict,
     pub silent_reset_summary: Option<SilentResetSummary>,
+    pub blackbox_tail_summary: Option<BlackboxTailSummary>,
 }
 
 #[derive(Debug, Default)]
@@ -66,16 +74,50 @@ impl TierEvidence {
 
 /// Classify a `BootCollect` or `RuntimeFault` incident strictly following the P0 -> P4 hierarchy.
 pub fn classify_incident(input: &ClassificationInput<'_>) -> ClassificationOutput {
+    classify_incident_with_journal_tail(input, None)
+}
+
+/// Classify a `BootCollect` or `RuntimeFault` incident with an optional previous-boot journald
+/// tail timestamp (`unix_s`) to reject stale `OS_JOURNAL_SHUTDOWN` events superseded by later
+/// boot activity.
+pub fn classify_incident_with_journal_tail(
+    input: &ClassificationInput<'_>,
+    last_journal_ts_s: Option<i64>,
+) -> ClassificationOutput {
     let selected_frames = select_relevant_frames(input);
 
     if input.kind == IncidentKind::RuntimeFault {
         return classify_runtime_fault(input, &selected_frames);
     }
 
-    let mut p0 = TierEvidence::default();
+    let blackbox_tail_summary = compute_blackbox_tail_summary(
+        input.events,
+        &selected_frames,
+        DEFAULT_TAIL_SUMMARY_WINDOW_SEC,
+    );
+
+    let prev_boot_blackbox_tail_wall_s: Option<i64> = selected_frames
+        .iter()
+        .rev()
+        .find(|f| f.frame_type == FRAME_TYPE_TELEMETRY && f.wall_ns > 0)
+        .map(|f| f.wall_ns / 1_000_000_000);
+    let last_activity_ts: Option<i64> = match (prev_boot_blackbox_tail_wall_s, last_journal_ts_s) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    let mut p0_graceful = TierEvidence::default();
+    let mut p0_bmc_reset = TierEvidence::default();
     let mut p1 = TierEvidence::default();
     let mut p2 = TierEvidence::default();
     let mut p3 = TierEvidence::default();
+
+    let mut stale_journal_shutdown_seen = false;
+    let mut p1_has_non_latched_ac_failed = false;
+    let mut p1_latched_ac_failed_ids: Vec<String> = Vec::new();
+    let mut p2_has_timestamped_hw_fault = false;
 
     // 1. Evaluate all events across tiers independently so cross-tier conflicts are preserved.
     for ev in input.events {
@@ -92,12 +134,27 @@ pub fn classify_incident(input: &ClassificationInput<'_>) -> ClassificationOutpu
             continue;
         }
 
-        // --- P0: GracefulShutdown / RemoteBmcReset ---
+        // --- P0: GracefulShutdown (with stale OS_JOURNAL_SHUTDOWN guard) ---
         if upper_code == "OS_GRACEFUL_SHUTDOWN"
             || upper_code == "OS_JOURNAL_SHUTDOWN"
             || ev.subsystem == Subsystem::OsShutdown
         {
-            p0.push(
+            if upper_code == "OS_JOURNAL_SHUTDOWN" {
+                if let Some(ev_ts) = ev.aligned_ts_s {
+                    let older_than_activity = last_activity_ts.is_some_and(|act_ts| {
+                        act_ts.saturating_sub(ev_ts) > STALE_JOURNAL_ACTIVITY_WINDOW_S
+                    });
+                    let superseded_by_telemetry =
+                        prev_boot_blackbox_tail_wall_s.is_some_and(|bb_ts| {
+                            bb_ts.saturating_sub(ev_ts) > STALE_JOURNAL_TELEMETRY_WINDOW_S
+                        });
+                    if older_than_activity || superseded_by_telemetry {
+                        stale_journal_shutdown_seen = true;
+                        continue;
+                    }
+                }
+            }
+            p0_graceful.push(
                 RebootCategory::GracefulShutdown,
                 ev.event_id.clone(),
                 source.clone(),
@@ -105,11 +162,14 @@ pub fn classify_incident(input: &ClassificationInput<'_>) -> ClassificationOutpu
             );
             continue;
         }
+
+        // --- P0: RemoteBmcReset (kept separate from graceful shutdown so P1/P2 hardware faults
+        //     are not masked when an admin resets a wedged host via BMC) ---
         if upper_code == "IPMI_RESTART_CHASSIS_CONTROL"
             || upper_code == "IPMI_RESTART_PEF_RESET"
             || upper_code == "IPMI_RESTART_PEF_POWER_CYCLE"
         {
-            p0.push(
+            p0_bmc_reset.push(
                 RebootCategory::RemoteBmcReset,
                 ev.event_id.clone(),
                 source.clone(),
@@ -120,12 +180,20 @@ pub fn classify_incident(input: &ClassificationInput<'_>) -> ClassificationOutpu
 
         // --- P1: PowerLoss / PsuFailure / ThermalTrip / VrmProtection ---
         if let Some(cat) = match_p1_event(ev, &upper_code) {
+            if upper_code == "IPMI_CHASSIS_AC_FAILED" && ev.aligned_ts_s.is_none() {
+                p1_latched_ac_failed_ids.push(ev.event_id.clone());
+            } else {
+                p1_has_non_latched_ac_failed = true;
+            }
             p1.push(cat, ev.event_id.clone(), source.clone(), ev.summary.clone());
             continue;
         }
 
         // --- P2: HwMceFatal / MemoryEccUe / PcieFatal / SyncFlood ---
         if let Some(cat) = match_p2_event(ev, &upper_code) {
+            if ev.aligned_ts_s.is_some() {
+                p2_has_timestamped_hw_fault = true;
+            }
             p2.push(cat, ev.event_id.clone(), source.clone(), ev.summary.clone());
             continue;
         }
@@ -149,14 +217,14 @@ pub fn classify_incident(input: &ClassificationInput<'_>) -> ClassificationOutpu
                     stale_shutdown_marker_seen = true;
                 } else if tail_all_10s.iter().any(|&tf| std::ptr::eq(tf, f)) {
                     if f.marker_code == MARKER_SHUTDOWN_SIGNAL {
-                        p0.push(
+                        p0_graceful.push(
                             RebootCategory::GracefulShutdown,
                             "blackbox:marker_shutdown_signal".to_string(),
                             "blackbox_marker".to_string(),
                             "Blackbox ring recorded SHUTDOWN_SIGNAL marker".to_string(),
                         );
                     } else {
-                        p0.push(
+                        p0_graceful.push(
                             RebootCategory::GracefulShutdown,
                             "blackbox:marker_prepare_for_shutdown".to_string(),
                             "blackbox_marker".to_string(),
@@ -177,6 +245,7 @@ pub fn classify_incident(input: &ClassificationInput<'_>) -> ClassificationOutpu
         for f in &tail_10s {
             let tflags = f.throttle_flags_opt().unwrap_or(0);
             if (tflags & THROTTLE_PROCHOT) != 0 {
+                p1_has_non_latched_ac_failed = true;
                 p1.push(
                     RebootCategory::ThermalTrip,
                     "blackbox:throttle_prochot".to_string(),
@@ -185,6 +254,7 @@ pub fn classify_incident(input: &ClassificationInput<'_>) -> ClassificationOutpu
                 );
             }
             if (tflags & THROTTLE_VRM_ALERT) != 0 {
+                p1_has_non_latched_ac_failed = true;
                 p1.push(
                     RebootCategory::VrmProtection,
                     "blackbox:throttle_vrm_alert".to_string(),
@@ -193,6 +263,7 @@ pub fn classify_incident(input: &ClassificationInput<'_>) -> ClassificationOutpu
                 );
             }
             if (tflags & THROTTLE_PSU_REDUNDANCY_LOST) != 0 {
+                p1_has_non_latched_ac_failed = true;
                 p1.push(
                     RebootCategory::PsuFailure,
                     "blackbox:throttle_psu_redundancy_lost".to_string(),
@@ -202,6 +273,7 @@ pub fn classify_incident(input: &ClassificationInput<'_>) -> ClassificationOutpu
             }
             if let (Some(cpu_mc), Some(tjmax_mc)) = (f.cpu_temp_max_mc_opt(), f.tjmax_mc_opt()) {
                 if tjmax_mc > 0 && cpu_mc >= tjmax_mc.saturating_sub(TJMAX_MARGIN_MC) {
+                    p1_has_non_latched_ac_failed = true;
                     p1.push(
                         RebootCategory::ThermalTrip,
                         "blackbox:cpu_temp_near_tjmax".to_string(),
@@ -217,15 +289,52 @@ pub fn classify_incident(input: &ClassificationInput<'_>) -> ClassificationOutpu
         }
     }
 
-    // 3. Pick winning tier in strict P0 -> P1 -> P2 -> P3 -> P4 priority order.
-    let tiers: [(VerdictPriority, &TierEvidence); 4] = [
-        (VerdictPriority::P0, &p0),
+    // 2b. Demote untimestamped latched IPMI_CHASSIS_AC_FAILED when it is the SOLE P1 evidence
+    //     and a timestamped P2 hardware fault (CATERR/MCE/CPER/EDAC UE) exists.
+    let mut demoted_latched_ac_failed_ids: Vec<String> = Vec::new();
+    let mut latched_ac_conflict: Option<String> = None;
+    if !p1.is_empty()
+        && !p1_has_non_latched_ac_failed
+        && !p1_latched_ac_failed_ids.is_empty()
+        && !p2.is_empty()
+        && p2_has_timestamped_hw_fault
+    {
+        demoted_latched_ac_failed_ids = p1.event_ids.clone();
+        latched_ac_conflict = Some(format!(
+            "untimestamped latched IPMI_CHASSIS_AC_FAILED demoted in favor of timestamped P2 hardware fault: {}",
+            demoted_latched_ac_failed_ids.join(", ")
+        ));
+        p1 = TierEvidence::default();
+    }
+
+    // 3. Pick winning tier:
+    //    - Genuine graceful shutdown (p0_graceful) wins first.
+    //    - P1/P2 hardware faults beat remote_bmc_reset (annotating recovered_via = "remote_bmc_reset").
+    //    - Standalone remote_bmc_reset (no P1/P2) stays P0 remote_bmc_reset with recovered_via = None.
+    //    - Otherwise P3, then P4 fallback.
+    let (winner, recovered_via): (Option<(VerdictPriority, &TierEvidence)>, Option<String>) =
+        if !p0_graceful.is_empty() {
+            (Some((VerdictPriority::P0, &p0_graceful)), None)
+        } else if !p1.is_empty() {
+            let rec = (!p0_bmc_reset.is_empty()).then(|| "remote_bmc_reset".to_string());
+            (Some((VerdictPriority::P1, &p1)), rec)
+        } else if !p2.is_empty() {
+            let rec = (!p0_bmc_reset.is_empty()).then(|| "remote_bmc_reset".to_string());
+            (Some((VerdictPriority::P2, &p2)), rec)
+        } else if !p0_bmc_reset.is_empty() {
+            (Some((VerdictPriority::P0, &p0_bmc_reset)), None)
+        } else if !p3.is_empty() {
+            (Some((VerdictPriority::P3, &p3)), None)
+        } else {
+            (None, None)
+        };
+
+    let conflict_tiers: [(VerdictPriority, &TierEvidence); 4] = [
+        (VerdictPriority::P0, &p0_graceful),
         (VerdictPriority::P1, &p1),
         (VerdictPriority::P2, &p2),
         (VerdictPriority::P3, &p3),
     ];
-
-    let winner = tiers.iter().find(|(_, ev)| !ev.is_empty()).copied();
 
     if let Some((win_priority, win_ev)) = winner {
         let win_category = pick_category_for_tier(win_priority, &win_ev.categories);
@@ -239,8 +348,8 @@ pub fn classify_incident(input: &ClassificationInput<'_>) -> ClassificationOutpu
         let mut secondary_evidence_ids: Vec<String> = Vec::new();
         let mut conflicts: Vec<String> = Vec::new();
 
-        for &(tier_prio, tier_ev) in &tiers {
-            if tier_prio == win_priority || tier_ev.is_empty() {
+        for &(tier_prio, tier_ev) in &conflict_tiers {
+            if std::ptr::eq(tier_ev, win_ev) || tier_ev.is_empty() {
                 continue;
             }
             let other_cat = pick_category_for_tier(tier_prio, &tier_ev.categories);
@@ -259,8 +368,32 @@ pub fn classify_incident(input: &ClassificationInput<'_>) -> ClassificationOutpu
             }
         }
 
+        if recovered_via.is_some() {
+            for id in &p0_bmc_reset.event_ids {
+                if !primary_evidence_ids.contains(id) && !secondary_evidence_ids.contains(id) {
+                    secondary_evidence_ids.push(id.clone());
+                }
+            }
+        }
+
+        if let Some(conflict) = latched_ac_conflict {
+            conflicts.push(conflict);
+            for id in &demoted_latched_ac_failed_ids {
+                if !primary_evidence_ids.contains(id) && !secondary_evidence_ids.contains(id) {
+                    secondary_evidence_ids.push(id.clone());
+                }
+            }
+        }
+
         if stale_shutdown_marker_seen && !conflicts.iter().any(|c| c == STALE_SHUTDOWN_CONFLICT) {
             conflicts.push(STALE_SHUTDOWN_CONFLICT.to_string());
+        }
+        if stale_journal_shutdown_seen
+            && !conflicts
+                .iter()
+                .any(|c| c == STALE_JOURNAL_SHUTDOWN_CONFLICT)
+        {
+            conflicts.push(STALE_JOURNAL_SHUTDOWN_CONFLICT.to_string());
         }
 
         // Attach remaining non-primary, non-informational-baseline events as secondary evidence.
@@ -273,7 +406,7 @@ pub fn classify_incident(input: &ClassificationInput<'_>) -> ClassificationOutpu
             }
         }
 
-        let summary = format!(
+        let mut summary = format!(
             "{} {}: {}",
             win_priority.as_str(),
             win_category.as_str(),
@@ -283,6 +416,9 @@ pub fn classify_incident(input: &ClassificationInput<'_>) -> ClassificationOutpu
                 .map(String::as_str)
                 .unwrap_or("hardware/OS evidence detected")
         );
+        if let Some(ref via) = recovered_via {
+            summary.push_str(&format!(" (recovered via {via})"));
+        }
 
         let silent_reset_summary =
             if win_priority == VerdictPriority::P1 && !selected_frames.is_empty() {
@@ -300,8 +436,10 @@ pub fn classify_incident(input: &ClassificationInput<'_>) -> ClassificationOutpu
                 primary_evidence_ids,
                 secondary_evidence_ids,
                 conflicts,
+                recovered_via,
             },
             silent_reset_summary,
+            blackbox_tail_summary,
         };
     }
 
@@ -342,6 +480,9 @@ pub fn classify_incident(input: &ClassificationInput<'_>) -> ClassificationOutpu
     if stale_shutdown_marker_seen {
         p4_conflicts.push(STALE_SHUTDOWN_CONFLICT.to_string());
     }
+    if stale_journal_shutdown_seen {
+        p4_conflicts.push(STALE_JOURNAL_SHUTDOWN_CONFLICT.to_string());
+    }
 
     ClassificationOutput {
         verdict: Verdict {
@@ -352,8 +493,10 @@ pub fn classify_incident(input: &ClassificationInput<'_>) -> ClassificationOutpu
             primary_evidence_ids: Vec::new(),
             secondary_evidence_ids,
             conflicts: p4_conflicts,
+            recovered_via: None,
         },
         silent_reset_summary,
+        blackbox_tail_summary,
     }
 }
 
@@ -423,6 +566,11 @@ fn classify_runtime_fault(
     } else {
         None
     };
+    let blackbox_tail_summary = compute_blackbox_tail_summary(
+        input.events,
+        selected_frames,
+        DEFAULT_TAIL_SUMMARY_WINDOW_SEC,
+    );
 
     ClassificationOutput {
         verdict: Verdict {
@@ -433,8 +581,10 @@ fn classify_runtime_fault(
             primary_evidence_ids: primary_ids,
             secondary_evidence_ids: secondary_ids,
             conflicts: Vec::new(),
+            recovered_via: None,
         },
         silent_reset_summary,
+        blackbox_tail_summary,
     }
 }
 
@@ -534,6 +684,7 @@ fn match_p2_event(ev: &FaultEvent, upper_code: &str) -> Option<RebootCategory> {
 
     if upper_code == "CPER_IA32_MCA_FATAL"
         || upper_code == "CPER_IA32_X64_UNCORRECTED"
+        || upper_code == "CHIPSET_AMD_TRIPLE_FAULT"
         || upper_code == "IPMI_SEL_OEM_CPU_IERR"
         || upper_code == "KMSG_MCE_FATAL"
         || upper_code == "IPMI_SEL_PROC_MCE"
@@ -809,12 +960,235 @@ fn select_relevant_frames<'a>(input: &ClassificationInput<'a>) -> Vec<&'a Ingest
     chosen
 }
 
+/// Compute a universal blackbox telemetry tail summary for any incident priority (P0-P4) or
+/// standalone ring inspection (`hwbox analyze --ring`).
+///
+/// Returns `None` when `frames` is empty. Explicitly distinguishes unreported throttle flags
+/// (`throttle_reported == false`, `"throttle_flags"` listed in `missing_metrics`) from reported
+/// zero throttle flags (`throttle_reported == true`, `throttle_flags == 0`).
+pub fn compute_blackbox_tail_summary(
+    events: &[FaultEvent],
+    frames: &[&IngestFrameV1],
+    window_sec: u64,
+) -> Option<BlackboxTailSummary> {
+    if frames.is_empty() {
+        return None;
+    }
+
+    let mut sorted_all: Vec<&IngestFrameV1> = frames.to_vec();
+    sorted_all.sort_by_key(|f| (f.seq, f.mono_ns));
+
+    let telemetry_frames: Vec<&IngestFrameV1> = sorted_all
+        .iter()
+        .copied()
+        .filter(|f| f.frame_type == FRAME_TYPE_TELEMETRY)
+        .collect();
+
+    let anchor = telemetry_frames
+        .last()
+        .copied()
+        .or_else(|| sorted_all.last().copied())?;
+
+    let mut summary = BlackboxTailSummary {
+        boot_id_hash: anchor.boot_id_hash,
+        matched_frames: sorted_all.len(),
+        window_sec,
+        tail_wall_utc: (anchor.wall_ns > 0)
+            .then(|| format_utc_iso8601(anchor.wall_ns / 1_000_000_000)),
+        tail_mono_ns: Some(anchor.mono_ns),
+        provider_kind: Some(provider_kind_name(anchor.provider_kind).to_string()),
+        provider_state: Some(provider_state_name(anchor.provider_state).to_string()),
+        ..BlackboxTailSummary::default()
+    };
+
+    let window_ns = window_sec.saturating_mul(1_000_000_000);
+    let frames_window = if !telemetry_frames.is_empty() {
+        slice_tail_window(&telemetry_frames, window_ns)
+    } else {
+        Vec::new()
+    };
+    summary.window_frames = frames_window.len();
+
+    let mut cpu_busy_reported = false;
+    for f in &frames_window {
+        if let Some(mw) = f.pkg_power_mw_opt() {
+            let w = f64::from(mw) / 1000.0;
+            summary.pkg_power_w = Some(summary.pkg_power_w.map_or(w, |cur| cur.max(w)));
+        }
+        if let Some(mw) = f.psu_input_mw_opt() {
+            let w = f64::from(mw) / 1000.0;
+            summary.psu_input_w = Some(summary.psu_input_w.map_or(w, |cur| cur.max(w)));
+        }
+        if let Some(mc) = f.cpu_temp_max_mc_opt() {
+            let c = f64::from(mc) / 1000.0;
+            summary.cpu_temp_c = Some(summary.cpu_temp_c.map_or(c, |cur| cur.max(c)));
+        }
+        if let Some(mc) = f.dimm_temp_max_mc_opt() {
+            let c = f64::from(mc) / 1000.0;
+            summary.dimm_temp_c = Some(summary.dimm_temp_c.map_or(c, |cur| cur.max(c)));
+        }
+        if let Some(mc) = f.vrm_temp_max_mc_opt() {
+            let c = f64::from(mc) / 1000.0;
+            summary.vrm_temp_c = Some(summary.vrm_temp_c.map_or(c, |cur| cur.max(c)));
+        }
+        if let Some(mhz) = f.core_mhz_max_opt().or_else(|| f.core_mhz_avg_opt()) {
+            summary.core_freq_mhz = Some(summary.core_freq_mhz.map_or(mhz, |cur| cur.max(mhz)));
+        }
+        if let Some(mv) = f.vcore_mv_opt() {
+            summary.min_vcore_mv = Some(summary.min_vcore_mv.map_or(mv, |cur| cur.min(mv)));
+        }
+        if f.has_presence(PRESENCE_CPU_BUSY) {
+            cpu_busy_reported = true;
+        }
+        if f.has_presence(PRESENCE_THROTTLE) {
+            summary.throttle_reported = true;
+            summary.throttle_flags |= f.throttle_flags;
+        }
+    }
+
+    if !telemetry_frames.is_empty() {
+        let delta_window_ns = window_ns.min(WINDOW_3S_NS);
+        let frames_delta = slice_tail_window(&telemetry_frames, delta_window_ns);
+
+        let pkg_samples: Vec<u32> = frames_delta
+            .iter()
+            .filter_map(|f| f.pkg_power_mw_opt())
+            .collect();
+        if let (Some(&first_mw), Some(&last_mw)) = (pkg_samples.first(), pkg_samples.last()) {
+            if pkg_samples.len() >= 2 {
+                summary.delta_pkg_power_w =
+                    Some((f64::from(last_mw) - f64::from(first_mw)) / 1000.0);
+            }
+        }
+
+        let busy_samples: Vec<u16> = frames_delta
+            .iter()
+            .filter_map(|f| f.cpu_busy_bp_opt())
+            .collect();
+        if let (Some(&first_bp), Some(&last_bp)) = (busy_samples.first(), busy_samples.last()) {
+            if busy_samples.len() >= 2 {
+                summary.delta_cpu_busy_pct =
+                    Some((f64::from(last_bp) - f64::from(first_bp)) / 100.0);
+            }
+        }
+    }
+
+    if summary.pkg_power_w.is_none() {
+        summary.missing_metrics.push("pkg_power_w".to_string());
+    }
+    if summary.psu_input_w.is_none() {
+        summary.missing_metrics.push("psu_input_w".to_string());
+    }
+    if summary.cpu_temp_c.is_none() {
+        summary.missing_metrics.push("cpu_temp_c".to_string());
+    }
+    if summary.dimm_temp_c.is_none() {
+        summary.missing_metrics.push("dimm_temp_c".to_string());
+    }
+    if summary.vrm_temp_c.is_none() {
+        summary.missing_metrics.push("vrm_temp_c".to_string());
+    }
+    if summary.core_freq_mhz.is_none() {
+        summary.missing_metrics.push("core_freq_mhz".to_string());
+    }
+    if summary.min_vcore_mv.is_none() {
+        summary.missing_metrics.push("vcore_mv".to_string());
+    }
+    if !cpu_busy_reported {
+        summary.missing_metrics.push("cpu_busy_pct".to_string());
+    }
+    if !summary.throttle_reported {
+        summary.missing_metrics.push("throttle_flags".to_string());
+    }
+
+    summary.precursor_soft_errors_5m =
+        collect_precursor_soft_errors_5m(events, &telemetry_frames, &sorted_all);
+    Some(summary)
+}
+
+fn collect_precursor_soft_errors_5m(
+    events: &[FaultEvent],
+    telemetry_frames: &[&IngestFrameV1],
+    all_frames: &[&IngestFrameV1],
+) -> Vec<String> {
+    let mut precursor_set: BTreeSet<String> = BTreeSet::new();
+
+    if !telemetry_frames.is_empty() {
+        // Last 5-minute frame EDAC / PCIe AER counter increments
+        let frames_5m = slice_tail_window(telemetry_frames, WINDOW_5M_NS);
+
+        let edac_ce_vals: Vec<u64> = frames_5m
+            .iter()
+            .filter_map(|f| f.edac_ce_total_opt())
+            .collect();
+        if let (Some(&first), Some(&last_v)) = (edac_ce_vals.first(), edac_ce_vals.last()) {
+            if last_v > first {
+                precursor_set.insert(format!(
+                    "blackbox_edac_ce_delta: +{} in last 5m",
+                    last_v - first
+                ));
+            }
+        }
+
+        let edac_ue_vals: Vec<u64> = frames_5m
+            .iter()
+            .filter_map(|f| f.edac_ue_total_opt())
+            .collect();
+        if let (Some(&first), Some(&last_v)) = (edac_ue_vals.first(), edac_ue_vals.last()) {
+            if last_v > first {
+                precursor_set.insert(format!(
+                    "blackbox_edac_ue_delta: +{} in last 5m",
+                    last_v - first
+                ));
+            }
+        }
+
+        let pcie_aer_vals: Vec<u64> = frames_5m
+            .iter()
+            .filter_map(|f| f.pcie_aer_total_opt())
+            .collect();
+        if let (Some(&first), Some(&last_v)) = (pcie_aer_vals.first(), pcie_aer_vals.last()) {
+            if last_v > first {
+                precursor_set.insert(format!(
+                    "blackbox_pcie_aer_delta: +{} in last 5m",
+                    last_v - first
+                ));
+            }
+        }
+    }
+
+    // Soft/precursor events within 5 minutes of the latest reference timestamp (or untimestamped).
+    let last_ref_frame = telemetry_frames
+        .last()
+        .copied()
+        .or_else(|| all_frames.last().copied());
+    let ref_wall_s: Option<i64> = last_ref_frame
+        .and_then(|f| (f.wall_ns > 0).then_some(f.wall_ns / 1_000_000_000))
+        .or_else(|| events.iter().filter_map(|e| e.aligned_ts_s).max());
+
+    for ev in events {
+        if !is_precursor_soft_error(ev) {
+            continue;
+        }
+        let within_5m = match (ref_wall_s, ev.aligned_ts_s) {
+            (Some(ref_s), Some(ev_s)) => {
+                ref_s.saturating_sub(ev_s) <= 300 && ev_s <= ref_s.saturating_add(30)
+            }
+            _ => true,
+        };
+        if within_5m {
+            precursor_set.insert(format!("{}: {}", ev.code, ev.summary));
+        }
+    }
+
+    precursor_set.into_iter().collect()
+}
+
 fn compute_silent_reset_summary(
     events: &[FaultEvent],
     frames: &[&IngestFrameV1],
 ) -> SilentResetSummary {
     let mut summary = SilentResetSummary::default();
-    let mut precursor_set: BTreeSet<String> = BTreeSet::new();
 
     let telemetry_frames: Vec<&IngestFrameV1> = frames
         .iter()
@@ -885,75 +1259,10 @@ fn compute_silent_reset_summary(
                     Some((f64::from(last_bp) - f64::from(first_bp)) / 100.0);
             }
         }
-
-        // Last 5-minute frame EDAC / PCIe AER counter increments
-        let frames_5m = slice_tail_window(&telemetry_frames, WINDOW_5M_NS);
-
-        let edac_ce_vals: Vec<u64> = frames_5m
-            .iter()
-            .filter_map(|f| f.edac_ce_total_opt())
-            .collect();
-        if let (Some(&first), Some(&last_v)) = (edac_ce_vals.first(), edac_ce_vals.last()) {
-            if last_v > first {
-                precursor_set.insert(format!(
-                    "blackbox_edac_ce_delta: +{} in last 5m",
-                    last_v - first
-                ));
-            }
-        }
-
-        let edac_ue_vals: Vec<u64> = frames_5m
-            .iter()
-            .filter_map(|f| f.edac_ue_total_opt())
-            .collect();
-        if let (Some(&first), Some(&last_v)) = (edac_ue_vals.first(), edac_ue_vals.last()) {
-            if last_v > first {
-                precursor_set.insert(format!(
-                    "blackbox_edac_ue_delta: +{} in last 5m",
-                    last_v - first
-                ));
-            }
-        }
-
-        let pcie_aer_vals: Vec<u64> = frames_5m
-            .iter()
-            .filter_map(|f| f.pcie_aer_total_opt())
-            .collect();
-        if let (Some(&first), Some(&last_v)) = (pcie_aer_vals.first(), pcie_aer_vals.last()) {
-            if last_v > first {
-                precursor_set.insert(format!(
-                    "blackbox_pcie_aer_delta: +{} in last 5m",
-                    last_v - first
-                ));
-            }
-        }
     }
 
-    // Soft/precursor events within 5 minutes of the latest reference timestamp (or untimestamped).
-    let last_ref_frame = telemetry_frames
-        .last()
-        .copied()
-        .or_else(|| frames.last().copied());
-    let ref_wall_s: Option<i64> = last_ref_frame
-        .and_then(|f| (f.wall_ns > 0).then_some(f.wall_ns / 1_000_000_000))
-        .or_else(|| events.iter().filter_map(|e| e.aligned_ts_s).max());
-
-    for ev in events {
-        if !is_precursor_soft_error(ev) {
-            continue;
-        }
-        let within_5m = match (ref_wall_s, ev.aligned_ts_s) {
-            (Some(ref_s), Some(ev_s)) => {
-                ref_s.saturating_sub(ev_s) <= 300 && ev_s <= ref_s.saturating_add(30)
-            }
-            _ => true,
-        };
-        if within_5m {
-            precursor_set.insert(format!("{}: {}", ev.code, ev.summary));
-        }
-    }
-
-    summary.precursor_soft_errors_5m = precursor_set.into_iter().collect();
+    summary.precursor_soft_errors_5m =
+        collect_precursor_soft_errors_5m(events, &telemetry_frames, frames);
     summary
 }
 
@@ -2166,8 +2475,8 @@ mod tests {
         assert_eq!(out_pf.verdict.priority, VerdictPriority::P1);
         assert_eq!(out_pf.verdict.category, RebootCategory::PowerLoss);
 
-        // 3. CHIPSET_PWR_GOOD_FAIL -> P1 PowerLoss
-        let amd_pg = decode_amd_fch_s5_reset_status(1 << 27);
+        // 3. CHIPSET_PWR_GOOD_FAIL (Bit 24) -> P1 PowerLoss
+        let amd_pg = decode_amd_fch_s5_reset_status(1 << 24);
         let pg_events = amd_chipset_reset_to_fault_events(
             "0000:00:14.0",
             0x1022,
@@ -2182,8 +2491,8 @@ mod tests {
         assert_eq!(out_pg.verdict.priority, VerdictPriority::P1);
         assert_eq!(out_pg.verdict.category, RebootCategory::PowerLoss);
 
-        // 4. CHIPSET_AMD_SYNC_FLOOD -> P2 SyncFlood
-        let amd_sf = decode_amd_fch_s5_reset_status(1 << 24);
+        // 4. CHIPSET_AMD_SYNC_FLOOD (Bit 27) -> P2 SyncFlood
+        let amd_sf = decode_amd_fch_s5_reset_status(1 << 27);
         let sf_events = amd_chipset_reset_to_fault_events(
             "0000:00:14.0",
             0x1022,
@@ -2198,8 +2507,8 @@ mod tests {
         assert_eq!(out_sf.verdict.priority, VerdictPriority::P2);
         assert_eq!(out_sf.verdict.category, RebootCategory::SyncFlood);
 
-        // 5. CHIPSET_WATCHDOG_RESET -> P3 WatchdogTimeout
-        let amd_wdt = decode_amd_fch_s5_reset_status(1 << 21);
+        // 5. CHIPSET_WATCHDOG_RESET (Bit 29) -> P3 WatchdogTimeout
+        let amd_wdt = decode_amd_fch_s5_reset_status(1 << 29);
         let wdt_events = amd_chipset_reset_to_fault_events(
             "0000:00:14.0",
             0x1022,
@@ -2214,8 +2523,8 @@ mod tests {
         assert_eq!(out_wdt.verdict.priority, VerdictPriority::P3);
         assert_eq!(out_wdt.verdict.category, RebootCategory::WatchdogTimeout);
 
-        // 6. CHIPSET_GRACEFUL_SHUTDOWN alone -> NEVER P0; stays P4 supporting secondary evidence
-        let amd_clean = decode_amd_fch_s5_reset_status(1 << 18);
+        // 6. CHIPSET_GRACEFUL_SHUTDOWN (Bit 2) alone -> NEVER P0; stays P4 supporting secondary evidence
+        let amd_clean = decode_amd_fch_s5_reset_status(1 << 2);
         let clean_events = amd_chipset_reset_to_fault_events(
             "0000:00:14.0",
             0x1022,
@@ -2421,5 +2730,312 @@ mod tests {
                 "non-fault code={code}"
             );
         }
+    }
+
+    #[test]
+    fn fix1_stale_journal_shutdown_rejected_by_journal_tail_and_blackbox_telemetry() {
+        let mut js = FaultEvent::new(
+            "journal-shutdown-1",
+            Subsystem::OsShutdown,
+            Severity::Info,
+            "OS_JOURNAL_SHUTDOWN",
+            "System journal recorded graceful shutdown",
+        );
+        js.aligned_ts_s = Some(1_700_000_100);
+
+        // 1. Journal activity continued > 60s after OS_JOURNAL_SHUTDOWN -> rejected!
+        let out_journal = classify_incident_with_journal_tail(
+            &ClassificationInput {
+                kind: IncidentKind::BootCollect,
+                events: std::slice::from_ref(&js),
+                blackbox_frames: &[],
+                prev_boot_id: Some("boot-1"),
+                current_boot_id: "boot-2",
+                boot_changed: true,
+            },
+            Some(1_700_000_200),
+        );
+        assert_eq!(out_journal.verdict.priority, VerdictPriority::P4);
+        assert_eq!(
+            out_journal.verdict.category,
+            RebootCategory::SilentHardReset
+        );
+        assert!(out_journal
+            .verdict
+            .conflicts
+            .iter()
+            .any(|c| c == STALE_JOURNAL_SHUTDOWN_CONFLICT));
+
+        // 2. Same-boot blackbox telemetry continued > 15s after OS_JOURNAL_SHUTDOWN -> rejected!
+        let f_after = make_frame(1, "boot-1", 120); // wall_s = 1_700_000_120 (+20s > 15s)
+        let out_bb = classify_incident_with_journal_tail(
+            &ClassificationInput {
+                kind: IncidentKind::BootCollect,
+                events: std::slice::from_ref(&js),
+                blackbox_frames: &[f_after],
+                prev_boot_id: Some("boot-1"),
+                current_boot_id: "boot-2",
+                boot_changed: true,
+            },
+            None,
+        );
+        assert_eq!(out_bb.verdict.priority, VerdictPriority::P4);
+        assert!(out_bb
+            .verdict
+            .conflicts
+            .iter()
+            .any(|c| c == STALE_JOURNAL_SHUTDOWN_CONFLICT));
+
+        // 3. Genuine terminal OS_JOURNAL_SHUTDOWN within tolerances (+10s journal, +5s blackbox) -> P0!
+        let f_near = make_frame(1, "boot-1", 105); // wall_s = 1_700_000_105 (+5s <= 15s)
+        let out_valid = classify_incident_with_journal_tail(
+            &ClassificationInput {
+                kind: IncidentKind::BootCollect,
+                events: &[js],
+                blackbox_frames: &[f_near],
+                prev_boot_id: Some("boot-1"),
+                current_boot_id: "boot-2",
+                boot_changed: true,
+            },
+            Some(1_700_000_110),
+        );
+        assert_eq!(out_valid.verdict.priority, VerdictPriority::P0);
+        assert_eq!(out_valid.verdict.category, RebootCategory::GracefulShutdown);
+        assert!(out_valid.verdict.conflicts.is_empty());
+        assert!(out_valid.blackbox_tail_summary.is_some());
+    }
+
+    #[test]
+    fn fix2_amd_triple_fault_p2_and_non_fault_s5_reset_info_stays_p4() {
+        use crate::chipset_reset::{
+            amd_chipset_reset_to_fault_events_with_raw, decode_amd_fch_s5_reset_status,
+            CODE_CHIPSET_AMD_S5_RESET_INFO, CODE_CHIPSET_AMD_TRIPLE_FAULT,
+        };
+
+        // Bit 23 triple_fault -> P2 HwMceFatal
+        let tf = decode_amd_fch_s5_reset_status(1 << 23);
+        let tf_evs = amd_chipset_reset_to_fault_events_with_raw(
+            "0000:00:14.0",
+            0x1022,
+            0x790B,
+            Some(&tf),
+            None,
+            None,
+            "kmsg_boot0",
+            Some("x86/amd: Previous system reset reason [0x00800000]: triple fault"),
+        );
+        assert_eq!(tf_evs[0].code, CODE_CHIPSET_AMD_TRIPLE_FAULT);
+        let out_tf = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &tf_evs,
+            blackbox_frames: &[],
+            prev_boot_id: Some("b-1"),
+            current_boot_id: "b-2",
+            boot_changed: true,
+        });
+        assert_eq!(out_tf.verdict.priority, VerdictPriority::P2);
+        assert_eq!(out_tf.verdict.category, RebootCategory::HwMceFatal);
+
+        // Non-fault 0x00300800 -> Info CHIPSET_AMD_S5_RESET_INFO -> stays P4 SilentHardReset!
+        let nf = decode_amd_fch_s5_reset_status(0x0030_0800);
+        let nf_evs = amd_chipset_reset_to_fault_events_with_raw(
+            "0000:00:14.0",
+            0x1022,
+            0x790B,
+            Some(&nf),
+            None,
+            None,
+            "kmsg_boot0",
+            Some("x86/amd: Previous system reset reason [0x00300800]: ..."),
+        );
+        assert_eq!(nf_evs.len(), 1);
+        assert_eq!(nf_evs[0].code, CODE_CHIPSET_AMD_S5_RESET_INFO);
+        let out_nf = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &nf_evs,
+            blackbox_frames: &[],
+            prev_boot_id: Some("b-1"),
+            current_boot_id: "b-2",
+            boot_changed: true,
+        });
+        assert_eq!(out_nf.verdict.priority, VerdictPriority::P4);
+        assert_eq!(out_nf.verdict.category, RebootCategory::SilentHardReset);
+        assert!(out_nf
+            .verdict
+            .secondary_evidence_ids
+            .contains(&nf_evs[0].event_id));
+    }
+
+    #[test]
+    fn fix3_p1_p2_beat_remote_bmc_reset_with_recovered_via_and_demote_latched_ac_failed() {
+        let bmc_reset = FaultEvent::new(
+            "ipmi-restart-cause",
+            Subsystem::BmcIpmi,
+            Severity::Info,
+            "IPMI_RESTART_CHASSIS_CONTROL",
+            "System restart caused by IPMI chassis control command",
+        );
+        let latched_ac = FaultEvent::new(
+            "ipmi-chassis-ac-failed",
+            Subsystem::BmcIpmi,
+            Severity::Fatal,
+            "IPMI_CHASSIS_AC_FAILED",
+            "Chassis last power event: AC power failed",
+        );
+        let mut caterr = FaultEvent::new(
+            "ipmi-sel-0003",
+            Subsystem::BmcIpmi,
+            Severity::Fatal,
+            "IPMI_SEL_CATERR",
+            "Processor IERR / CATERR",
+        );
+        caterr.aligned_ts_s = Some(1_796_263_736);
+
+        // 1. Timestamped CATERR + untimestamped latched AC_FAILED + BMC ChassisControl
+        //    -> P2 HwMceFatal wins, recovered_via = Some("remote_bmc_reset"), latched AC demoted!
+        let out_caterr = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[bmc_reset.clone(), latched_ac.clone(), caterr.clone()],
+            blackbox_frames: &[],
+            prev_boot_id: Some("b-1"),
+            current_boot_id: "b-2",
+            boot_changed: true,
+        });
+        assert_eq!(out_caterr.verdict.priority, VerdictPriority::P2);
+        assert_eq!(out_caterr.verdict.category, RebootCategory::HwMceFatal);
+        assert_eq!(
+            out_caterr.verdict.recovered_via.as_deref(),
+            Some("remote_bmc_reset")
+        );
+        assert!(out_caterr
+            .verdict
+            .summary
+            .ends_with(" (recovered via remote_bmc_reset)"));
+        assert!(out_caterr
+            .verdict
+            .secondary_evidence_ids
+            .contains(&"ipmi-restart-cause".to_string()));
+        assert!(out_caterr
+            .verdict
+            .secondary_evidence_ids
+            .contains(&"ipmi-chassis-ac-failed".to_string()));
+        assert!(out_caterr
+            .verdict
+            .conflicts
+            .iter()
+            .any(|c| c.contains("IPMI_CHASSIS_AC_FAILED")));
+
+        // 2. Timestamped P1 SEL AC_LOST alongside timestamped CATERR + BMC reset -> P1 still wins!
+        let mut ac_sel = FaultEvent::new(
+            "ipmi-sel-0004",
+            Subsystem::BmcIpmi,
+            Severity::Fatal,
+            "IPMI_SEL_PSU_AC_LOST",
+            "Power Supply AC lost",
+        );
+        ac_sel.aligned_ts_s = Some(1_796_263_737);
+        let out_p1 = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[bmc_reset.clone(), latched_ac, ac_sel, caterr],
+            blackbox_frames: &[],
+            prev_boot_id: Some("b-1"),
+            current_boot_id: "b-2",
+            boot_changed: true,
+        });
+        assert_eq!(out_p1.verdict.priority, VerdictPriority::P1);
+        assert_eq!(out_p1.verdict.category, RebootCategory::PowerLoss);
+        assert_eq!(
+            out_p1.verdict.recovered_via.as_deref(),
+            Some("remote_bmc_reset")
+        );
+
+        // 3. Standalone BMC ChassisControl (no P1/P2) -> P0 RemoteBmcReset with recovered_via = None
+        let out_only_bmc = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[bmc_reset],
+            blackbox_frames: &[],
+            prev_boot_id: Some("b-1"),
+            current_boot_id: "b-2",
+            boot_changed: true,
+        });
+        assert_eq!(out_only_bmc.verdict.priority, VerdictPriority::P0);
+        assert_eq!(
+            out_only_bmc.verdict.category,
+            RebootCategory::RemoteBmcReset
+        );
+        assert_eq!(out_only_bmc.verdict.recovered_via, None);
+    }
+
+    #[test]
+    fn fix5_blackbox_tail_summary_populated_for_all_priorities_with_throttle_and_missing_metrics() {
+        use hwbox_proto::ingest::{PROVIDER_EXEC_JSON, PROVIDER_STATE_OK};
+
+        // Frame without throttle presence bit and without dimm/vrm/psu/vcore
+        let mut f1 = make_frame(10, "boot-prev", 98);
+        f1.provider_kind = PROVIDER_EXEC_JSON;
+        f1.provider_state = PROVIDER_STATE_OK;
+        f1.set_pkg_power_mw(Some(210_000));
+        f1.set_cpu_temp_max_mc(Some(77_500));
+        f1.set_core_mhz_max(Some(4900));
+        f1.set_cpu_busy_bp(Some(5000));
+
+        let mut f2 = make_frame(11, "boot-prev", 100);
+        f2.provider_kind = PROVIDER_EXEC_JSON;
+        f2.provider_state = PROVIDER_STATE_OK;
+        f2.set_pkg_power_mw(Some(260_000));
+        f2.set_cpu_temp_max_mc(Some(81_000));
+        f2.set_core_mhz_max(Some(5100));
+        f2.set_cpu_busy_bp(Some(8500));
+
+        // P2 incident with blackbox frames -> blackbox_tail_summary MUST be Some!
+        let cper = FaultEvent::new(
+            "cper-1",
+            Subsystem::AcpiCper,
+            Severity::Fatal,
+            "CPER_IA32_MCA_FATAL",
+            "Fatal CPU MCA",
+        );
+        let out_p2 = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[cper],
+            blackbox_frames: &[f1.clone(), f2.clone()],
+            prev_boot_id: Some("boot-prev"),
+            current_boot_id: "boot-curr",
+            boot_changed: true,
+        });
+        assert_eq!(out_p2.verdict.priority, VerdictPriority::P2);
+        let tail = out_p2
+            .blackbox_tail_summary
+            .expect("P2 must include blackbox_tail_summary");
+        assert_eq!(tail.matched_frames, 2);
+        assert_eq!(tail.window_sec, 10);
+        assert_eq!(tail.window_frames, 2);
+        assert_eq!(tail.provider_kind.as_deref(), Some("exec_json"));
+        assert_eq!(tail.provider_state.as_deref(), Some("ok"));
+        assert_eq!(tail.pkg_power_w, Some(260.0));
+        assert_eq!(tail.cpu_temp_c, Some(81.0));
+        assert_eq!(tail.core_freq_mhz, Some(5100));
+        assert_eq!(tail.delta_pkg_power_w, Some(50.0));
+        assert_eq!(tail.delta_cpu_busy_pct, Some(35.0));
+        assert!(!tail.throttle_reported);
+        assert_eq!(tail.throttle_flags, 0);
+        assert!(tail.missing_metrics.contains(&"psu_input_w".to_string()));
+        assert!(tail.missing_metrics.contains(&"dimm_temp_c".to_string()));
+        assert!(tail.missing_metrics.contains(&"vrm_temp_c".to_string()));
+        assert!(tail.missing_metrics.contains(&"vcore_mv".to_string()));
+        assert!(tail.missing_metrics.contains(&"throttle_flags".to_string()));
+        assert!(!tail.missing_metrics.contains(&"pkg_power_w".to_string()));
+        assert!(!tail.missing_metrics.contains(&"cpu_busy_pct".to_string()));
+
+        // When throttle_flags IS reported as 0, throttle_reported == true and not in missing_metrics!
+        let mut f3 = f2;
+        f3.set_throttle_flags(Some(0));
+        let direct = compute_blackbox_tail_summary(&[], &[&f1, &f3], 30).expect("tail summary");
+        assert_eq!(direct.window_sec, 30);
+        assert!(direct.throttle_reported);
+        assert_eq!(direct.throttle_flags, 0);
+        assert!(!direct
+            .missing_metrics
+            .contains(&"throttle_flags".to_string()));
     }
 }

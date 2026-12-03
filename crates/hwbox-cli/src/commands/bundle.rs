@@ -1,23 +1,64 @@
-//! `hwbox bundle` subcommand: deterministic `.tar.gz` support archive with optional redaction.
+//! `hwbox bundle` subcommand: self-contained deterministic `.tar.gz` support archive
+//! with safe-by-default redaction, minimalist zero-arg defaults, and strict zero-PSK guarantee.
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::{Compression, GzBuilder};
 use hwbox_decode::smbios::parse_smbios_dmi;
 use hwbox_os::fs_atomic::write_file_atomic;
+use hwbox_os::sysfs::RealSysfs;
+use hwbox_os::{Clock, MockClock, SystemClock};
+use hwbox_proto::hash::sha256_hex;
+use hwbox_proto::report::IncidentReport;
 use serde_json::Value;
 
-use crate::config::HwboxConfig;
+use crate::commands::api::handle_status_with_clock;
+use crate::commands::collect::{read_boot_id, run_collect_with, CollectOutcome};
+use crate::commands::doctor::run_doctor_no_secret_read;
+use crate::commands::triage::{render_triage_report, TriageContext};
+use crate::config::{discover_all_dropin_providers, HwboxConfig};
 use crate::store::IncidentStore;
 
 const MAX_ZLIB_REDACT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PROVIDER_TOML_BUNDLE_BYTES: u64 = 64 * 1024;
 const SENTINEL_HOST: &str = "\u{E000}";
 const SENTINEL_SERIAL: &str = "\u{E001}";
+
+/// Options for `create_bundle_with_options`.
+#[derive(Debug, Clone)]
+pub struct BundleOptions {
+    pub incident_id: String,
+    pub out_path: Option<PathBuf>,
+    pub redact: bool,
+    pub auto_collect: bool,
+}
+
+impl Default for BundleOptions {
+    fn default() -> Self {
+        Self {
+            incident_id: "latest".to_string(),
+            out_path: None,
+            redact: true,
+            auto_collect: true,
+        }
+    }
+}
+
+/// Output summary returned after writing a support bundle.
+#[derive(Debug, Clone)]
+pub struct BundleResult {
+    pub incident_id: String,
+    pub out_path: PathBuf,
+    pub size_bytes: u64,
+    pub sha256_hex: String,
+    pub redact: bool,
+}
 
 /// Collected sensitive strings (hostnames and hardware serial numbers) to scrub under `--redact`.
 #[derive(Debug, Clone, Default)]
@@ -90,7 +131,9 @@ pub fn run(args: &[String]) -> i32 {
     let mut target = "latest".to_string();
     let mut target_set = false;
     let mut out_path: Option<PathBuf> = None;
-    let mut redact = false;
+    let mut redact_flag = false;
+    let mut raw_id_flag = false;
+    let mut no_collect = false;
     let mut state_dir: Option<PathBuf> = None;
     let mut config_path: Option<PathBuf> = None;
 
@@ -99,12 +142,17 @@ pub fn run(args: &[String]) -> i32 {
         let arg = args[i].as_str();
         if arg == "-h" || arg == "--help" {
             println!(
-                "Usage: hwbox bundle [latest|<incident_id>] -o <out.tar.gz> [--redact] [--state-dir DIR] [--config PATH]"
+                "Usage: hwbox bundle [latest|<incident_id>] [-o <out.tar.gz>] [--redact | --raw-id]\n\
+                 \x20                   [--no-collect] [--state-dir DIR] [--config PATH]"
             );
             return 0;
         }
         if arg == "--redact" {
-            redact = true;
+            redact_flag = true;
+        } else if arg == "--raw-id" {
+            raw_id_flag = true;
+        } else if arg == "--no-collect" {
+            no_collect = true;
         } else if let Some(val) = arg.strip_prefix("--output=") {
             out_path = Some(PathBuf::from(val));
         } else if arg == "-o" || arg == "--output" {
@@ -145,28 +193,35 @@ pub fn run(args: &[String]) -> i32 {
         i += 1;
     }
 
-    let Some(output) = out_path else {
-        eprintln!("error: bundle requires -o <out.tar.gz>");
+    if redact_flag && raw_id_flag {
+        eprintln!("error: --redact and --raw-id are mutually exclusive");
         return 1;
-    };
+    }
 
-    let cfg = match HwboxConfig::load(config_path.as_deref()) {
+    let mut cfg = match HwboxConfig::load(config_path.as_deref()) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("error: failed to load config: {e}");
             return 1;
         }
     };
-    let effective_state = state_dir.unwrap_or(cfg.state_dir);
-    let store = IncidentStore::new(effective_state, cfg.retention_max_incidents);
+    if let Some(dir) = state_dir {
+        cfg.state_dir = dir;
+    }
 
-    match create_bundle(&store, &target, &output, redact) {
-        Ok(incident_id) => {
-            println!(
-                "bundle created: {} (incident={}, redact={redact})",
-                output.display(),
-                incident_id
-            );
+    let opts = BundleOptions {
+        incident_id: target,
+        out_path,
+        redact: !raw_id_flag,
+        auto_collect: !no_collect && !target_set,
+    };
+
+    let sysfs = RealSysfs::from_env();
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+
+    match create_bundle_with_options(&cfg, &sysfs, clock, &opts) {
+        Ok(res) => {
+            print_bundle_summary(&res);
             0
         }
         Err(e) => {
@@ -176,14 +231,72 @@ pub fn run(args: &[String]) -> i32 {
     }
 }
 
-/// Build a deterministic `.tar.gz` bundle containing `<incident_id>/report.json` and `raw/*`.
+/// Print concise archive metadata and a copy-paste inspection command.
+pub fn print_bundle_summary(res: &BundleResult) {
+    let display_path = res.out_path.display();
+    println!(
+        "bundle created: {display_path} (incident={}, redact={})",
+        res.incident_id, res.redact
+    );
+    println!("  size:    {} bytes", res.size_bytes);
+    println!("  sha256:  {}", res.sha256_hex);
+    println!(
+        "  inspect: tar -tzf '{display_path}' && tar -xOzf '{display_path}' '{}/SUMMARY.txt'",
+        res.incident_id
+    );
+}
+
+/// Backward-compatible deterministic `.tar.gz` bundle builder for an already-collected incident.
+#[allow(dead_code)]
 pub fn create_bundle(
     store: &IncidentStore,
     id_or_latest: &str,
     out_path: &Path,
     redact: bool,
 ) -> Result<String, String> {
-    let inc_dir = store.incident_dir(id_or_latest)?;
+    let cfg = HwboxConfig {
+        state_dir: store.state_dir().to_path_buf(),
+        providers_dirs: Vec::new(),
+        enable_turbostat: false,
+        enable_sensors: false,
+        ..HwboxConfig::default()
+    };
+    let sysfs = RealSysfs::from_env();
+    let opts = BundleOptions {
+        incident_id: id_or_latest.to_string(),
+        out_path: Some(out_path.to_path_buf()),
+        redact,
+        auto_collect: false,
+    };
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let res = create_bundle_with_options(&cfg, &sysfs, clock, &opts)?;
+    Ok(res.incident_id)
+}
+
+/// Build a self-contained deterministic `.tar.gz` support archive containing:
+/// `SUMMARY.txt`, `report.json`, `raw/*`, `doctor.json`, `api_status.json`,
+/// `config_redacted.toml`, and `providers_redacted/*.toml` — with ZERO PSK leakage under ALL flags.
+pub fn create_bundle_with_options(
+    cfg: &HwboxConfig,
+    sysfs: &RealSysfs,
+    clock: Arc<dyn Clock>,
+    opts: &BundleOptions,
+) -> Result<BundleResult, String> {
+    let store = IncidentStore::new(cfg.state_dir.clone(), cfg.retention_max_incidents);
+
+    // Minimalist default: auto-collect once if current boot has not been collected yet.
+    if opts.auto_collect && opts.incident_id == "latest" {
+        let curr_boot = read_boot_id(sysfs, clock.as_ref());
+        let already = store.read_last_boot_id().as_deref() == Some(curr_boot.as_str())
+            && store.try_load_incident("latest")?.is_some();
+        if !already {
+            match run_collect_with(cfg, sysfs, clock.clone(), false)? {
+                CollectOutcome::Saved { .. } | CollectOutcome::SkippedAlreadyCollected { .. } => {}
+            }
+        }
+    }
+
+    let inc_dir = store.incident_dir(&opts.incident_id)?;
     let incident_id = inc_dir
         .file_name()
         .and_then(|s| s.to_str())
@@ -193,14 +306,12 @@ pub fn create_bundle(
     let report_path = inc_dir.join("report.json");
     let report_text = fs::read_to_string(&report_path)
         .map_err(|e| format!("failed to read {}: {e}", report_path.display()))?;
+    let report_typed: IncidentReport = serde_json::from_str(&report_text)
+        .map_err(|e| format!("failed to parse {}: {e}", report_path.display()))?;
     let mut report_val: Value = serde_json::from_str(&report_text)
         .map_err(|e| format!("failed to parse {}: {e}", report_path.display()))?;
 
-    let original_hostname = report_val
-        .pointer("/host/hostname")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_default();
+    let original_hostname = report_typed.host.hostname.clone();
 
     let raw_dir = inc_dir.join("raw");
     let mut raw_paths = Vec::new();
@@ -208,10 +319,10 @@ pub fn create_bundle(
         collect_files_sorted(&raw_dir, &raw_dir, &mut raw_paths)?;
     }
 
-    // Before redacting, also harvest any hardware serials from raw DMI / NVMe Identify binaries
-    // so text summaries and logs cannot leak them even if absent from event detail fields.
+    // Before redacting, harvest any hardware serials from raw DMI / NVMe Identify binaries
+    // so text summaries, configs, and logs cannot leak them even if absent from event details.
     let mut extra_serials = Vec::new();
-    if redact {
+    if opts.redact {
         for (rel_slash, full_path) in &raw_paths {
             if is_binary_serial_artifact(rel_slash) {
                 if let Ok(bytes) = fs::read(full_path) {
@@ -224,7 +335,8 @@ pub fn create_bundle(
     let redact_ctx =
         RedactionContext::from_report_and_extra(&report_val, &original_hostname, &extra_serials);
 
-    let report_bytes = if redact {
+    // 1. report.json
+    let report_bytes = if opts.redact {
         redact_report_json_with_ctx(&mut report_val, &redact_ctx);
         let mut bytes = serde_json::to_vec_pretty(&report_val)
             .map_err(|e| format!("failed to serialize redacted report: {e}"))?;
@@ -237,21 +349,80 @@ pub fn create_bundle(
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     entries.push((format!("{incident_id}/report.json"), report_bytes));
 
+    // 2. doctor.json (strictly zero-subprocess AND zero-secret-read: never opens psk_file)
+    let doc_report = run_doctor_no_secret_read(cfg, sysfs);
+    let mut doc_val = serde_json::to_value(&doc_report)
+        .map_err(|e| format!("failed to serialize doctor report: {e}"))?;
+    if opts.redact {
+        redact_json_recursive(&mut doc_val, &redact_ctx);
+    }
+    let mut doc_bytes = serde_json::to_vec_pretty(&doc_val)
+        .map_err(|e| format!("failed to format doctor.json: {e}"))?;
+    doc_bytes.push(b'\n');
+    entries.push((format!("{incident_id}/doctor.json"), doc_bytes));
+
+    // 3. api_status.json (deterministic clock anchored to report.created_at_s)
+    let status_clock = MockClock::from_secs(report_typed.created_at_s, 0);
+    let (api_env, _rc) = handle_status_with_clock(&store, &status_clock, None);
+    let mut api_val = serde_json::to_value(&api_env)
+        .map_err(|e| format!("failed to serialize api_status.json: {e}"))?;
+    if opts.redact {
+        redact_json_recursive(&mut api_val, &redact_ctx);
+    }
+    let mut api_bytes = serde_json::to_vec_pretty(&api_val)
+        .map_err(|e| format!("failed to format api_status.json: {e}"))?;
+    api_bytes.push(b'\n');
+    entries.push((format!("{incident_id}/api_status.json"), api_bytes));
+
+    // 4. SUMMARY.txt (rendered 6-block triage report)
+    let summary_raw = render_triage_report(&TriageContext {
+        report: &report_typed,
+        inc_dir: Some(&inc_dir),
+        state_dir: store.state_dir(),
+        doctor_report: &doc_report,
+        show_frames: Some(15),
+    });
+    let summary_text = if opts.redact {
+        redact_text_lines(&summary_raw, &redact_ctx)
+    } else {
+        summary_raw
+    };
+    entries.push((
+        format!("{incident_id}/SUMMARY.txt"),
+        summary_text.into_bytes(),
+    ));
+
+    // 5. config_redacted.toml (ABSOLUTE ZERO-PSK RULE: NEVER reads or embeds psk_file contents!)
+    let config_toml = render_sanitized_config_toml(cfg, opts.redact, &redact_ctx);
+    entries.push((
+        format!("{incident_id}/config_redacted.toml"),
+        config_toml.into_bytes(),
+    ));
+
+    // 6. providers_redacted/*.toml (NEVER reads psk_file; scrubs secrets always & host/serial under --redact)
+    for (fname, content) in collect_sanitized_provider_tomls(cfg, opts.redact, &redact_ctx) {
+        entries.push((
+            format!("{incident_id}/providers_redacted/{fname}"),
+            content.into_bytes(),
+        ));
+    }
+
+    // 7. raw/* (preserving all existing redaction & binary serial omission rules)
     let mut omitted_raw_paths: Vec<String> = Vec::new();
     for (rel_slash, full_path) in raw_paths {
-        if redact && is_binary_serial_artifact(&rel_slash) {
+        if opts.redact && is_binary_serial_artifact(&rel_slash) {
             omitted_raw_paths.push(format!("raw/{rel_slash}"));
             continue;
         }
         let mut data = fs::read(&full_path)
             .map_err(|e| format!("failed to read raw file {}: {e}", full_path.display()))?;
-        if redact {
+        if opts.redact {
             data = redact_raw_artifact(&rel_slash, &data, &redact_ctx);
         }
         entries.push((format!("{incident_id}/raw/{rel_slash}"), data));
     }
 
-    if redact && !omitted_raw_paths.is_empty() {
+    if opts.redact && !omitted_raw_paths.is_empty() {
         omitted_raw_paths.sort();
         let mut notice = String::from(
             "hwbox bundle --redact omitted raw binary artifacts that embed plaintext hardware serial numbers:\n",
@@ -297,20 +468,247 @@ pub fn create_bundle(
         .finish()
         .map_err(|e| format!("failed to finalize gzip stream: {e}"))?;
 
-    if let Some(parent) = out_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| {
-                format!(
-                    "failed to create output directory {}: {e}",
-                    parent.display()
-                )
-            })?;
+    let digest = sha256_hex(&archive_bytes);
+    let size_bytes = archive_bytes.len() as u64;
+    let final_path = write_bundle_archive(
+        &archive_bytes,
+        opts.out_path.as_deref(),
+        &original_hostname,
+        &incident_id,
+        opts.redact,
+    )?;
+
+    Ok(BundleResult {
+        incident_id,
+        out_path: final_path,
+        size_bytes,
+        sha256_hex: digest,
+        redact: opts.redact,
+    })
+}
+
+fn default_bundle_filename(hostname: &str, incident_id: &str, redact: bool) -> String {
+    let safe_host = if redact {
+        "redacted-host".to_string()
+    } else {
+        sanitize_filename_component(hostname)
+    };
+    let safe_inc = sanitize_filename_component(incident_id);
+    format!("hwbox-bundle-{safe_host}-{safe_inc}.tar.gz")
+}
+
+fn write_bundle_archive(
+    archive_bytes: &[u8],
+    explicit_out: Option<&Path>,
+    hostname: &str,
+    incident_id: &str,
+    redact: bool,
+) -> Result<PathBuf, String> {
+    if let Some(out_path) = explicit_out {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "failed to create output directory {}: {e}",
+                        parent.display()
+                    )
+                })?;
+            }
+        }
+        write_file_atomic(out_path, archive_bytes)
+            .map_err(|e| format!("failed to write bundle {}: {e}", out_path.display()))?;
+        return Ok(out_path.to_path_buf());
+    }
+
+    let filename = default_bundle_filename(hostname, incident_id, redact);
+
+    if let Ok(cwd) = std::env::current_dir() {
+        let candidate = cwd.join(&filename);
+        if write_file_atomic(&candidate, archive_bytes).is_ok() {
+            return Ok(candidate);
         }
     }
-    write_file_atomic(out_path, &archive_bytes)
-        .map_err(|e| format!("failed to write bundle {}: {e}", out_path.display()))?;
 
-    Ok(incident_id)
+    let fallback = default_fallback_temp_dir().join(&filename);
+    write_file_atomic(&fallback, archive_bytes).map_err(|e| {
+        format!(
+            "failed to write bundle to fallback {}: {e}",
+            fallback.display()
+        )
+    })?;
+    Ok(fallback)
+}
+
+fn default_fallback_temp_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        PathBuf::from("/tmp")
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir()
+    }
+}
+
+fn sanitize_filename_component(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('.');
+    if trimmed.is_empty() {
+        "host".to_string()
+    } else {
+        trimmed.chars().take(64).collect()
+    }
+}
+
+/// Produce sanitized `config_redacted.toml`.
+///
+/// ABSOLUTE ZERO-PSK RULE: NEVER opens or reads `cfg.remote_udp.psk_file` under ANY flag
+/// (including `--raw-id`); emits ONLY `symlink_metadata` status (path, existence, file type, mode).
+fn render_sanitized_config_toml(cfg: &HwboxConfig, redact: bool, ctx: &RedactionContext) -> String {
+    let mut sanitized = cfg.clone();
+    // Always clear psk_file before serialization so its metadata is emitted explicitly below.
+    let psk_path = sanitized.remote_udp.psk_file.take();
+    if redact && sanitized.remote_udp.hostname_override.is_some() {
+        sanitized.remote_udp.hostname_override = Some("REDACTED-HOST".to_string());
+    }
+
+    let mut body = toml::to_string_pretty(&sanitized)
+        .unwrap_or_else(|e| format!("# failed to serialize config: {e}\n"));
+
+    // Scrub any secret-looking lines defensively (always, even under --raw-id).
+    body = scrub_secret_toml_lines(&body);
+
+    if redact {
+        body = redact_text_lines(&body, ctx);
+    }
+
+    let mut out = String::from(
+        "# Sanitized hwbox effective configuration (PSK/secret contents are NEVER bundled)\n",
+    );
+    out.push_str(&body);
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+
+    if let Some(ref p) = psk_path {
+        let meta_desc = describe_psk_metadata_without_reading(p);
+        let path_disp = if redact {
+            ctx.scrub_text(&p.to_string_lossy())
+        } else {
+            p.to_string_lossy().to_string()
+        };
+        out.push_str(&format!(
+            "# remote_udp.psk_file = \"{}\" ({meta_desc}; contents NEVER read or bundled)\n",
+            path_disp.replace('\\', "\\\\").replace('"', "\\\"")
+        ));
+    } else {
+        out.push_str("# remote_udp.psk_file = <not configured>\n");
+    }
+
+    out
+}
+
+/// Inspect ONLY `fs::symlink_metadata` on a PSK path — NEVER opens or reads a single byte of the file.
+fn describe_psk_metadata_without_reading(path: &Path) -> String {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            let ftype = if meta.file_type().is_symlink() {
+                "symlink"
+            } else if meta.file_type().is_file() {
+                "file"
+            } else if meta.file_type().is_dir() {
+                "dir"
+            } else {
+                "other"
+            };
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = meta.permissions().mode() & 0o7777;
+                format!("exists=true type={ftype} mode={mode:04o}")
+            }
+            #[cfg(not(unix))]
+            {
+                format!("exists=true type={ftype} mode=n/a")
+            }
+        }
+        Err(_) => "exists=false".to_string(),
+    }
+}
+
+fn collect_sanitized_provider_tomls(
+    cfg: &HwboxConfig,
+    redact: bool,
+    ctx: &RedactionContext,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let discovered = discover_all_dropin_providers(&cfg.providers_dirs);
+    for item in discovered {
+        let Ok(meta) = fs::symlink_metadata(&item.path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        if meta.len() > MAX_PROVIDER_TOML_BUNDLE_BYTES {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&item.path) else {
+            continue;
+        };
+        let mut clean = scrub_secret_toml_lines(&raw);
+        if redact {
+            clean = redact_text_lines(&clean, ctx);
+        }
+        if !clean.ends_with('\n') {
+            clean.push('\n');
+        }
+        out.push((item.filename, clean));
+    }
+    out
+}
+
+fn scrub_secret_toml_lines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for chunk in text.split_inclusive('\n') {
+        let (line, nl) = match chunk.strip_suffix('\n') {
+            Some(l) => (l, "\n"),
+            None => (chunk, ""),
+        };
+        let trimmed = line.trim_start();
+        if !trimmed.starts_with('#') {
+            if let Some((lhs, _rhs)) = line.split_once('=') {
+                let key = lhs.trim().to_ascii_lowercase();
+                let is_secret_key = key != "psk_file"
+                    && (key.contains("password")
+                        || key.contains("passwd")
+                        || key.contains("secret")
+                        || key.contains("token")
+                        || key.contains("api_key")
+                        || key == "psk"
+                        || key.ends_with("_psk"));
+                if is_secret_key {
+                    out.push_str(lhs.trim_end());
+                    out.push_str(" = \"REDACTED\"");
+                    out.push_str(nl);
+                    continue;
+                }
+            }
+        }
+        out.push_str(line);
+        out.push_str(nl);
+    }
+    out
 }
 
 /// Redact sensitive hostnames and serial numbers recursively across an incident JSON report.
@@ -439,6 +837,8 @@ fn redact_raw_artifact(rel_path: &str, data: &[u8], ctx: &RedactionContext) -> V
         lower.contains("pstore/") && (lower.contains("dmesg-") || lower.contains("console-"));
     let is_plain_text = lower.ends_with(".log")
         || lower.ends_with(".txt")
+        || lower.ends_with(".json")
+        || lower.ends_with(".toml")
         || (is_pstore_text && !lower.ends_with(".z"));
 
     if is_plain_text {
@@ -520,6 +920,7 @@ fn collect_files_sorted(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::RemoteUdpConfig;
     use flate2::read::GzDecoder;
     use hwbox_proto::fault::{CorrelationKey, FaultEvent, Severity, Subsystem};
     use hwbox_proto::report::{
@@ -592,9 +993,14 @@ mod tests {
                 primary_evidence_ids: vec!["ev-1".to_string()],
                 secondary_evidence_ids: Vec::new(),
                 conflicts: Vec::new(),
+                recovered_via: None,
             },
             bmc_clock: BmcClockInfo::default(),
             silent_reset_summary: None,
+            blackbox_tail_summary: None,
+            same_boot_force: false,
+            boot_continuity: None,
+            raw_snapshots: Vec::new(),
             baseline_snapshot: None,
             correlations: vec![CorrelationGroup {
                 key: CorrelationKey::SmbiosHandle(0x0011),
@@ -656,6 +1062,10 @@ mod tests {
 
         let mut archive = tar::Archive::new(GzDecoder::new(b1.as_slice()));
         let mut saw_report = false;
+        let mut saw_summary = false;
+        let mut saw_doctor = false;
+        let mut saw_api_status = false;
+        let mut saw_config = false;
         let mut saw_pstore_plain = false;
         let mut saw_pstore_zlib = false;
         let mut saw_notice = false;
@@ -697,6 +1107,27 @@ mod tests {
                     .as_str()
                     .unwrap()
                     .contains("REDACTED"));
+            } else if path.ends_with("/SUMMARY.txt") {
+                saw_summary = true;
+                let content = String::from_utf8(raw).expect("utf8 summary");
+                assert!(!content.contains("node-sim-01"));
+                assert!(!content.contains("SN-SIM-0001"));
+                assert!(content.contains("[1/6] VERDICT & CONFLICTS"));
+            } else if path.ends_with("/doctor.json") {
+                saw_doctor = true;
+                let content = String::from_utf8(raw).expect("utf8 doctor");
+                assert!(!content.contains("node-sim-01"));
+                assert!(!content.contains("SN-SIM-0001"));
+            } else if path.ends_with("/api_status.json") {
+                saw_api_status = true;
+                let content = String::from_utf8(raw).expect("utf8 api_status");
+                assert!(!content.contains("node-sim-01"));
+                let v: Value = serde_json::from_str(&content).expect("parse api_status");
+                assert_eq!(v["ok"], true);
+            } else if path.ends_with("/config_redacted.toml") {
+                saw_config = true;
+                let content = String::from_utf8(raw).expect("utf8 config");
+                assert!(!content.contains("node-sim-01"));
             } else if path.ends_with("pstore/dmesg-efi-1") {
                 saw_pstore_plain = true;
                 let content = String::from_utf8(raw).expect("lossy-redacted utf8");
@@ -721,7 +1152,150 @@ mod tests {
                 assert!(notice.contains("raw/nvme/nvme0/identify.bin"));
             }
         }
-        assert!(saw_report && saw_pstore_plain && saw_pstore_zlib && saw_notice);
+        assert!(
+            saw_report
+                && saw_summary
+                && saw_doctor
+                && saw_api_status
+                && saw_config
+                && saw_pstore_plain
+                && saw_pstore_zlib
+                && saw_notice
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundle_never_leaks_psk_under_any_flag_including_raw_id_and_includes_providers() {
+        let dir = temp_dir("zero-psk");
+        let sysroot = dir.join("sysroot");
+        let state_dir = dir.join("state");
+        let providers_dir = dir.join("providers.d");
+        fs::create_dir_all(sysroot.join("proc/sys/kernel/random")).expect("mkdir");
+        fs::create_dir_all(&providers_dir).expect("mkdir providers");
+        fs::write(
+            sysroot.join("proc/sys/kernel/random/boot_id"),
+            "33334444-5555-6666-7777-888888888888\n",
+        )
+        .expect("boot_id");
+        fs::write(sysroot.join("proc/sys/kernel/hostname"), "node-sim-w790\n").expect("host");
+
+        let psk_secret = "SUPER_SECRET_PSK_CANARY_DO_NOT_BUNDLE_9876543210";
+        let psk_path = dir.join("remote-udp.psk");
+        fs::write(&psk_path, format!("{psk_secret}\n")).expect("write psk");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&psk_path, fs::Permissions::from_mode(0o600)).expect("chmod 600");
+        }
+
+        fs::write(
+            providers_dir.join("10-sim.toml"),
+            "name = \"sim-mon\"\npriority = 10\nenabled = true\ncommand = [\"/usr/bin/sim-mon\"]\n# host node-sim-w790\napi_key = \"TOP_SECRET_TOKEN_CANARY\"\n",
+        )
+        .expect("write provider toml");
+
+        let cfg = HwboxConfig {
+            state_dir: state_dir.clone(),
+            providers_dirs: vec![providers_dir],
+            enable_turbostat: false,
+            enable_sensors: false,
+            remote_udp: RemoteUdpConfig {
+                enabled: true,
+                targets: vec!["192.0.2.10:51400".to_string()],
+                psk_file: Some(psk_path.clone()),
+                hostname_override: Some("node-sim-w790".to_string()),
+                send_every_n_frames: 1,
+            },
+            ..HwboxConfig::default()
+        };
+        let sysfs = RealSysfs::with_root(&sysroot);
+        let clock: Arc<dyn Clock> = Arc::new(MockClock::from_secs(1_796_284_800, 100));
+
+        // Test BOTH --redact (default) AND --raw-id (redact=false): PSK MUST NEVER LEAK IN EITHER!
+        for redact in [true, false] {
+            let out_path = dir.join(format!("bundle-redact-{redact}.tar.gz"));
+            let res = create_bundle_with_options(
+                &cfg,
+                &sysfs,
+                clock.clone(),
+                &BundleOptions {
+                    incident_id: "latest".to_string(),
+                    out_path: Some(out_path.clone()),
+                    redact,
+                    auto_collect: true,
+                },
+            )
+            .expect("create bundle");
+            assert_eq!(res.sha256_hex.len(), 64);
+            assert!(res.size_bytes > 0);
+
+            let raw_gz = fs::read(&out_path).expect("read archive");
+            assert_eq!(sha256_hex(&raw_gz), res.sha256_hex);
+
+            let mut archive = tar::Archive::new(GzDecoder::new(raw_gz.as_slice()));
+            let mut saw_provider = false;
+            let mut saw_config = false;
+            let mut saw_summary = false;
+            let mut saw_doctor = false;
+
+            for entry in archive.entries().expect("entries") {
+                let mut entry = entry.expect("entry");
+                let path = entry.path().expect("path").to_string_lossy().to_string();
+                let mut data = Vec::new();
+                entry.read_to_end(&mut data).expect("read entry");
+                let text = String::from_utf8_lossy(&data);
+
+                assert!(
+                    !text.contains(psk_secret),
+                    "CRITICAL: PSK leaked into {path} (redact={redact})!"
+                );
+                assert!(
+                    !text.contains("TOP_SECRET_TOKEN_CANARY"),
+                    "secret token leaked into {path} (redact={redact})!"
+                );
+
+                if path.ends_with("/config_redacted.toml") {
+                    saw_config = true;
+                    assert!(text.contains("exists=true"));
+                    assert!(text.contains("NEVER read or bundled"));
+                } else if path.ends_with("/doctor.json") {
+                    saw_doctor = true;
+                    assert!(
+                        text.contains("contents not read during bundle"),
+                        "bundle doctor.json must use metadata-only PSK inspection: {text}"
+                    );
+                    assert!(
+                        !text.contains("PSK loaded"),
+                        "bundle doctor.json must never read PSK or report trimmed byte length: {text}"
+                    );
+                } else if path.ends_with("/providers_redacted/10-sim.toml") {
+                    saw_provider = true;
+                    if redact {
+                        assert!(!text.contains("node-sim-w790"));
+                    }
+                } else if path.ends_with("/SUMMARY.txt") {
+                    saw_summary = true;
+                    if redact {
+                        assert!(!text.contains("node-sim-w790"));
+                    } else {
+                        assert!(text.contains("node-sim-w790"));
+                    }
+                }
+            }
+            assert!(saw_config && saw_doctor && saw_provider && saw_summary);
+        }
+
+        // Verify default filename redacts hostname under --redact and preserves it under --raw-id
+        assert_eq!(
+            default_bundle_filename("node-sim-w790", "inc-01", true),
+            "hwbox-bundle-redacted-host-inc-01.tar.gz"
+        );
+        assert_eq!(
+            default_bundle_filename("node-sim-w790", "inc-01", false),
+            "hwbox-bundle-node-sim-w790-inc-01.tar.gz"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

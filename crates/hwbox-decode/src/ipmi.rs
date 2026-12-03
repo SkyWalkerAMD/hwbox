@@ -15,6 +15,12 @@ use crate::ipmi_sel::{
 /// Minimum BMC Unix timestamp considered valid (~1987-01-05; rejects uninitialized 1970 epoch clocks).
 pub const BMC_CLOCK_VALID_MIN_UNIX_S: u32 = 0x2000_0000;
 
+/// Maximum future skew tolerance (seconds) before rejecting `delta_s` on a SEL record.
+pub const BMC_CLOCK_SKEW_TOLERANCE_S: i64 = 300;
+
+/// Backward timestamp jump threshold (seconds) between adjacent SEL records indicating dual clocks.
+const BMC_DUAL_CLOCK_BACKWARD_JUMP_S: i64 = 1800;
+
 /// Hard upper bound on SEL entries walked in a single chain traversal.
 pub const MAX_SEL_ENTRIES: usize = 4096;
 
@@ -733,6 +739,7 @@ pub fn calibrate_bmc_clock(host_now_s: i64, bmc_now_s: u32) -> BmcClockInfo {
             delta_s: None,
             host_sample_s: Some(host_now_s),
             bmc_sample_s: Some(i64::from(bmc_now_s)),
+            dual_clock_detected: false,
         }
     } else {
         BmcClockInfo {
@@ -741,6 +748,7 @@ pub fn calibrate_bmc_clock(host_now_s: i64, bmc_now_s: u32) -> BmcClockInfo {
             delta_s: Some(host_now_s.saturating_sub(i64::from(bmc_now_s))),
             host_sample_s: Some(host_now_s),
             bmc_sample_s: Some(i64::from(bmc_now_s)),
+            dual_clock_detected: false,
         }
     }
 }
@@ -799,6 +807,26 @@ pub fn ipmi_to_fault_events(
     cause: Option<RestartCause>,
     sel: &[SelRecord],
     clock: &BmcClockInfo,
+    last_sel_record_id: Option<u16>,
+) -> Vec<FaultEvent> {
+    let mut clock_copy = clock.clone();
+    ipmi_to_fault_events_with_clock_check(chassis, cause, sel, &mut clock_copy, last_sel_record_id)
+}
+
+/// Convert IPMI chassis status, restart cause, and SEL records into `FaultEvent`s while
+/// validating per-record BMC clock alignment and detecting dual-clock SEL streams.
+///
+/// Some BMCs emit SEL records from two clock domains (e.g. UTC-synced BIOS/ME records mixed with
+/// skewed BMC-RTC records). When `raw_ts_s + delta_s` would fall in the future beyond
+/// `host_sample_s + BMC_CLOCK_SKEW_TOLERANCE_S` while `raw_ts_s` itself is within bounds,
+/// `delta_s` is rejected for that record (`raw_utc_fallback`, `clock_delta_s = Some(0)`).
+/// Sets `clock.dual_clock_detected = true` when both alignment modes appear or when adjacent
+/// records (ordered by ascending `record_id`) jump backward by more than 1800 seconds.
+pub fn ipmi_to_fault_events_with_clock_check(
+    chassis: Option<&ChassisStatus>,
+    cause: Option<RestartCause>,
+    sel: &[SelRecord],
+    clock: &mut BmcClockInfo,
     last_sel_record_id: Option<u16>,
 ) -> Vec<FaultEvent> {
     let mut events = Vec::new();
@@ -923,6 +951,10 @@ pub fn ipmi_to_fault_events(
         }
     }
 
+    let mut saw_delta_aligned = false;
+    let mut saw_raw_utc_fallback = false;
+    let mut valid_ts_by_record_id: Vec<(u16, i64)> = Vec::new();
+
     for rec in sel {
         if !clock.bmc_clock_valid {
             if let Some(last_id) = last_sel_record_id {
@@ -941,12 +973,35 @@ pub fn ipmi_to_fault_events(
         );
         ev.raw_hex = Some(rec.raw_hex.clone());
 
+        let mut alignment_mode = "unaligned";
+        let mut delta_applied = false;
+
         if let Some(ts) = rec.timestamp {
-            ev.timestamp_ns = i64::from(ts).checked_mul(1_000_000_000);
-            if clock.bmc_clock_valid && ts >= BMC_CLOCK_VALID_MIN_UNIX_S {
-                if let Some(delta) = clock.delta_s {
-                    ev.aligned_ts_s = Some(i64::from(ts).saturating_add(delta));
-                    ev.clock_delta_s = Some(delta);
+            let raw_ts_s = i64::from(ts);
+            ev.timestamp_ns = raw_ts_s.checked_mul(1_000_000_000);
+            if ts >= BMC_CLOCK_VALID_MIN_UNIX_S {
+                valid_ts_by_record_id.push((rec.record_id, raw_ts_s));
+                if clock.bmc_clock_valid {
+                    if let Some(delta) = clock.delta_s {
+                        let candidate_s = raw_ts_s.saturating_add(delta);
+                        let fallback_to_raw = clock.host_sample_s.is_some_and(|host_s| {
+                            let max_allowed_s = host_s.saturating_add(BMC_CLOCK_SKEW_TOLERANCE_S);
+                            candidate_s > max_allowed_s && raw_ts_s <= max_allowed_s
+                        });
+                        if fallback_to_raw {
+                            ev.aligned_ts_s = Some(raw_ts_s);
+                            ev.clock_delta_s = Some(0);
+                            alignment_mode = "raw_utc_fallback";
+                            delta_applied = false;
+                            saw_raw_utc_fallback = true;
+                        } else {
+                            ev.aligned_ts_s = Some(candidate_s);
+                            ev.clock_delta_s = Some(delta);
+                            alignment_mode = "delta_aligned";
+                            delta_applied = true;
+                            saw_delta_aligned = true;
+                        }
+                    }
                 }
             }
         }
@@ -970,8 +1025,19 @@ pub fn ipmi_to_fault_events(
             "dimm_slot": rec.dimm_slot,
             "raw_hex": rec.raw_hex,
             "raw_timestamp_s": rec.timestamp,
+            "clock_alignment_mode": alignment_mode,
+            "clock_delta_applied": delta_applied,
         });
         events.push(ev);
+    }
+
+    valid_ts_by_record_id.sort_by_key(|&(rec_id, _)| rec_id);
+    let saw_backward_jump = valid_ts_by_record_id
+        .windows(2)
+        .any(|w| w[0].1.saturating_sub(w[1].1) > BMC_DUAL_CLOCK_BACKWARD_JUMP_S);
+
+    if (saw_delta_aligned && saw_raw_utc_fallback) || saw_backward_jump {
+        clock.dual_clock_detected = true;
     }
 
     events
@@ -1519,5 +1585,112 @@ mod tests {
         assert_eq!(evs[4].code, CODE_IPMI_SEL_OEM_RAW);
         assert_eq!(evs[4].severity, Severity::Info);
         assert_eq!(evs[4].details["vendor"], "Unknown(iana=99999)");
+    }
+
+    fn decode_hex_16(hex_str: &str) -> [u8; 16] {
+        assert_eq!(hex_str.len(), 32);
+        let bytes = hex_str.as_bytes();
+        let mut out = [0u8; 16];
+        for (i, slot) in out.iter_mut().enumerate() {
+            let pair = std::str::from_utf8(&bytes[i * 2..i * 2 + 2]).expect("ascii hex");
+            *slot = u8::from_str_radix(pair, 16).expect("valid hex byte");
+        }
+        out
+    }
+
+    #[test]
+    fn dual_clock_bmc_sel_rejects_future_delta_preserves_order_and_flags_dual_clock() {
+        let host_sample_s: i64 = 1_796_277_480;
+        let bmc_sample_s: u32 = 1_796_259_484;
+        let iana_mfg_id = Some(2623u32);
+        let mut clock = calibrate_bmc_clock(host_sample_s, bmc_sample_s);
+        assert!(clock.bmc_clock_valid);
+        assert_eq!(clock.delta_s, Some(17_996));
+        assert!(!clock.dual_clock_detected);
+
+        let raw_hex_records: [&str; 7] = [
+            "01000233ca106b2000042bf66f000000",
+            "02000265cd106b2000042bf76f000000",
+            "03000238cf106b20000407fd6f000000",
+            "040002598a106b20000407fdef000000",
+            "0500025f8a106b20000407fd6f000000",
+            "0600026ae1106b2000042bf66f000000",
+            "0700026ae1106b2000042bf66f000000",
+        ];
+
+        let sel_records: Vec<SelRecord> = raw_hex_records
+            .iter()
+            .map(|h| decode_sel_record(&decode_hex_16(h), iana_mfg_id).expect("valid 16B SEL"))
+            .collect();
+
+        let events =
+            ipmi_to_fault_events_with_clock_check(None, None, &sel_records, &mut clock, None);
+        assert_eq!(events.len(), 7);
+        assert!(
+            clock.dual_clock_detected,
+            "mixed raw_utc_fallback + delta_aligned SEL stream must set dual_clock_detected"
+        );
+
+        let max_allowed_ts = host_sample_s + BMC_CLOCK_SKEW_TOLERANCE_S;
+        for ev in &events {
+            let ts = ev.aligned_ts_s.expect("aligned timestamp present");
+            assert!(
+                ts <= max_allowed_ts,
+                "future timestamp detected on {}: {} > {}",
+                ev.event_id,
+                ts,
+                max_allowed_ts
+            );
+        }
+
+        // Records 1, 2, 3, 6, 7 fall back to raw UTC; records 4 and 5 apply delta_s = 17996.
+        for idx in [0usize, 1, 2, 5, 6] {
+            assert_eq!(
+                events[idx].details["clock_alignment_mode"],
+                "raw_utc_fallback"
+            );
+            assert_eq!(events[idx].details["clock_delta_applied"], false);
+            assert_eq!(events[idx].clock_delta_s, Some(0));
+        }
+        for idx in [3usize, 4] {
+            assert_eq!(events[idx].details["clock_alignment_mode"], "delta_aligned");
+            assert_eq!(events[idx].details["clock_delta_applied"], true);
+            assert_eq!(events[idx].clock_delta_s, Some(17_996));
+        }
+        assert_eq!(events[2].code, "IPMI_SEL_CATERR");
+        assert_eq!(events[4].code, "IPMI_SEL_CATERR");
+
+        // Timeline order must strictly follow ipmi-sel-0001..0007.
+        let timeline = crate::timeline::build_timeline(&events);
+        let ordered_ids: Vec<&str> = timeline.iter().map(|t| t.event_id.as_str()).collect();
+        assert_eq!(
+            ordered_ids,
+            vec![
+                "ipmi-sel-0001",
+                "ipmi-sel-0002",
+                "ipmi-sel-0003",
+                "ipmi-sel-0004",
+                "ipmi-sel-0005",
+                "ipmi-sel-0006",
+                "ipmi-sel-0007",
+            ]
+        );
+
+        // Backward jump (>1800s) alone (even without raw_utc_fallback) must also set dual_clock_detected.
+        let mut clk_jump = calibrate_bmc_clock(1_796_290_000, 1_796_290_000);
+        let sel_jump = vec![
+            decode_sel_record(
+                &make_std_sel16(1, 1_796_260_000, 0x07, 1, 0x6F, [0x00, 0, 0]),
+                None,
+            )
+            .unwrap(),
+            decode_sel_record(
+                &make_std_sel16(2, 1_796_255_000, 0x07, 1, 0x6F, [0x00, 0, 0]),
+                None,
+            )
+            .unwrap(),
+        ];
+        let _ = ipmi_to_fault_events_with_clock_check(None, None, &sel_jump, &mut clk_jump, None);
+        assert!(clk_jump.dual_clock_detected);
     }
 }

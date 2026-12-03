@@ -494,6 +494,15 @@ pub fn parse_kernel_logs(source: &str, text: &str, boot_time_s: Option<i64>) -> 
             continue;
         }
 
+        if let Some((unix_s, unix_ns, msg)) = parse_journal_iso_line(line) {
+            if let Some(mut ev) = classify_kernel_log_line(source, fallback_seq, Some(unix_s), msg)
+            {
+                ev.timestamp_ns = unix_ns;
+                events.push(ev);
+            }
+            continue;
+        }
+
         if let Some((mono_us, msg)) = parse_dmesg_bracket_line(line) {
             let aligned_ts = boot_time_s.map(|bt| bt.saturating_add((mono_us / 1_000_000) as i64));
             if let Some(mut ev) = classify_kernel_log_line(source, fallback_seq, aligned_ts, msg) {
@@ -539,13 +548,119 @@ fn make_event(
     ev
 }
 
+/// Scan journal log lines in reverse and return the Unix epoch seconds of the latest
+/// `short-unix` (`1700000123.456 ...`) or ISO-8601 (`2026-12-03T08:15:30Z ...`) timestamp.
+pub fn extract_last_journal_timestamp_s(text: &str) -> Option<i64> {
+    for raw_line in text.lines().rev() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let first_tok = trimmed.split_whitespace().next()?;
+        if let Some(sec) = parse_short_unix_token(first_tok).map(|(s, _)| s) {
+            return Some(sec);
+        }
+        if let Some(sec) = parse_iso8601_token(first_tok).map(|(s, _)| s) {
+            return Some(sec);
+        }
+    }
+    None
+}
+
+fn has_non_pid1_systemd_prefix(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let needle = "systemd[";
+    let mut start = 0usize;
+    while let Some(rel) = lower.get(start..).and_then(|s| s.find(needle)) {
+        let idx = start + rel;
+        let preceded_by_ident = idx > 0
+            && (bytes[idx - 1].is_ascii_alphanumeric()
+                || bytes[idx - 1] == b'-'
+                || bytes[idx - 1] == b'_');
+        let after_bracket = idx + needle.len();
+        if !preceded_by_ident {
+            if let Some(rest) = lower.get(after_bracket..) {
+                if let Some(close) = rest.find(']') {
+                    if let Some(pid_str) = rest.get(..close) {
+                        if !pid_str.is_empty()
+                            && pid_str.bytes().all(|b| b.is_ascii_digit())
+                            && pid_str != "1"
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        start = after_bracket;
+    }
+    false
+}
+
+fn has_pid1_systemd_prefix(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    for needle in ["systemd[1]:", "systemd-shutdown[1]:"] {
+        let mut start = 0usize;
+        while let Some(rel) = lower.get(start..).and_then(|s| s.find(needle)) {
+            let idx = start + rel;
+            let preceded_by_ident = idx > 0
+                && (bytes[idx - 1].is_ascii_alphanumeric()
+                    || bytes[idx - 1] == b'-'
+                    || bytes[idx - 1] == b'_');
+            if !preceded_by_ident {
+                return true;
+            }
+            start = idx + needle.len();
+        }
+    }
+    false
+}
+
+fn is_user_session_shutdown_line(lower: &str) -> bool {
+    if has_non_pid1_systemd_prefix(lower) {
+        return true;
+    }
+    // Reject systemd user session service shutdown messages such as `user@1000.service`.
+    if let Some(pos) = lower.find("user@") {
+        if let Some(after) = lower.get(pos + 5..) {
+            let uid_len = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if uid_len > 0
+                && after
+                    .get(uid_len..)
+                    .is_some_and(|r| r.starts_with(".service"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn is_graceful_shutdown_line(lower: &str) -> bool {
-    lower.contains("systemd-shutdownd")
-        || lower.contains("systemd-shutdown[")
+    if is_user_session_shutdown_line(lower) {
+        return false;
+    }
+
+    if lower.contains("systemd-shutdownd")
+        || lower.contains("systemd-shutdown[1]")
         || lower.contains("reached target shutdown")
         || lower.contains("reached target power-off")
         || lower.contains("reboot: power down")
         || lower.contains("reboot: restarting system")
+    {
+        return true;
+    }
+
+    // System-level PID 1 systemd shutdown transitions ("Shutting down.", "Powering off.", "Rebooting.")
+    if has_pid1_systemd_prefix(lower)
+        && (lower.contains("shutting down")
+            || lower.contains("powering off")
+            || lower.contains("rebooting"))
+    {
+        return true;
+    }
+
+    false
 }
 
 fn classify_kernel_crash(lower: &str) -> Option<(Severity, &'static str)> {
@@ -816,9 +931,7 @@ fn extract_edac_dimm_locator(msg: &str) -> Option<String> {
     }
 }
 
-fn parse_journal_short_unix_line(line: &str) -> Option<(i64, Option<i64>, &str)> {
-    let trimmed = line.trim_start();
-    let (ts_tok, rest) = trimmed.split_once(' ')?;
+fn parse_short_unix_token(ts_tok: &str) -> Option<(i64, Option<i64>)> {
     let (sec_s, frac_s) = ts_tok.split_once('.')?;
     if sec_s.len() < 9
         || !sec_s.bytes().all(|b| b.is_ascii_digit())
@@ -828,16 +941,116 @@ fn parse_journal_short_unix_line(line: &str) -> Option<(i64, Option<i64>, &str)>
         return None;
     }
     let sec = sec_s.parse::<i64>().ok()?;
-    let usec = frac_s
-        .get(..6)
-        .unwrap_or(frac_s)
-        .parse::<i64>()
-        .ok()
-        .unwrap_or(0);
+    let mut padded = frac_s.get(..6).unwrap_or(frac_s).to_string();
+    while padded.len() < 6 {
+        padded.push('0');
+    }
+    let usec = padded.parse::<i64>().ok().unwrap_or(0);
     let ns = sec
         .checked_mul(1_000_000_000)
         .and_then(|v| v.checked_add(usec.saturating_mul(1_000)));
+    Some((sec, ns))
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let d = i64::from(day);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn parse_iso8601_token(token: &str) -> Option<(i64, Option<i64>)> {
+    let b = token.as_bytes();
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b't') {
+        return None;
+    }
+    if b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let year: i64 = token.get(0..4)?.parse().ok()?;
+    let month: u32 = token.get(5..7)?.parse().ok()?;
+    let day: u32 = token.get(8..10)?.parse().ok()?;
+    let hour: i64 = token.get(11..13)?.parse().ok()?;
+    let min: i64 = token.get(14..16)?.parse().ok()?;
+    let sec: i64 = token.get(17..19)?.parse().ok()?;
+    if !(1970..=2100).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
+
+    let mut rest = token.get(19..).unwrap_or("");
+    let mut subsec_ns: i64 = 0;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits_len = after_dot.bytes().take_while(|c| c.is_ascii_digit()).count();
+        if digits_len == 0 {
+            return None;
+        }
+        let frac = after_dot.get(..digits_len)?;
+        let mut padded = frac.get(..9).unwrap_or(frac).to_string();
+        while padded.len() < 9 {
+            padded.push('0');
+        }
+        subsec_ns = padded.parse::<i64>().ok().unwrap_or(0);
+        rest = after_dot.get(digits_len..).unwrap_or("");
+    }
+
+    let mut tz_offset_s: i64 = 0;
+    if !rest.is_empty() && !rest.starts_with('Z') && !rest.starts_with('z') {
+        let sign = match rest.as_bytes().first() {
+            Some(b'+') => 1i64,
+            Some(b'-') => -1i64,
+            _ => return None,
+        };
+        let tz = rest.get(1..).unwrap_or("");
+        let (hh_str, mm_str) = if tz.len() >= 5 && tz.as_bytes().get(2) == Some(&b':') {
+            (tz.get(0..2)?, tz.get(3..5)?)
+        } else if tz.len() >= 4 {
+            (tz.get(0..2)?, tz.get(2..4)?)
+        } else {
+            return None;
+        };
+        let tz_h: i64 = hh_str.parse().ok()?;
+        let tz_m: i64 = mm_str.parse().ok()?;
+        if !(0..=23).contains(&tz_h) || !(0..=59).contains(&tz_m) {
+            return None;
+        }
+        tz_offset_s = sign * (tz_h * 3600 + tz_m * 60);
+    }
+
+    let days = days_from_civil(year, month, day);
+    let epoch = days * 86_400 + hour * 3600 + min * 60 + sec - tz_offset_s;
+    let ns = epoch
+        .checked_mul(1_000_000_000)
+        .and_then(|v| v.checked_add(subsec_ns));
+    Some((epoch, ns))
+}
+
+fn parse_journal_short_unix_line(line: &str) -> Option<(i64, Option<i64>, &str)> {
+    let trimmed = line.trim_start();
+    let (ts_tok, rest) = trimmed.split_once(' ')?;
+    let (sec, ns) = parse_short_unix_token(ts_tok)?;
     // Strip hostname + unit prefix if present: "<host> <unit>: <msg>"
+    let after_host = rest
+        .trim_start()
+        .split_once(' ')
+        .map(|(_, r)| r)
+        .unwrap_or(rest);
+    Some((sec, ns, after_host))
+}
+
+fn parse_journal_iso_line(line: &str) -> Option<(i64, Option<i64>, &str)> {
+    let trimmed = line.trim_start();
+    let (ts_tok, rest) = trimmed.split_once(' ')?;
+    let (sec, ns) = parse_iso8601_token(ts_tok)?;
     let after_host = rest
         .trim_start()
         .split_once(' ')
@@ -1081,5 +1294,64 @@ mod tests {
         assert_eq!(events[0].aligned_ts_s, Some(1_700_000_010));
         assert_eq!(events[1].code, "OS_JOURNAL_SHUTDOWN");
         assert_eq!(events[1].aligned_ts_s, Some(1_700_000_250));
+    }
+
+    #[test]
+    fn rejects_non_pid1_systemd_user_session_shutdown_and_extracts_last_journal_ts() {
+        // Non-PID-1 systemd user instance shutdown messages MUST NEVER emit OS_JOURNAL_SHUTDOWN.
+        for non_pid1 in [
+            "systemd[3444]: Reached target Shutdown.",
+            "systemd[3444]: Reached target Power-Off.",
+            "systemd[1000]: Shutting down.",
+            "systemd[2048]: Powering off.",
+            "systemd[999]: Rebooting.",
+            "systemd[1]: user@1000.service: Reached target Shutdown.",
+        ] {
+            assert!(
+                classify_kernel_log_line("journald", 1, Some(1_700_000_100), non_pid1).is_none(),
+                "expected None for user-session shutdown line: {non_pid1}"
+            );
+        }
+
+        // PID 1 and kernel reboot lines MUST still emit OS_JOURNAL_SHUTDOWN.
+        for system_line in [
+            "systemd[1]: Reached target Shutdown.",
+            "systemd[1]: Reached target Power-Off.",
+            "systemd[1]: Shutting down.",
+            "systemd-shutdown[1]: Syncing filesystems and block devices.",
+            "systemd-shutdownd: Shutting down.",
+            "kernel: reboot: Power down",
+            "kernel: reboot: Restarting system",
+            "Reached target Shutdown.",
+        ] {
+            let ev = classify_kernel_log_line("journald", 2, Some(1_700_000_200), system_line)
+                .unwrap_or_else(|| panic!("expected OS_JOURNAL_SHUTDOWN for {system_line}"));
+            assert_eq!(ev.code, "OS_JOURNAL_SHUTDOWN");
+            assert_eq!(ev.subsystem, Subsystem::OsShutdown);
+        }
+
+        // extract_last_journal_timestamp_s handles short-unix and ISO-8601 in reverse.
+        let short_unix_log = "\
+1700000100.100000 node-sim-amd systemd[3444]: Reached target Shutdown.\n\
+1700000900.500000 node-sim-amd kernel: normal activity\n\
+unparseable trailer line\n";
+        assert_eq!(
+            extract_last_journal_timestamp_s(short_unix_log),
+            Some(1_700_000_900)
+        );
+        // parse_kernel_logs emits 0 events from that log (user session shutdown filtered out).
+        assert!(parse_kernel_logs("journald", short_unix_log, None).is_empty());
+
+        let iso_log = "\
+2026-12-03T08:00:00Z node-sim-amd kernel: start\n\
+2026-12-03T17:10:00+09:00 node-sim-amd systemd[1]: Reached target Power-Off.\n";
+        assert_eq!(
+            extract_last_journal_timestamp_s(iso_log),
+            Some(1_796_285_400)
+        );
+        let iso_evs = parse_kernel_logs("journald", iso_log, None);
+        assert_eq!(iso_evs.len(), 1);
+        assert_eq!(iso_evs[0].code, "OS_JOURNAL_SHUTDOWN");
+        assert_eq!(iso_evs[0].aligned_ts_s, Some(1_796_285_400));
     }
 }

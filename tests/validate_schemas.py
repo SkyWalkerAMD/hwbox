@@ -164,13 +164,79 @@ def make_valid_report() -> dict[str, Any]:
     }
 
 
+def make_valid_v032_report() -> dict[str, Any]:
+    report = make_valid_report()
+    report["incident_id"] = "20261203T080000Z-11111111"
+    report["created_at_s"] = 1796284800
+    report["verdict"]["recovered_via"] = "remote_bmc_reset"
+    report["verdict"]["conflicts"] = ["bmc_sel_dual_clock_detected"]
+    report["bmc_clock"]["dual_clock_detected"] = True
+    report["blackbox_tail_summary"] = {
+        "boot_id_hash": 6914551598431754489,
+        "matched_frames": 240,
+        "window_sec": 10,
+        "window_frames": 10,
+        "tail_wall_utc": "2026-12-03T07:58:10Z",
+        "tail_mono_ns": 3600000000000,
+        "provider_kind": "exec_json",
+        "provider_state": "ok",
+        "pkg_power_w": 285.5,
+        "psu_input_w": 540.0,
+        "cpu_temp_c": 84.25,
+        "dimm_temp_c": None,
+        "vrm_temp_c": 71.5,
+        "core_freq_mhz": 4800,
+        "min_vcore_mv": 1150,
+        "delta_pkg_power_w": 42.5,
+        "delta_cpu_busy_pct": 18.2,
+        "throttle_flags": 0,
+        "throttle_reported": True,
+        "missing_metrics": ["dimm_temp_c"],
+        "precursor_soft_errors_5m": [],
+    }
+    report["same_boot_force"] = True
+    report["boot_continuity"] = {
+        "prev_boot_start_s": 1796250000,
+        "prev_boot_start_utc": "2026-12-02T22:20:00Z",
+        "prev_boot_end_s": 1796284690,
+        "prev_boot_end_utc": "2026-12-03T07:58:10Z",
+        "prev_boot_end_source": "blackbox_tail",
+        "prev_boot_uptime_s": 34690,
+        "curr_boot_start_s": 1796284750,
+        "curr_boot_start_utc": "2026-12-03T07:59:10Z",
+        "downtime_s": 60,
+        "consecutive_unclean_boots": 2,
+        "recent_boots_examined": 5,
+    }
+    report["raw_snapshots"] = [
+        {
+            "filename": "blackbox_prev_tail.ring",
+            "status": "ok",
+            "bytes": 2560,
+        },
+        {
+            "filename": "prev_boot_journal_tail.log",
+            "status": "ok",
+            "bytes": 4096,
+            "detail": "120 lines captured",
+        },
+        {
+            "filename": "prev_boot_kernel_err.log",
+            "status": "unavailable",
+            "bytes": 0,
+            "detail": "journalctl returned no entries",
+        },
+    ]
+    return report
+
+
 def make_valid_api_ok() -> dict[str, Any]:
     return {
         "api": 1,
         "action": "version",
         "ok": True,
         "product": "hwbox",
-        "product_version": "0.3.1",
+        "product_version": "0.3.2",
         "request_id": "req-01.abc_XYZ",
         "mode": "ro",
         "data": {
@@ -185,7 +251,7 @@ def make_valid_api_status_no_ring() -> dict[str, Any]:
         "action": "status",
         "ok": True,
         "product": "hwbox",
-        "product_version": "0.3.1",
+        "product_version": "0.3.2",
         "request_id": "status-no-ring",
         "mode": "ro",
         "data": {
@@ -208,7 +274,7 @@ def make_valid_api_status_active_turbostat() -> dict[str, Any]:
         "action": "status",
         "ok": True,
         "product": "hwbox",
-        "product_version": "0.3.1",
+        "product_version": "0.3.2",
         "request_id": "status-active-1",
         "mode": "ro",
         "data": {
@@ -231,7 +297,7 @@ def make_valid_api_status_degraded_native() -> dict[str, Any]:
         "action": "status",
         "ok": True,
         "product": "hwbox",
-        "product_version": "0.3.1",
+        "product_version": "0.3.2",
         "request_id": None,
         "mode": "ro",
         "data": {
@@ -254,7 +320,7 @@ def make_valid_api_err() -> dict[str, Any]:
         "action": "report",
         "ok": False,
         "product": "hwbox",
-        "product_version": "0.3.1",
+        "product_version": "0.3.2",
         "request_id": None,
         "mode": "ro",
         "error": {
@@ -325,7 +391,19 @@ def run_self_tests() -> int:
 
     # --- report-v1 positive & negative fixtures ---
     valid_rep = make_valid_report()
-    expect_valid("report-v1 boot_collect canonical", report_validator, valid_rep)
+    expect_valid("report-v1 legacy v0.3.1 without v0.3.2 optionals", report_validator, valid_rep)
+
+    v032_rep = make_valid_v032_report()
+    expect_valid("report-v1 v0.3.2 with all 6 optional fields populated", report_validator, v032_rep)
+
+    v032_nullable_rep = copy.deepcopy(valid_rep)
+    v032_nullable_rep["verdict"]["recovered_via"] = None
+    v032_nullable_rep["bmc_clock"]["dual_clock_detected"] = False
+    v032_nullable_rep["blackbox_tail_summary"] = None
+    v032_nullable_rep["same_boot_force"] = False
+    v032_nullable_rep["boot_continuity"] = None
+    v032_nullable_rep["raw_snapshots"] = []
+    expect_valid("report-v1 v0.3.2 optionals null/empty/false", report_validator, v032_nullable_rep)
 
     runtime_rep = copy.deepcopy(valid_rep)
     runtime_rep["kind"] = "runtime_fault"
@@ -375,6 +453,58 @@ def run_self_tests() -> int:
     bad_rep_missing = copy.deepcopy(valid_rep)
     del bad_rep_missing["bmc_clock"]
     expect_invalid("report-v1 missing required bmc_clock rejected", report_validator, bad_rep_missing)
+
+    bad_rep_recovered_via = copy.deepcopy(v032_rep)
+    bad_rep_recovered_via["verdict"]["recovered_via"] = 123
+    expect_invalid("report-v1 invalid verdict.recovered_via type rejected", report_validator, bad_rep_recovered_via)
+
+    bad_rep_dual_clock = copy.deepcopy(v032_rep)
+    bad_rep_dual_clock["bmc_clock"]["dual_clock_detected"] = "yes"
+    expect_invalid("report-v1 invalid bmc_clock.dual_clock_detected type rejected", report_validator, bad_rep_dual_clock)
+
+    bad_rep_tail_missing = copy.deepcopy(v032_rep)
+    del bad_rep_tail_missing["blackbox_tail_summary"]["throttle_reported"]
+    expect_invalid(
+        "report-v1 blackbox_tail_summary missing throttle_reported rejected",
+        report_validator,
+        bad_rep_tail_missing,
+    )
+
+    bad_rep_tail_extra = copy.deepcopy(v032_rep)
+    bad_rep_tail_extra["blackbox_tail_summary"]["unexpected"] = True
+    expect_invalid(
+        "report-v1 blackbox_tail_summary extra property rejected",
+        report_validator,
+        bad_rep_tail_extra,
+    )
+
+    bad_rep_same_boot_force = copy.deepcopy(v032_rep)
+    bad_rep_same_boot_force["same_boot_force"] = "true"
+    expect_invalid("report-v1 invalid same_boot_force type rejected", report_validator, bad_rep_same_boot_force)
+
+    bad_rep_continuity_missing = copy.deepcopy(v032_rep)
+    del bad_rep_continuity_missing["boot_continuity"]["downtime_s"]
+    expect_invalid(
+        "report-v1 boot_continuity missing required downtime_s rejected",
+        report_validator,
+        bad_rep_continuity_missing,
+    )
+
+    bad_rep_continuity_neg = copy.deepcopy(v032_rep)
+    bad_rep_continuity_neg["boot_continuity"]["consecutive_unclean_boots"] = -1
+    expect_invalid(
+        "report-v1 boot_continuity negative consecutive_unclean_boots rejected",
+        report_validator,
+        bad_rep_continuity_neg,
+    )
+
+    bad_rep_raw_status = copy.deepcopy(v032_rep)
+    bad_rep_raw_status["raw_snapshots"][0]["status"] = "failed"
+    expect_invalid("report-v1 raw_snapshots invalid status rejected", report_validator, bad_rep_raw_status)
+
+    bad_rep_raw_bytes = copy.deepcopy(v032_rep)
+    bad_rep_raw_bytes["raw_snapshots"][0]["bytes"] = -5
+    expect_invalid("report-v1 raw_snapshots negative bytes rejected", report_validator, bad_rep_raw_bytes)
 
     # --- hwbox-api-v1 positive & negative fixtures ---
     valid_ok = make_valid_api_ok()
