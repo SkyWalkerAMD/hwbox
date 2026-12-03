@@ -547,6 +547,22 @@ def check_packaging_compat_and_ci_matrix(errors: list[str]) -> None:
             errors.append(
                 "[ci] .github/workflows/ci.yml must pass `-Zxz` to `dpkg-deb`"
             )
+        rpm_build_section = ci_text.split("distro-matrix:", 1)[0]
+        if not re.search(
+            r"docker\s+run\b[\s\S]{0,1200}rockylinux:8[\s\S]{0,1200}rpmbuild\b",
+            rpm_build_section,
+        ):
+            errors.append(
+                "[ci] .github/workflows/ci.yml must build RPMs inside an EL8 (rockylinux:8) container"
+            )
+        if "rpm -qp --requires" not in rpm_build_section:
+            errors.append(
+                "[ci] .github/workflows/ci.yml must verify built RPM requires with `rpm -qp --requires`"
+            )
+        if "LargeFiles" not in rpm_build_section or "PayloadIsZstd" not in rpm_build_section:
+            errors.append(
+                "[ci] .github/workflows/ci.yml must reject rpmlib(LargeFiles) and rpmlib(PayloadIsZstd) in RPM requires"
+            )
         if "tests/distro_smoke.sh" not in ci_text:
             errors.append(
                 "[ci] .github/workflows/ci.yml must invoke `tests/distro_smoke.sh`"

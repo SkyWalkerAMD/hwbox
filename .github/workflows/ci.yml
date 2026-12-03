@@ -83,10 +83,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install musl-tools, RPM and DEB packaging tools
+      - name: Install musl-tools and DEB packaging tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools rpm dpkg-dev debhelper fakeroot
+          sudo apt-get install -y --no-install-recommends musl-tools dpkg-dev debhelper fakeroot
 
       - name: Install Rust toolchain with x86_64-unknown-linux-musl
         uses: dtolnay/rust-toolchain@stable
@@ -122,17 +122,49 @@ jobs:
           tar -czf "release-assets/${STAGE}.tar.gz" "${STAGE}"
           rm -rf "${STAGE}"
 
-          # 2. Cross-distro RPM package via rpmbuild (CentOS 7.9 .. Rocky 10)
-          RPMTOP="$(pwd)/rpmbuild"
-          mkdir -p "${RPMTOP}"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
-          git archive --format=tar.gz --prefix="hwbox-${VERSION}/" -o "${RPMTOP}/SOURCES/hwbox-${VERSION}.tar.gz" HEAD
-          cp deploy/packaging/hwbox.spec "${RPMTOP}/SPECS/hwbox.spec"
-          HWBOX_PREBUILT_BIN="${BIN_PATH}" rpmbuild \
-            --nodeps \
-            --define "_topdir ${RPMTOP}" \
-            --define "_unitdir /usr/lib/systemd/system" \
-            -bb "${RPMTOP}/SPECS/hwbox.spec"
-          find "${RPMTOP}/RPMS" -name '*.rpm' -exec cp {} release-assets/ \;
+          # 2. Cross-distro RPM package via rockylinux:8 (rpm-build 4.14.3, EL7-compatible)
+          RPM_WORK="$(mktemp -d)"
+          trap 'rm -rf "${RPM_WORK}"' EXIT
+          git archive --format=tar.gz --prefix="hwbox-${VERSION}/" -o "${RPM_WORK}/hwbox-${VERSION}.tar.gz" HEAD
+          cp "${BIN_PATH}" "${RPM_WORK}/hwbox"
+          chmod 0755 "${RPM_WORK}/hwbox"
+          docker pull rockylinux:8
+          docker run --rm \
+            -v "$(pwd):/src:ro" \
+            -v "${RPM_WORK}:/work:ro" \
+            -v "$(pwd)/release-assets:/out" \
+            -e "VERSION=${VERSION}" \
+            -e "OUT_UID=$(id -u)" \
+            -e "OUT_GID=$(id -g)" \
+            rockylinux:8 \
+            bash -euo pipefail -c '
+              dnf install -y --setopt=install_weak_deps=False rpm-build tar gzip
+              mkdir -p /tmp/rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+              cp "/work/hwbox-${VERSION}.tar.gz" "/tmp/rpmbuild/SOURCES/hwbox-${VERSION}.tar.gz"
+              cp /src/deploy/packaging/hwbox.spec /tmp/rpmbuild/SPECS/hwbox.spec
+              HWBOX_PREBUILT_BIN=/work/hwbox rpmbuild \
+                --nodeps \
+                --define "_topdir /tmp/rpmbuild" \
+                --define "_unitdir /usr/lib/systemd/system" \
+                --define "dist %{nil}" \
+                --define "_build_id_links none" \
+                --define "__strip /bin/true" \
+                -bb /tmp/rpmbuild/SPECS/hwbox.spec
+              RPM_FILE="/tmp/rpmbuild/RPMS/x86_64/hwbox-${VERSION}-1.x86_64.rpm"
+              test -f "${RPM_FILE}"
+              echo "=== RPM requires check (${RPM_FILE}) ==="
+              rpm -qp --requires "${RPM_FILE}"
+              if rpm -qp --requires "${RPM_FILE}" | grep -Eq "rpmlib\((LargeFiles|PayloadIsZstd)\)"; then
+                echo "ERROR: EL7-incompatible rpmlib requirement detected in ${RPM_FILE}" >&2
+                exit 1
+              fi
+              cp "${RPM_FILE}" "/out/hwbox-${VERSION}-1.x86_64.rpm"
+              chown "${OUT_UID}:${OUT_GID}" "/out/hwbox-${VERSION}-1.x86_64.rpm"
+              chmod 0644 "/out/hwbox-${VERSION}-1.x86_64.rpm"
+            '
+          rm -rf "${RPM_WORK}"
+          trap - EXIT
+          test -f "release-assets/hwbox-${VERSION}-1.x86_64.rpm"
 
           # 3. Cross-distro DEB package via dpkg-deb -Zxz (Debian 12 .. Ubuntu 26.04)
           DEB_STAGE="$(pwd)/deb-stage/hwbox_${VERSION}-1_amd64"
