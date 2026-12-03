@@ -583,6 +583,40 @@ def check_packaging_compat_and_ci_matrix(errors: list[str]) -> None:
                     f"[ci] .github/workflows/ci.yml missing required distro matrix entry '{distro}'"
                 )
 
+        release_split = ci_text.split("\n  release:\n", 1)
+        if len(release_split) != 2:
+            errors.append(
+                "[ci] .github/workflows/ci.yml missing top-level `release:` job definition"
+            )
+        else:
+            rel_job = release_split[1]
+            has_checkout = "actions/checkout" in rel_job
+            has_gh_repo = (
+                re.search(
+                    r"(?m)^\s*GH_REPO:\s*\$\{\{\s*github\.repository\s*\}\}",
+                    rel_job,
+                )
+                is not None
+            )
+            joined_rel_job = re.sub(r"\\\n", " ", rel_job)
+            gh_cmds = [
+                m.group(1)
+                for line in joined_rel_job.splitlines()
+                if not line.lstrip().startswith("#")
+                for m in re.finditer(r"(?:^\s*|[;&|]\s*|\bif\s+)(gh\s+release\b[^\n]*)", line)
+            ]
+            if not gh_cmds:
+                errors.append(
+                    "[ci] .github/workflows/ci.yml `release` job must invoke `gh release`"
+                )
+            else:
+                missing_repo_flag = [cmd for cmd in gh_cmds if "--repo" not in cmd]
+                if not has_checkout and (not has_gh_repo or missing_repo_flag):
+                    errors.append(
+                        "[ci] .github/workflows/ci.yml `release` job without `actions/checkout` "
+                        "must set `GH_REPO: ${{ github.repository }}` and pass `--repo` to every `gh release` command"
+                    )
+
 
 def main() -> int:
     errors: list[str] = []
