@@ -1,5 +1,5 @@
 Name:           hwbox
-Version:        0.3.3
+Version:        0.4.0
 Release:        1%{?dist}
 Summary:        Read-only Linux hardware fault blackbox and reboot root-cause analyzer
 
@@ -81,6 +81,21 @@ fi
 %dir %attr(0750, root, root) %{_sharedstatedir}/hwbox/receiver
 
 %changelog
+* Sat Dec 05 2026 hwbox Maintainers <maintainers@example.invalid> - 0.4.0-1
+- Add 4-way deterministic fault attribution engine (software_kernel,
+  hardware_oc_suspected, hardware_stock_defect, external_ops, indeterminate)
+  with kernel software fault parsing (P3 kernel_software_fault), 5-domain MCA
+  classification + bounded /var/log/mcelog reader, OC/undervolt posture with
+  cross-boot provider_oc_baseline.json sidecar (256B IngestFrameV1 ABI frozen),
+  HardwareHealthSummary, and bounded cross-boot HistoryPattern analysis.
+- Add adaptive pre-crash slope window (3..=10s) and 5-state LoadWaveform
+  fingerprinting on BlackboxTailSummary, optional latest_attribution on
+  `hwbox api status --api 1`, and rich attribution rendering in `triage`,
+  `analyze`, and `bundle` SUMMARY.txt.
+- Fix `SIGTERM`/`SIGINT` interruption during in-flight `exec-json` polling so
+  `hwbox watch` exits cleanly without writing spurious native/fallback frames
+  before MARKER_SERVICE_STOP / MARKER_SHUTDOWN_SIGNAL.
+
 * Thu Dec 03 2026 hwbox Maintainers <maintainers@example.invalid> - 0.3.3-1
 - Fix same-boot `hwbox collect --force` blackbox ring anchoring (3-tier
   priority: distinct prev_boot_id match, second-newest boot in multi-boot ring,

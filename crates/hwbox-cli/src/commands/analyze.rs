@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use hwbox_decode::classifier::{
-    classify_incident, compute_blackbox_tail_summary, slice_tail_window, ClassificationInput,
+    classify_incident, compute_adaptive_slope_window_s, compute_blackbox_tail_summary,
+    slice_tail_window, ClassificationInput,
 };
 use hwbox_proto::ingest::{
     provider_kind_name, provider_state_name, IngestFrameV1, FRAME_TYPE_FAULT_PULSE,
@@ -24,7 +25,6 @@ use crate::config::HwboxConfig;
 use crate::store::{format_utc_iso8601, IncidentStore};
 
 const WINDOW_10S_NS: u64 = 10 * 1_000_000_000;
-const WINDOW_3S_NS: u64 = 3 * 1_000_000_000;
 pub const DEFAULT_TAIL_SEC: u64 = 10;
 pub const MIN_TAIL_SEC: u64 = 1;
 pub const MAX_TAIL_SEC: u64 = 300;
@@ -840,11 +840,17 @@ pub fn render_blackbox_tail_summary(out: &mut String, summary: &BlackboxTailSumm
     if let Some(mv) = summary.min_vcore_mv {
         out.push_str(&format!("Min Vcore:       {mv} mV\n"));
     }
+    let sw = summary.slope_window_s.unwrap_or(3);
     if let Some(dw) = summary.delta_pkg_power_w {
-        out.push_str(&format!("3s dPkg Power:   {dw:+.2} W\n"));
+        let label = format!("{sw}s dPkg Power:");
+        out.push_str(&format!("{label:<17}{dw:+.2} W\n"));
     }
     if let Some(db) = summary.delta_cpu_busy_pct {
-        out.push_str(&format!("3s dCPU Busy:    {db:+.2} %\n"));
+        let label = format!("{sw}s dCPU Busy:");
+        out.push_str(&format!("{label:<17}{db:+.2} %\n"));
+    }
+    if let Some(wf) = summary.load_waveform {
+        out.push_str(&format!("Load Waveform:   {}\n", wf.as_str()));
     }
     if !summary.throttle_reported {
         out.push_str("Throttle Flags:  0x00000000 (not reported by provider)\n");
@@ -947,8 +953,10 @@ fn compute_ring_telemetry_summary(boot_frames: &[IngestFrameV1]) -> Option<Silen
         }
     }
 
-    let frames_3s = slice_tail_window(&telemetry_frames, WINDOW_3S_NS);
-    let pkg_samples: Vec<u32> = frames_3s
+    let slope_window_s = compute_adaptive_slope_window_s(&telemetry_frames);
+    let slope_window_ns = u64::from(slope_window_s) * 1_000_000_000;
+    let frames_slope = slice_tail_window(&telemetry_frames, slope_window_ns);
+    let pkg_samples: Vec<u32> = frames_slope
         .iter()
         .filter_map(|f| f.pkg_power_mw_opt())
         .collect();
@@ -958,7 +966,7 @@ fn compute_ring_telemetry_summary(boot_frames: &[IngestFrameV1]) -> Option<Silen
         }
     }
 
-    let busy_samples: Vec<u16> = frames_3s
+    let busy_samples: Vec<u16> = frames_slope
         .iter()
         .filter_map(|f| f.cpu_busy_bp_opt())
         .collect();
@@ -1064,10 +1072,10 @@ fn render_silent_reset_summary(out: &mut String, srs: &SilentResetSummary) {
         out.push_str(&format!("Min Vcore:       {mv} mV\n"));
     }
     if let Some(dw) = srs.delta_pkg_power_w {
-        out.push_str(&format!("3s dPkg Power:   {dw:+.2} W\n"));
+        out.push_str(&format!("dPkg Power:      {dw:+.2} W (adaptive slope)\n"));
     }
     if let Some(db) = srs.delta_cpu_busy_pct {
-        out.push_str(&format!("3s dCPU Busy:    {db:+.2} %\n"));
+        out.push_str(&format!("dCPU Busy:       {db:+.2} % (adaptive slope)\n"));
     }
     out.push_str(&format!(
         "Throttle Flags:  0x{:08x} ({})\n",
@@ -1155,6 +1163,46 @@ pub fn render_report(report: &IncidentReport) -> String {
         out.push_str("Conflicts:\n");
         for conflict in &report.verdict.conflicts {
             out.push_str(&format!("  [CONFLICT] {conflict}\n"));
+        }
+    }
+    if let Some(ref attr) = report.attribution {
+        out.push_str(&format!(
+            "Attribution: {} (confidence={}, scores: sw={} oc={} stock={} ops={})\n",
+            attr.primary.as_str(),
+            attr.confidence.as_str(),
+            attr.scores.software_kernel,
+            attr.scores.hardware_oc_suspected,
+            attr.scores.hardware_stock_defect,
+            attr.scores.external_ops,
+        ));
+        out.push_str(&format!("Attr Reason: {}\n", attr.summary));
+        if !attr.evidence.is_empty() {
+            out.push_str("Attr Evidence:\n");
+            for ev in attr.evidence.iter().take(5) {
+                out.push_str(&format!(
+                    "  [{:+}] {} ({}): {}\n",
+                    ev.delta, ev.code, ev.target, ev.reason
+                ));
+            }
+        }
+    }
+    if let Some(ref oc) = report.oc_posture {
+        let signals_str = if oc.signals.is_empty() {
+            "none".to_string()
+        } else {
+            oc.signals.join(", ")
+        };
+        out.push_str(&format!(
+            "OC Posture:  {} (signals={signals_str})\n",
+            oc.status.as_str()
+        ));
+    }
+    if let Some(ref hh) = report.hardware_health {
+        out.push_str(&format!("Hardware Health: {}\n", hh.summary_line));
+    }
+    if let Some(ref hp) = report.history_pattern {
+        if hp.examined_incidents > 0 {
+            out.push_str(&format!("History Pattern: {}\n", hp.summary));
         }
     }
 
@@ -1708,6 +1756,12 @@ mod tests {
             timeline: Vec::new(),
             events: Vec::new(),
             collectors_status: Vec::new(),
+            attribution: None,
+            software_faults: Vec::new(),
+            mca_faults: Vec::new(),
+            oc_posture: None,
+            hardware_health: None,
+            history_pattern: None,
         };
 
         let text = render_report(&report);
@@ -1717,5 +1771,168 @@ mod tests {
         assert!(text.contains("not reported by provider"));
         assert!(text.contains("Missing Metrics: psu_input_w, vcore_mv"));
         assert!(text.contains("dual_clock=true"));
+    }
+
+    #[test]
+    fn render_report_and_tail_summary_render_v040_attribution_waveform_and_adaptive_slope() {
+        use hwbox_proto::report::{
+            AttributionAssessment, AttributionClass, AttributionEvidence, AttributionScores,
+            HardwareHealthSummary, HealthState, HistoryPattern, LoadWaveform, OcPosture,
+            OcPostureStatus,
+        };
+
+        let report = IncidentReport {
+            schema_version: REPORT_SCHEMA_VERSION,
+            incident_id: "20261205T120000Z-0000-22223333".to_string(),
+            kind: IncidentKind::BootCollect,
+            created_at_s: 1_796_472_000,
+            boot_id: "22223333".to_string(),
+            prev_boot_id: Some("11110000".to_string()),
+            host: HostSummary {
+                hostname: "node-sim-amd".to_string(),
+                kernel: "6.8.0-sim".to_string(),
+                arch: "x86_64".to_string(),
+                lockdown: "none".to_string(),
+                secure_boot: Some(false),
+            },
+            verdict: Verdict {
+                priority: VerdictPriority::P4,
+                category: RebootCategory::SilentHardReset,
+                confidence: Confidence::Low,
+                summary: "Silent hard reset during steady high load".to_string(),
+                primary_evidence_ids: Vec::new(),
+                secondary_evidence_ids: Vec::new(),
+                conflicts: Vec::new(),
+                recovered_via: None,
+            },
+            bmc_clock: BmcClockInfo::default(),
+            silent_reset_summary: None,
+            blackbox_tail_summary: Some(BlackboxTailSummary {
+                boot_id_hash: 0xabcd,
+                matched_frames: 6,
+                window_sec: 10,
+                window_frames: 4,
+                pkg_power_w: Some(410.0),
+                delta_pkg_power_w: Some(-120.5),
+                delta_cpu_busy_pct: Some(-48.0),
+                slope_window_s: Some(10),
+                load_waveform: Some(LoadWaveform::TransientLoadDrop),
+                throttle_flags: 0,
+                throttle_reported: true,
+                ..BlackboxTailSummary::default()
+            }),
+            same_boot_force: false,
+            boot_continuity: None,
+            raw_snapshots: Vec::new(),
+            baseline_snapshot: None,
+            correlations: Vec::new(),
+            timeline: Vec::new(),
+            events: Vec::new(),
+            collectors_status: Vec::new(),
+            attribution: Some(AttributionAssessment {
+                primary: AttributionClass::HardwareOcSuspected,
+                confidence: Confidence::High,
+                scores: AttributionScores {
+                    software_kernel: 0,
+                    hardware_oc_suspected: 85,
+                    hardware_stock_defect: 0,
+                    external_ops: 0,
+                },
+                evidence: vec![
+                    AttributionEvidence {
+                        target: "hardware_oc_suspected".to_string(),
+                        delta: 35,
+                        code: "oc_posture_active".to_string(),
+                        reason: "Undervolt/CO active (-30 mV)".to_string(),
+                    },
+                    AttributionEvidence {
+                        target: "hardware_oc_suspected".to_string(),
+                        delta: 25,
+                        code: "oc_load_waveform".to_string(),
+                        reason: "Transient load drop prior to reset".to_string(),
+                    },
+                    AttributionEvidence {
+                        target: "hardware_oc_suspected".to_string(),
+                        delta: 25,
+                        code: "oc_domain_signature".to_string(),
+                        reason: "Silent hard reset without THERMTRIP".to_string(),
+                    },
+                    AttributionEvidence {
+                        target: "hardware_stock_defect".to_string(),
+                        delta: -25,
+                        code: "stock_contradicted_by_oc_core".to_string(),
+                        reason: "Clean peripherals under OC posture".to_string(),
+                    },
+                    AttributionEvidence {
+                        target: "hardware_oc_suspected".to_string(),
+                        delta: 15,
+                        code: "oc_clean_peripherals".to_string(),
+                        reason: "ECC/NVMe/PCIe/PSU clean".to_string(),
+                    },
+                    AttributionEvidence {
+                        target: "hardware_oc_suspected".to_string(),
+                        delta: 5,
+                        code: "extra_sixth_item_trimmed".to_string(),
+                        reason: "Should be truncated beyond Top 5".to_string(),
+                    },
+                ],
+                summary: "Likely OC/undervolt transient instability".to_string(),
+            }),
+            software_faults: Vec::new(),
+            mca_faults: Vec::new(),
+            oc_posture: Some(OcPosture {
+                status: OcPostureStatus::UndervoltedOrCo,
+                signals: vec!["provider_vcore_offset=-30mV".to_string()],
+                spec_tdp_w: Some(350.0),
+                pl1_w: None,
+                pl2_w: None,
+                peak_observed_pkg_w: Some(410.0),
+                mem_rated_mts: None,
+                mem_configured_mts: None,
+                base_freq_mhz: None,
+                peak_observed_freq_mhz: None,
+                provider_meta: None,
+            }),
+            hardware_health: Some(HardwareHealthSummary {
+                ecc: HealthState::Clean,
+                nvme: HealthState::Clean,
+                pcie_aer: HealthState::FirmwareFirst,
+                psu: HealthState::Redundant,
+                thermal_margin_c: Some(24.0),
+                summary_line:
+                    "ECC=clean | NVMe=clean | PCIe=firmware_first | PSU=redundant | ThermalMargin=+24.0C"
+                        .to_string(),
+            }),
+            history_pattern: Some(HistoryPattern {
+                examined_incidents: 3,
+                same_category_count: 2,
+                high_load_crash_count: 2,
+                low_load_crash_count: 0,
+                pinned_hardware_target: None,
+                random_core_or_mixed_oc_pattern: true,
+                recurring_software_module: None,
+                summary: "3 prior incidents: 2 high-load silent resets across mixed cores".to_string(),
+            }),
+        };
+
+        let text = render_report(&report);
+        for expected in [
+            "Attribution: hardware_oc_suspected (confidence=high, scores: sw=0 oc=85 stock=0 ops=0)",
+            "Attr Reason: Likely OC/undervolt transient instability",
+            "[+35] oc_posture_active",
+            "[-25] stock_contradicted_by_oc_core",
+            "OC Posture:  undervolted_or_co (signals=provider_vcore_offset=-30mV)",
+            "Hardware Health: ECC=clean | NVMe=clean | PCIe=firmware_first | PSU=redundant | ThermalMargin=+24.0C",
+            "History Pattern: 3 prior incidents: 2 high-load silent resets across mixed cores",
+            "10s dPkg Power:  -120.50 W",
+            "10s dCPU Busy:   -48.00 %",
+            "Load Waveform:   transient_load_drop",
+        ] {
+            assert!(text.contains(expected), "missing '{expected}' in:\n{text}");
+        }
+        assert!(
+            !text.contains("extra_sixth_item_trimmed"),
+            "Attr Evidence must display at most Top 5 items:\n{text}"
+        );
     }
 }

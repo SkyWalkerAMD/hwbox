@@ -2,8 +2,10 @@
 //! rasdaemon read-only probes.
 
 use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
 #[cfg(any(target_os = "linux", test))]
-use std::io::{ErrorKind, Read};
+use std::io::ErrorKind;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 #[cfg(any(target_os = "linux", test))]
 use std::process::{Command, ExitStatus, Stdio};
@@ -11,6 +13,7 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::fs_atomic::write_file_atomic;
+use crate::sysfs::RealSysfs;
 use crate::traits::{OsError, SysfsAccess};
 
 /// Hard wall-clock timeout (5 seconds) for `journalctl -b -1` execution.
@@ -18,6 +21,46 @@ pub const JOURNALCTL_TIMEOUT_MS: u64 = 5_000;
 
 /// Hard upper bound (4 MiB) on captured `journalctl` stdout bytes.
 pub const MAX_JOURNALCTL_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Hard upper bound (64 KiB) for bounded `/var/log/mcelog` tail reads.
+pub const MAX_MCELOG_TAIL_BYTES: usize = 64 * 1024;
+
+/// Safely read a regular, non-symlink file up to `max_bytes` using `symlink_metadata` and
+/// (`O_CLOEXEC | O_NOFOLLOW` on Unix). Returns `None` if missing, symlink, non-regular,
+/// unreadable, or larger than `max_bytes`.
+pub fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    if meta.len() > max_bytes as u64 {
+        return None;
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    }
+
+    let file = opts.open(path).ok()?;
+    let opened_meta = file.metadata().ok()?;
+    if !opened_meta.file_type().is_file() || opened_meta.len() > max_bytes as u64 {
+        return None;
+    }
+
+    let mut buf = Vec::with_capacity((opened_meta.len() as usize).min(max_bytes));
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+
+    Some(buf)
+}
 
 /// Truncate `s` to at most `max_bytes` UTF-8 bytes on a valid character boundary (never panics).
 pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
@@ -693,6 +736,143 @@ pub fn probe_hwmon_snapshot(sysfs: &dyn SysfsAccess, max_bytes: usize) -> Option
     (!out.is_empty()).then_some(out)
 }
 
+/// Safely read up to the last [`MAX_MCELOG_TAIL_BYTES`] (64 KiB) of `<root>/var/log/mcelog`.
+///
+/// Rejects symlinks and non-regular files via `symlink_metadata` (plus `O_CLOEXEC | O_NOFOLLOW`
+/// on Unix) and drops the leading partial line when seeking into files larger than 64 KiB.
+pub fn read_mcelog_tail(sysfs: &RealSysfs) -> Option<String> {
+    let path = sysfs.root().join("var/log/mcelog");
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    }
+
+    let mut file = opts.open(&path).ok()?;
+    let opened_meta = file.metadata().ok()?;
+    if !opened_meta.file_type().is_file() {
+        return None;
+    }
+
+    let file_len = opened_meta.len();
+    if file_len == 0 {
+        return None;
+    }
+
+    let truncated = file_len > MAX_MCELOG_TAIL_BYTES as u64;
+    if truncated {
+        file.seek(SeekFrom::End(-(MAX_MCELOG_TAIL_BYTES as i64)))
+            .ok()?;
+    }
+
+    let mut buf = Vec::with_capacity((file_len as usize).min(MAX_MCELOG_TAIL_BYTES));
+    file.take(MAX_MCELOG_TAIL_BYTES as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.is_empty() {
+        return None;
+    }
+
+    let text = String::from_utf8_lossy(&buf);
+    let out = if truncated {
+        match text.find('\n') {
+            Some(pos) => &text[pos + 1..],
+            None => text.as_ref(),
+        }
+    } else {
+        text.as_ref()
+    };
+
+    if out.is_empty() {
+        None
+    } else {
+        Some(out.to_string())
+    }
+}
+
+/// Host CPU frequency, RAPL power-limit, and vendor baseline read purely from sysfs/procfs.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HostPowerFreqBaseline {
+    pub base_freq_mhz: Option<u32>,
+    pub max_freq_mhz: Option<u32>,
+    pub spec_tdp_w: Option<f32>,
+    pub pl1_w: Option<f32>,
+    pub pl2_w: Option<f32>,
+    pub cpu_vendor: Option<String>,
+}
+
+fn parse_cpufreq_khz_to_mhz(sysfs: &dyn SysfsAccess, rel_path: &str) -> Option<u32> {
+    let raw = sysfs.read_to_string(rel_path).ok()?;
+    let khz = raw.trim().parse::<u64>().ok()?;
+    if khz == 0 {
+        return None;
+    }
+    u32::try_from(khz / 1_000).ok().filter(|&mhz| mhz > 0)
+}
+
+fn parse_rapl_uw_to_watts(sysfs: &dyn SysfsAccess, filename: &str) -> Option<f32> {
+    let primary = format!("sys/class/powercap/intel-rapl:0/{filename}");
+    let fallback = format!("sys/class/powercap/intel-rapl_0/{filename}");
+    let raw = sysfs
+        .read_to_string(&primary)
+        .or_else(|_| sysfs.read_to_string(&fallback))
+        .ok()?;
+    let uw = raw.trim().parse::<u64>().ok()?;
+    if uw == 0 {
+        return None;
+    }
+    let watts = (uw as f64) / 1_000_000.0;
+    if !watts.is_finite() || watts <= 0.0 || watts > 5_000.0 {
+        return None;
+    }
+    Some(watts as f32)
+}
+
+/// Probe CPU base/max frequency (`cpufreq`), RAPL power limits (`powercap`), and CPU vendor
+/// (`proc/cpuinfo`, bounded to 16 KiB) purely through [`SysfsAccess`].
+pub fn probe_host_power_freq_baseline(sysfs: &dyn SysfsAccess) -> HostPowerFreqBaseline {
+    let base_freq_mhz =
+        parse_cpufreq_khz_to_mhz(sysfs, "sys/devices/system/cpu/cpu0/cpufreq/base_frequency");
+    let max_freq_mhz = parse_cpufreq_khz_to_mhz(
+        sysfs,
+        "sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq",
+    );
+
+    let pl1_w = parse_rapl_uw_to_watts(sysfs, "constraint_0_power_limit_uw");
+    let pl2_w = parse_rapl_uw_to_watts(sysfs, "constraint_1_power_limit_uw");
+    let spec_tdp_w = parse_rapl_uw_to_watts(sysfs, "constraint_0_max_power_uw");
+
+    let cpu_vendor = sysfs
+        .read_bytes_bounded("proc/cpuinfo", 16 * 1024)
+        .ok()
+        .and_then(|bytes| {
+            let text = String::from_utf8_lossy(&bytes);
+            if text.contains("GenuineIntel") {
+                Some("intel".to_string())
+            } else if text.contains("AuthenticAMD") {
+                Some("amd".to_string())
+            } else {
+                None
+            }
+        });
+
+    HostPowerFreqBaseline {
+        base_freq_mhz,
+        max_freq_mhz,
+        spec_tdp_w,
+        pl1_w,
+        pl2_w,
+        cpu_vendor,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1022,6 +1202,162 @@ mod tests {
         // Verify strict byte cap
         let capped = probe_hwmon_snapshot(&sysfs, 32).expect("capped snapshot");
         assert!(capped.len() <= 32);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_mcelog_tail_handles_missing_small_large_and_non_regular() {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "hwbox-mcelog-tail-test-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("var/log")).unwrap();
+
+        let sysfs = RealSysfs::with_root(&root);
+        // Missing -> None
+        assert!(read_mcelog_tail(&sysfs).is_none());
+
+        // Empty -> None
+        let mcelog_path = root.join("var/log/mcelog");
+        fs::write(&mcelog_path, b"").unwrap();
+        assert!(read_mcelog_tail(&sysfs).is_none());
+
+        // Small file <= 64 KiB -> full content preserved
+        let small = "Hardware event. This is not a software error.\nMCE 0\nCPU 2 BANK 4\n";
+        fs::write(&mcelog_path, small.as_bytes()).unwrap();
+        assert_eq!(read_mcelog_tail(&sysfs).as_deref(), Some(small));
+
+        // Large file > 64 KiB -> tail <= 64 KiB, first partial line dropped, trailing lines intact
+        let mut big = String::with_capacity(MAX_MCELOG_TAIL_BYTES + 8192);
+        for idx in 0..2000usize {
+            big.push_str(&format!(
+                "line-{idx:04} MCE padding-0123456789abcdef0123456789abcdef\n"
+            ));
+        }
+        assert!(big.len() > MAX_MCELOG_TAIL_BYTES);
+        fs::write(&mcelog_path, big.as_bytes()).unwrap();
+        let tail = read_mcelog_tail(&sysfs).expect("large mcelog tail");
+        assert!(tail.len() <= MAX_MCELOG_TAIL_BYTES);
+        assert!(tail.ends_with("line-1999 MCE padding-0123456789abcdef0123456789abcdef\n"));
+        // Verify first line in tail is a complete line starting with "line-"
+        let first_line = tail.lines().next().expect("first line");
+        assert!(
+            first_line.starts_with("line-"),
+            "expected partial first line to be dropped, got: {first_line}"
+        );
+        assert!(!tail.contains("line-0000"));
+
+        // Non-regular directory at var/log/mcelog -> None
+        fs::remove_file(&mcelog_path).unwrap();
+        fs::create_dir_all(&mcelog_path).unwrap();
+        assert!(read_mcelog_tail(&sysfs).is_none());
+        fs::remove_dir_all(&mcelog_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            let target = root.join("outside.log");
+            fs::write(&target, b"MCE 0\n").unwrap();
+            std::os::unix::fs::symlink(&target, &mcelog_path).unwrap();
+            assert!(
+                read_mcelog_tail(&sysfs).is_none(),
+                "symlink var/log/mcelog must be rejected"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn probe_host_power_freq_baseline_reads_cpufreq_rapl_vendor_and_filters_outliers() {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "hwbox-baseline-probe-test-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let sysfs = RealSysfs::with_root(&root);
+        assert_eq!(
+            probe_host_power_freq_baseline(&sysfs),
+            HostPowerFreqBaseline::default()
+        );
+
+        // Intel workstation fixture using Windows-safe intel-rapl_0 fallback
+        fs::create_dir_all(root.join("sys/devices/system/cpu/cpu0/cpufreq")).unwrap();
+        fs::write(
+            root.join("sys/devices/system/cpu/cpu0/cpufreq/base_frequency"),
+            b"2600000\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq"),
+            b"4800000\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("sys/class/powercap/intel-rapl_0")).unwrap();
+        fs::write(
+            root.join("sys/class/powercap/intel-rapl_0/constraint_0_power_limit_uw"),
+            b"350000000\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("sys/class/powercap/intel-rapl_0/constraint_1_power_limit_uw"),
+            b"420000000\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("sys/class/powercap/intel-rapl_0/constraint_0_max_power_uw"),
+            b"300000000\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("proc")).unwrap();
+        fs::write(
+            root.join("proc/cpuinfo"),
+            b"processor\t: 0\nvendor_id\t: GenuineIntel\nmodel name\t: Sim CPU\n",
+        )
+        .unwrap();
+
+        let intel = probe_host_power_freq_baseline(&sysfs);
+        assert_eq!(intel.base_freq_mhz, Some(2600));
+        assert_eq!(intel.max_freq_mhz, Some(4800));
+        assert_eq!(intel.pl1_w, Some(350.0));
+        assert_eq!(intel.pl2_w, Some(420.0));
+        assert_eq!(intel.spec_tdp_w, Some(300.0));
+        assert_eq!(intel.cpu_vendor.as_deref(), Some("intel"));
+
+        // Abnormal values (0 kHz, 0 uW, >5000 W) filtered out; AMD vendor detected
+        fs::write(
+            root.join("sys/devices/system/cpu/cpu0/cpufreq/base_frequency"),
+            b"0\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("sys/class/powercap/intel-rapl_0/constraint_0_power_limit_uw"),
+            b"9999000000\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("sys/class/powercap/intel-rapl_0/constraint_1_power_limit_uw"),
+            b"0\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("proc/cpuinfo"),
+            b"processor\t: 0\nvendor_id\t: AuthenticAMD\nmodel name\t: Sim EPYC\n",
+        )
+        .unwrap();
+
+        let amd = probe_host_power_freq_baseline(&sysfs);
+        assert_eq!(amd.base_freq_mhz, None);
+        assert_eq!(amd.max_freq_mhz, Some(4800));
+        assert_eq!(amd.pl1_w, None);
+        assert_eq!(amd.pl2_w, None);
+        assert_eq!(amd.spec_tdp_w, Some(300.0));
+        assert_eq!(amd.cpu_vendor.as_deref(), Some("amd"));
 
         let _ = fs::remove_dir_all(&root);
     }

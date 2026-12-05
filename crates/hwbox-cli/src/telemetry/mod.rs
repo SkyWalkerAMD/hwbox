@@ -8,6 +8,7 @@ pub mod turbostat_proc;
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use hwbox_os::fs_atomic::verify_trusted_executable;
@@ -17,12 +18,14 @@ use hwbox_proto::ingest::{
     PROVIDER_INGEST, PROVIDER_NATIVE, PROVIDER_SENSORS, PROVIDER_STATE_FALLBACK, PROVIDER_STATE_OK,
     PROVIDER_TURBOSTAT, PROVIDER_UNKNOWN,
 };
+use hwbox_proto::report::ProviderOcMetadata;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::{load_dropin_providers, DropinProviderConfig, HwboxConfig};
 use crate::telemetry::dropin_exec::{
-    apply_json_map_to_frame, execute_dropin, run_baseline_command_checked,
+    apply_json_map_to_frame, execute_dropin_interruptible, extract_provider_oc_metadata,
+    run_baseline_command_checked, DropinExecError,
 };
 use crate::telemetry::ingest::{apply_ingest_metrics, IngestPollResult, IngestReceiver};
 use crate::telemetry::native_linux::NativeLinuxProvider;
@@ -56,6 +59,7 @@ pub struct TelemetryManager {
     last_active_kind: u8,
     last_active_dropin: Option<String>,
     sensors_supplemented_last: bool,
+    last_oc_metadata: Option<ProviderOcMetadata>,
 }
 
 impl TelemetryManager {
@@ -126,7 +130,20 @@ impl TelemetryManager {
             last_active_kind: PROVIDER_UNKNOWN,
             last_active_dropin: None,
             sensors_supplemented_last: false,
+            last_oc_metadata: None,
         }
+    }
+
+    /// Return the most recent validated OC metadata observed from an `exec-json` provider.
+    pub fn last_provider_oc_metadata(&self) -> Option<&ProviderOcMetadata> {
+        self.last_oc_metadata.as_ref()
+    }
+
+    /// Execute enabled drop-in providers' optional `baseline_command` and return the first
+    /// validated `ProviderOcMetadata` extracted using each provider's `[map]`.
+    #[allow(dead_code)]
+    pub fn collect_baseline_oc_metadata(&self) -> Option<ProviderOcMetadata> {
+        self.collect_baseline_snapshot_and_oc_meta_with_status().1
     }
 
     /// Deterministically inject a Level 1 ingest frame stamped with `clock.now_monotonic_ms()`.
@@ -234,7 +251,29 @@ impl TelemetryManager {
     /// and `provider_state` accurately (marking `PROVIDER_STATE_FALLBACK` whenever any
     /// higher-priority active/configured provider failed, degraded, or went stale).
     /// Returns the winning `provider_kind`.
+    #[allow(dead_code)]
     pub fn sample_into_frame(&mut self, frame: &mut IngestFrameV1, sysfs: &dyn SysfsAccess) -> u8 {
+        self.sample_into_frame_interruptible(frame, sysfs, None)
+            .unwrap_or(PROVIDER_NATIVE)
+    }
+
+    /// Interruptible 5-level priority cascade that immediately returns `None` if `stop_flag`
+    /// or a process shutdown signal triggers before/during/after any provider probe, preventing
+    /// spurious fallback pollution during clean `SIGTERM` shutdown.
+    pub fn sample_into_frame_interruptible(
+        &mut self,
+        frame: &mut IngestFrameV1,
+        sysfs: &dyn SysfsAccess,
+        stop_flag: Option<&AtomicBool>,
+    ) -> Option<u8> {
+        let is_stop = |flag: Option<&AtomicBool>| {
+            flag.is_some_and(|f| f.load(Ordering::Acquire)) || hwbox_os::is_shutdown_signaled()
+        };
+
+        if is_stop(stop_flag) {
+            return None;
+        }
+
         self.sensors_supplemented_last = false;
         let mut higher_failed_or_stale = false;
 
@@ -246,7 +285,7 @@ impl TelemetryManager {
                 frame.provider_state = PROVIDER_STATE_OK;
                 self.last_active_kind = PROVIDER_INGEST;
                 self.last_active_dropin = None;
-                return PROVIDER_INGEST;
+                return Some(PROVIDER_INGEST);
             }
             IngestPollResult::Stale => {
                 higher_failed_or_stale = true;
@@ -256,11 +295,25 @@ impl TelemetryManager {
 
         // Level 2: Drop-in `exec-json` providers in priority order
         for idx in 0..self.dropins.len() {
+            if is_stop(stop_flag) {
+                return None;
+            }
             let cfg = self.dropins[idx].clone();
-            match execute_dropin(&cfg, self.clock.as_ref()) {
+            match execute_dropin_interruptible(&cfg, self.clock.as_ref(), stop_flag) {
                 Ok(val) => {
+                    if let Some(meta) = extract_provider_oc_metadata(
+                        &val,
+                        &cfg.map,
+                        &cfg.name,
+                        self.clock.now_realtime_s(),
+                    ) {
+                        self.last_oc_metadata = Some(meta);
+                    }
                     let populated = apply_json_map_to_frame(&val, &cfg.map, frame);
                     if populated > 0 {
+                        if is_stop(stop_flag) {
+                            return None;
+                        }
                         self.dropin_last_detail
                             .insert(cfg.name.clone(), format!("ok ({populated} fields)"));
 
@@ -270,11 +323,17 @@ impl TelemetryManager {
                             || !frame.has_presence(PRESENCE_DIMM_TEMP)
                             || !frame.has_presence(PRESENCE_CPU_TEMP);
                         if missing_thermal && self.sensors.is_available() {
+                            if is_stop(stop_flag) {
+                                return None;
+                            }
                             if let Some(overlay) = self.sensors.sample(self.clock.as_ref()) {
                                 if apply_sensors_overlay_to_frame(&overlay, frame) > 0 {
                                     self.sensors_supplemented_last = true;
                                 }
                             }
+                        }
+                        if is_stop(stop_flag) {
+                            return None;
                         }
                         let _ = self
                             .native
@@ -288,8 +347,11 @@ impl TelemetryManager {
                         };
                         self.last_active_kind = PROVIDER_EXEC_JSON;
                         self.last_active_dropin = Some(cfg.name);
-                        return PROVIDER_EXEC_JSON;
+                        return Some(PROVIDER_EXEC_JSON);
                     } else {
+                        if is_stop(stop_flag) {
+                            return None;
+                        }
                         self.dropin_last_detail.insert(
                             cfg.name,
                             "degraded: JSON payload populated 0 mapped fields".to_string(),
@@ -297,7 +359,13 @@ impl TelemetryManager {
                         higher_failed_or_stale = true;
                     }
                 }
+                Err(DropinExecError::Interrupted) => {
+                    return None;
+                }
                 Err(err) => {
+                    if is_stop(stop_flag) {
+                        return None;
+                    }
                     self.dropin_last_detail
                         .insert(cfg.name, format!("degraded: {err}"));
                     higher_failed_or_stale = true;
@@ -305,16 +373,29 @@ impl TelemetryManager {
             }
         }
 
+        if is_stop(stop_flag) {
+            return None;
+        }
+
         // Level 3: Resident `turbostat` subprocess
         if let Some(sample) = self.turbostat.poll(self.clock.as_ref()) {
+            if is_stop(stop_flag) {
+                return None;
+            }
             let populated = apply_turbostat_sample_to_frame(&sample, frame);
             if populated > 0 {
                 if self.sensors.is_available() {
+                    if is_stop(stop_flag) {
+                        return None;
+                    }
                     if let Some(overlay) = self.sensors.sample(self.clock.as_ref()) {
                         if apply_sensors_overlay_to_frame(&overlay, frame) > 0 {
                             self.sensors_supplemented_last = true;
                         }
                     }
+                }
+                if is_stop(stop_flag) {
+                    return None;
                 }
                 let _ = self
                     .native
@@ -328,10 +409,17 @@ impl TelemetryManager {
                 };
                 self.last_active_kind = PROVIDER_TURBOSTAT;
                 self.last_active_dropin = None;
-                return PROVIDER_TURBOSTAT;
+                return Some(PROVIDER_TURBOSTAT);
             }
         } else if self.turbostat.had_runtime_failure() {
+            if is_stop(stop_flag) {
+                return None;
+            }
             higher_failed_or_stale = true;
+        }
+
+        if is_stop(stop_flag) {
+            return None;
         }
 
         // Level 4 (Sensors supplement) + Level 5 (Native Linux sysfs)
@@ -348,6 +436,10 @@ impl TelemetryManager {
         } else {
             0
         };
+
+        if is_stop(stop_flag) {
+            return None;
+        }
 
         let native_count = self
             .native
@@ -367,25 +459,44 @@ impl TelemetryManager {
         };
         self.last_active_kind = winner;
         self.last_active_dropin = None;
-        winner
+        Some(winner)
+    }
+
+    /// Run the first enabled drop-in provider's `baseline_command` (if configured and trusted)
+    /// once, returning `(baseline_snapshot, optional_provider_oc_metadata, degraded_details)` so
+    /// callers never invoke `baseline_command` twice on the same `collect` run.
+    pub fn collect_baseline_snapshot_and_oc_meta_with_status(
+        &self,
+    ) -> (Option<Value>, Option<ProviderOcMetadata>, Vec<String>) {
+        let mut errors = Vec::new();
+        for cfg in &self.dropins {
+            if cfg.baseline_command.is_some() {
+                match run_baseline_command_checked(cfg, self.clock.as_ref()) {
+                    Ok(Some(val)) => {
+                        let oc_meta = extract_provider_oc_metadata(
+                            &val,
+                            &cfg.map,
+                            &cfg.name,
+                            self.clock.now_realtime_s(),
+                        );
+                        return (Some(val), oc_meta, errors);
+                    }
+                    Ok(None) => {}
+                    Err(e) => errors.push(format!("{}: {e}", cfg.name)),
+                }
+            }
+        }
+        (None, None, errors)
     }
 
     /// Run the first enabled drop-in provider's `baseline_command` (if configured and trusted),
     /// returning `(baseline_snapshot, optional_degraded_details)` so callers such as `collect`
     /// can record degraded reasons (e.g. `ok_pointer == false` or security rejection) in
     /// `collectors_status`.
+    #[allow(dead_code)]
     pub fn collect_baseline_snapshot_with_status(&self) -> (Option<Value>, Vec<String>) {
-        let mut errors = Vec::new();
-        for cfg in &self.dropins {
-            if cfg.baseline_command.is_some() {
-                match run_baseline_command_checked(cfg, self.clock.as_ref()) {
-                    Ok(Some(val)) => return (Some(val), errors),
-                    Ok(None) => {}
-                    Err(e) => errors.push(format!("{}: {e}", cfg.name)),
-                }
-            }
-        }
-        (None, errors)
+        let (val, _oc_meta, errors) = self.collect_baseline_snapshot_and_oc_meta_with_status();
+        (val, errors)
     }
 
     /// Run the first enabled drop-in provider's `baseline_command` (if configured and trusted).
@@ -786,6 +897,236 @@ mod tests {
         assert_eq!(errs.len(), 1);
         assert!(errs[0].contains("example-monitor"));
         assert!(errs[0].contains("ok_pointer"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sample_into_frame_interruptible_aborts_without_native_fallback_and_captures_oc_meta() {
+        let dir = temp_dir("tm-interrupt-oc");
+        let clock = Arc::new(MockClock::from_secs(1_796_400_000, 100));
+        let cfg = test_cfg(dir.join("run"));
+
+        let oc_sample = dir.join("oc_sample.json");
+        fs::write(
+            &oc_sample,
+            r#"{"ok":true,"pkg_w":320.0,"oc":{"active":true,"vcore_offset_mv":-25,"co_profile":"all-core -20","bclk_mhz":101.5,"fclk_mhz":2100,"ppt_limit_w":400.0}}"#,
+        )
+        .unwrap();
+        let oc_baseline = dir.join("oc_baseline.json");
+        fs::write(
+            &oc_baseline,
+            r#"{"ok":true,"oc":{"active":true,"vcore_offset_mv":-30,"co_profile":"baseline-co","ppt_limit_w":380.0}}"#,
+        )
+        .unwrap();
+
+        let p_oc = DropinProviderConfig {
+            name: "sim-oc-mon".into(),
+            priority: 10,
+            enabled: true,
+            command: print_file_cmd(&oc_sample),
+            baseline_command: Some(print_file_cmd(&oc_baseline)),
+            require_root_owned: false,
+            ok_pointer: Some("/ok".into()),
+            map: DropinFieldMap {
+                pkg_power_w: Some("/pkg_w".into()),
+                oc_active: Some("/oc/active".into()),
+                vcore_offset_mv: Some("/oc/vcore_offset_mv".into()),
+                co_profile: Some("/oc/co_profile".into()),
+                bclk_mhz: Some("/oc/bclk_mhz".into()),
+                fclk_mhz: Some("/oc/fclk_mhz".into()),
+                ppt_limit_w: Some("/oc/ppt_limit_w".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut tm = TelemetryManager::with_dropins(&cfg, vec![p_oc], clock.clone());
+        let baseline_oc = tm
+            .collect_baseline_oc_metadata()
+            .expect("baseline OC metadata");
+        assert_eq!(baseline_oc.oc_active, Some(true));
+        assert_eq!(baseline_oc.vcore_offset_mv, Some(-30));
+        assert_eq!(baseline_oc.co_profile.as_deref(), Some("baseline-co"));
+        assert_eq!(baseline_oc.ppt_limit_w, Some(380.0));
+        assert_eq!(baseline_oc.provider_name.as_deref(), Some("sim-oc-mon"));
+        assert!(tm.last_provider_oc_metadata().is_none());
+
+        let mut sysfs = TestSysfs::default();
+        sysfs.set("sys/class/hwmon/hwmon0/temp1_input", "70000\n");
+
+        // Regular interruptible sample (stop=false) succeeds and populates last_oc_metadata
+        let stop_false = AtomicBool::new(false);
+        let mut f_ok = IngestFrameV1::new_telemetry(1, "boot-oc", clock.now_monotonic_ns(), 0);
+        let res_ok = tm.sample_into_frame_interruptible(&mut f_ok, &sysfs, Some(&stop_false));
+        assert_eq!(res_ok, Some(PROVIDER_EXEC_JSON));
+        let last_oc = tm
+            .last_provider_oc_metadata()
+            .expect("cached live OC metadata");
+        assert_eq!(last_oc.vcore_offset_mv, Some(-25));
+        assert_eq!(last_oc.bclk_mhz, Some(101.5));
+        assert_eq!(last_oc.fclk_mhz, Some(2100));
+
+        // Interrupt during slow exec-json MUST return None and NEVER cascade to native fallback!
+        let slow_cmd: Vec<String> = {
+            #[cfg(windows)]
+            {
+                let sys_root =
+                    std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+                let ping = PathBuf::from(sys_root).join("System32").join("PING.EXE");
+                vec![
+                    ping.to_string_lossy().into_owned(),
+                    "-n".to_string(),
+                    "10".to_string(),
+                    "127.0.0.1".to_string(),
+                ]
+            }
+            #[cfg(not(windows))]
+            {
+                let sleep = fs::canonicalize("/bin/sleep")
+                    .or_else(|_| fs::canonicalize("/usr/bin/sleep"))
+                    .expect("locate sleep binary");
+                vec![sleep.to_string_lossy().into_owned(), "10".to_string()]
+            }
+        };
+        let p_slow = DropinProviderConfig {
+            name: "sim-slow".into(),
+            priority: 10,
+            enabled: true,
+            command: slow_cmd,
+            timeout_ms: 8000,
+            require_root_owned: false,
+            map: DropinFieldMap {
+                pkg_power_w: Some("/pkg_w".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut tm_slow = TelemetryManager::with_dropins(&cfg, vec![p_slow], clock.clone());
+        let stop_mid = Arc::new(AtomicBool::new(false));
+        let stop_trigger = stop_mid.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            stop_trigger.store(true, Ordering::Release);
+        });
+        let mut f_int = IngestFrameV1::new_telemetry(2, "boot-oc", clock.now_monotonic_ns(), 0);
+        let res_int =
+            tm_slow.sample_into_frame_interruptible(&mut f_int, &sysfs, Some(stop_mid.as_ref()));
+        let _ = handle.join();
+        assert_eq!(
+            res_int, None,
+            "stop_flag during exec-json must return None without falling back to native"
+        );
+        assert_eq!(f_int.provider_kind, PROVIDER_UNKNOWN);
+        assert_eq!(f_int.presence_mask, 0);
+
+        // Also verify stop_flag triggered alongside an immediate exec-json failure (e.g. non-zero exit)
+        // never cascades to native fallback!
+        let fail_cmd: Vec<String> = {
+            #[cfg(windows)]
+            {
+                let sys_root =
+                    std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+                let cmd = PathBuf::from(sys_root).join("System32").join("cmd.exe");
+                vec![
+                    cmd.to_string_lossy().into_owned(),
+                    "/C".to_string(),
+                    "exit".to_string(),
+                    "1".to_string(),
+                ]
+            }
+            #[cfg(not(windows))]
+            {
+                let sh = fs::canonicalize("/bin/sh")
+                    .or_else(|_| fs::canonicalize("/usr/bin/sh"))
+                    .expect("locate sh binary");
+                vec![
+                    sh.to_string_lossy().into_owned(),
+                    "-c".to_string(),
+                    "exit 1".to_string(),
+                ]
+            }
+        };
+        let p_fail = DropinProviderConfig {
+            name: "sim-fail".into(),
+            priority: 10,
+            enabled: true,
+            command: fail_cmd,
+            require_root_owned: false,
+            ..Default::default()
+        };
+        let mut tm_fail = TelemetryManager::with_dropins(&cfg, vec![p_fail], clock);
+        let stop_now = AtomicBool::new(true);
+        let mut f_fail = IngestFrameV1::new_telemetry(3, "boot-oc", 200, 0);
+        assert_eq!(
+            tm_fail.sample_into_frame_interruptible(&mut f_fail, &sysfs, Some(&stop_now)),
+            None
+        );
+        assert_eq!(f_fail.provider_kind, PROVIDER_UNKNOWN);
+        assert_eq!(f_fail.presence_mask, 0);
+
+        // Deterministic Err(Timeout) + simultaneous stop_flag flip race: MUST return None
+        // without setting PROVIDER_STATE_FALLBACK or cascading to native!
+        struct FlipStopOnTimeoutClock {
+            calls: AtomicU64,
+            stop: Arc<AtomicBool>,
+        }
+        impl Clock for FlipStopOnTimeoutClock {
+            fn now_realtime_ns(&self) -> i64 {
+                1_796_400_000_000_000_000
+            }
+            fn now_monotonic_ns(&self) -> u64 {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n >= 1 {
+                    self.stop.store(true, Ordering::Release);
+                    10_000_000_000 // jump 10s -> triggers Timeout right as stop_flag flips!
+                } else {
+                    1_000_000_000
+                }
+            }
+        }
+        let stop_race = Arc::new(AtomicBool::new(false));
+        let race_clock = Arc::new(FlipStopOnTimeoutClock {
+            calls: AtomicU64::new(0),
+            stop: stop_race.clone(),
+        });
+        let p_race = DropinProviderConfig {
+            name: "sim-race".into(),
+            priority: 10,
+            enabled: true,
+            command: {
+                #[cfg(windows)]
+                {
+                    let sys_root =
+                        std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+                    let ping = PathBuf::from(sys_root).join("System32").join("PING.EXE");
+                    vec![
+                        ping.to_string_lossy().into_owned(),
+                        "-n".to_string(),
+                        "10".to_string(),
+                        "127.0.0.1".to_string(),
+                    ]
+                }
+                #[cfg(not(windows))]
+                {
+                    let sleep = fs::canonicalize("/bin/sleep")
+                        .or_else(|_| fs::canonicalize("/usr/bin/sleep"))
+                        .expect("locate sleep binary");
+                    vec![sleep.to_string_lossy().into_owned(), "10".to_string()]
+                }
+            },
+            timeout_ms: 500,
+            require_root_owned: false,
+            ..Default::default()
+        };
+        let mut tm_race = TelemetryManager::with_dropins(&cfg, vec![p_race], race_clock);
+        let mut f_race = IngestFrameV1::new_telemetry(4, "boot-oc", 300, 0);
+        assert_eq!(
+            tm_race.sample_into_frame_interruptible(&mut f_race, &sysfs, Some(stop_race.as_ref())),
+            None
+        );
+        assert_eq!(f_race.provider_kind, PROVIDER_UNKNOWN);
+        assert_eq!(f_race.presence_mask, 0);
 
         let _ = fs::remove_dir_all(&dir);
     }

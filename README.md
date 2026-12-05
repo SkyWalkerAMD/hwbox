@@ -5,7 +5,7 @@
 English | [简体中文](README.zh-CN.md)
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Version: 0.3.3](https://img.shields.io/badge/Version-0.3.3-brightgreen.svg)](CHANGELOG.md)
+[![Version: 0.4.0](https://img.shields.io/badge/Version-0.4.0-brightgreen.svg)](CHANGELOG.md)
 
 `hwbox` is a single static Rust binary for Linux servers and workstations. It runs continuously with minimal overhead to record pre-crash power, thermal, clock, voltage, and throttle telemetry into a fixed-size local ring buffer (and optional remote authenticated UDP mirrors), automatically harvests multi-source firmware and kernel evidence on the next boot, classifies why a machine rebooted across a deterministic **P0–P4** hierarchy, and produces a one-command triage report or redacted support bundle.
 
@@ -88,14 +88,38 @@ When a Linux server suddenly resets under load, critical clues are scattered acr
 | **P2** | `pcie_fatal` | Fatal PCIe AER (`dev_fatal` / `root_fatal`), UEFI CPER PCIe Error (packed BDF + 96-byte AER decode), or BMC PCIe fatal SEL. |
 | **P2** | `sync_flood` | AMD FCH `SYNC_FLOOD` (`S5_RESET_STATUS` bit 27) or Sync Flood / Fatal Link Error SEL/kernel record. |
 | **P2** | `runtime_hardware_fault` | Fatal hardware fault pulse captured live by `hwbox watch` (e.g., EDAC CE storm, PCIe AER fatal/non-fatal, NVMe critical warning) without an immediate reboot. |
-| **P3** | `kernel_panic` | `pstore` (`dmesg-*`/`console-*`/`*.enc.z`) panic trace, `kdump` crash artifact under `/var/crash`, or previous-boot kernel panic / BUG / Oops log. |
+| **P3** | `kernel_panic` | `pstore` (`dmesg-*`/`console-*`/`*.enc.z`) panic trace, `kdump` crash artifact under `/var/crash`, or previous-boot kernel panic record. |
+| **P3** | `kernel_software_fault` | Previous-boot kernel `soft_lockup`, `hard_lockup`, `rcu_stall`, `hung_task`, or `kernel_oops_bug` (with `RIP:` symbol & culprit module extraction) when no P1/P2 hardware fault occurred first. |
 | **P3** | `watchdog_timeout` | `/sys/class/watchdog/*/bootstatus` `WDIOF_CARDRESET`, BMC Watchdog 2 hard-reset SEL, or AMD FCH `WATCHDOG_RST`. |
 | **P4** | `silent_hard_reset` | Abrupt disappearance of telemetry / missing shutdown markers with no explicit P0–P3 firmware or kernel fault recorded (accompanied by `SilentResetSummary` and BIOS/RAS hints). |
 | **P4** | `unknown` | Insufficient evidence to classify (for example, first boot with no prior state and no fault markers). |
 
-### Key Forensic Precision Guarantees (v0.3.3)
+### Fault Attribution Guide (Software vs OC Instability vs Stock Hardware Defect)
 
-- **Fatal Hardware Faults Beat Operator Recovery (`verdict.recovered_via`)**: When a host locks up due to a confirmed P1/P2 hardware fault (such as `CATERR`, fatal `MCE`, `CPER`, `EDAC UE`, thermal trip, or PSU failure) and an operator subsequently issues a BMC power-cycle/reset to bring it back online, `hwbox` assigns the verdict to the **P1/P2 hardware root cause**, records `verdict.recovered_via = "remote_bmc_reset"`, and moves the BMC reset event into `secondary_evidence_ids`. Untimestamped latched `IPMI_CHASSIS_AC_FAILED` flags are similarly demoted when timestamped P2 faults exist.
+While the `P0`–`P4` `Verdict` tells you *what* triggered the reset, `hwbox v0.4.0+` adds a deterministic **4-way Fault Attribution Engine** (`report.attribution`) to answer *why*—separating OS/driver bugs from overclocking/undervolting instability, genuine stock hardware defects, and external operational events:
+
+| Attribution Class | Meaning & Typical Signature |
+| :--- | :--- |
+| `software_kernel` | Fatal kernel `soft_lockup`, `hard_lockup`, `rcu_stall`, `hung_task`, `kernel_oops_bug`, or `kernel_panic` (often with a recurring `culprit_module`) with **no** confirmed P1/P2 hardware fault. |
+| `hardware_oc_suspected` | Active overclock / undervolt / Curve Optimizer / unlocked-power posture (`overclocked`, `undervolted_or_co`, `power_unlocked`) combined with core/cache/interconnect MCA (`CATERR`/`IERR`/`SYNC_FLOOD`/`TRIPLE_FAULT`) or `silent_hard_reset` under `steady_high_load` or `transient_load_drop`, clean peripherals (`ECC`/`NVMe`/`PCIe`/`PSU` healthy), or multi-core / mixed high-load crash history. |
+| `hardware_stock_defect` | Physical peripheral/channel/power/thermal failure (`memory_channel` / `pcie_io_peripheral` / `power_thermal` MCA, `EDAC UE`, NVMe media/critical error, PCIe AER fatal, degraded PSU, or `thermal_trip` + `thermal_saturation`), hardware fault at `stock` posture or `low_load`, or a cross-boot `pinned_hardware_target` (same DIMM, PCIe BDF, NVMe device, or single CPU core recurring `>= 2` times). |
+| `external_ops` | Clean `P0 graceful_shutdown`, `SysRq` reset, clean `P0 remote_bmc_reset` (not recovering from a fault), or pure `P1 power_loss` with no hardware/software fault evidence. |
+| `indeterminate` | Evidence is insufficient or closely contested between classes; always carries `low` confidence so operators never receive a fabricated guess. |
+
+- **Deterministic Scoring & Decision Thresholds**: Each of the 4 classes accumulates integer evidence weights (`delta`) from software faults, 5-domain MCA records, OC posture, hardware health exclusion, blackbox load waveforms, and cross-boot history (clamped `>= 0`). Let `top` be the highest score and `margin = top - second`:
+  - **Winner gate**: `primary` is assigned only when **`top >= 40 && margin >= 15`**; otherwise `primary = "indeterminate"` (`confidence = "low"`).
+  - **Confidence tiers**: **`high`** when `top >= 70 && margin >= 30`; **`medium`** when `top >= 50 && margin >= 20`; **`low`** otherwise.
+- **Adaptive Slope Window & Load Waveforms**: `BlackboxTailSummary` automatically adapts its pre-crash slope window (`slope_window_s = clamp(ceil(2 * median_interval_ms / 1000), 3, 10)` seconds) to the active provider's real sampling cadence, preventing `null` power/CPU deltas with slower `exec-json` probes. Pre-crash telemetry is fingerprinted into 5 deterministic `load_waveform` states (`thermal_saturation` > `transient_load_drop` > `steady_high_load` > `low_load` > `normal`).
+- **Reading `hwbox triage` Attribution Output**:
+  - **`[1/6] VERDICT & CONFLICTS`** prints `Attribution: <class> (confidence=<level>, scores: sw=.. oc=.. stock=.. ops=..)`, `Attr Reason:`, and the top 5 signed `Attr Evidence` rules (`+35 oc_posture_active`, `+25 oc_load_waveform`, `-45 oc_contradicted_by_peripheral`, etc.).
+  - **`[2/6] BOOT CONTINUITY`** appends cross-boot `History Pattern:` (bounded scan of up to `10` stored incidents, deduplicated per crash boot).
+  - **`[3/6] HARDWARE RESET & BMC`** appends `OC Posture:` (status + signals; normal Turbo/PBO boost alone never marks `overclocked`), `Hardware Health:` (`ECC | NVMe | PCIe | PSU | ThermalMargin`), plus `MCA Faults:` and `Software Faults:` summaries when present.
+  - **`[4/6] PRE-DEATH BLACKBOX`** shows `{slope_window_s}s dPkg Power` / `dCPU Busy` and `Load Waveform:`.
+
+### Key Forensic Precision Guarantees (v0.4.0)
+
+- **Fatal Hardware & Kernel Software Faults Beat Operator Recovery (`verdict.recovered_via`)**: When a host locks up due to a confirmed P1/P2 hardware fault (such as `CATERR`, fatal `MCE`, `CPER`, `EDAC UE`, thermal trip, or PSU failure) or a P3 fatal software lockup/panic (`kernel_software_fault` / `kernel_panic`) and an operator subsequently issues a BMC power-cycle/reset to bring it back online, `hwbox` assigns the verdict to the underlying root cause, records `verdict.recovered_via = "remote_bmc_reset"`, and moves the BMC reset event into `secondary_evidence_ids`. Untimestamped latched `IPMI_CHASSIS_AC_FAILED` flags are similarly demoted when timestamped P2 faults exist.
+- **Clean `SIGTERM` Watch Shutdown (Zero Spurious Fallback Frames)**: Receiving `SIGTERM`/`SIGINT` while an `exec-json` probe is mid-flight interrupts the child immediately and exits the sampling loop cleanly without falling through to a fake `native`/`fallback` telemetry frame before emitting `MARKER_SERVICE_STOP` (or `MARKER_SHUTDOWN_SIGNAL` during host shutdown).
 - **Zero False P0 from User-Session Shutdowns**: Only PID-1 (`systemd[1]:`) system shutdown events aligned within the end of the previous boot count as `graceful_shutdown`. Non-PID-1 `user@<uid>.service` (`systemd[<pid!=1>]:`) session stops and stale journal shutdown lines (`> 60 s` behind last boot activity or `> 15 s` before continued telemetry) are excluded.
 - **AMD FCH `S5_RESET_STATUS` Decoding (Boot 0 `/dev/kmsg` with `journalctl -b 0 -k` Fallback, Zero `/dev/mem`)**: Matches Linux `arch/x86/kernel/cpu/amd.c` bit definitions exactly:
 
@@ -119,9 +143,9 @@ For deeper internals, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs
 ## 3. Installation
 
 Pre-built release assets are published for `x86_64` Linux along with `SHA256SUMS`:
-- RPM: `hwbox-0.3.3-1.x86_64.rpm` (CentOS 7.9, Rocky Linux 8/9/10, RHEL 7–10, AlmaLinux)
-- DEB: `hwbox_0.3.3-1_amd64.deb` (Debian 12+, Ubuntu 22.04 / 24.04 / 26.04)
-- Static tarball: `hwbox-0.3.3-x86_64-unknown-linux-musl.tar.gz` (any Linux `x86_64` kernel, zero glibc dependency)
+- RPM: `hwbox-0.4.0-1.x86_64.rpm` (CentOS 7.9, Rocky Linux 8/9/10, RHEL 7–10, AlmaLinux)
+- DEB: `hwbox_0.4.0-1_amd64.deb` (Debian 12+, Ubuntu 22.04 / 24.04 / 26.04)
+- Static tarball: `hwbox-0.4.0-x86_64-unknown-linux-musl.tar.gz` (any Linux `x86_64` kernel, zero glibc dependency)
 
 Always verify checksums first:
 
@@ -133,25 +157,25 @@ sha256sum -c SHA256SUMS --ignore-missing
 
 ```bash
 # Rocky Linux 8/9/10 or RHEL 8+
-sudo dnf install ./hwbox-0.3.3-1.x86_64.rpm
+sudo dnf install ./hwbox-0.4.0-1.x86_64.rpm
 
 # CentOS 7.9
-sudo yum localinstall ./hwbox-0.3.3-1.x86_64.rpm
+sudo yum localinstall ./hwbox-0.4.0-1.x86_64.rpm
 ```
 
 ### Option B: DEB Package (Debian 12 / Ubuntu 22.04–26.04)
 
 ```bash
-sudo apt install ./hwbox_0.3.3-1_amd64.deb
+sudo apt install ./hwbox_0.4.0-1_amd64.deb
 # Or with dpkg directly (zero external runtime dependencies):
-sudo dpkg -i ./hwbox_0.3.3-1_amd64.deb
+sudo dpkg -i ./hwbox_0.4.0-1_amd64.deb
 ```
 
 ### Option C: Static musl Tarball (`install.sh` / `uninstall.sh`)
 
 ```bash
-tar -xzf hwbox-0.3.3-x86_64-unknown-linux-musl.tar.gz
-cd hwbox-0.3.3-x86_64-unknown-linux-musl
+tar -xzf hwbox-0.4.0-x86_64-unknown-linux-musl.tar.gz
+cd hwbox-0.4.0-x86_64-unknown-linux-musl
 
 # Install /usr/bin/hwbox, /etc/hwbox examples, state dirs, and systemd units
 # Add --enable to immediately enable hwbox-collect.service and start hwbox-watch.service
@@ -267,10 +291,10 @@ sudo hwbox triage [OPTIONS]
 **Behavior & Output Blocks**:
 - If the current boot has not been collected yet (and neither `--incident` nor `--refresh` is passed), `triage` automatically runs one idempotent `collect` pass. On subsequent calls during the same boot, `triage` is **zero-write read-only**.
 - Renders 6 structured blocks:
-  1. **Verdict & Conflicts**: Priority (`P0`–`P4`), category, confidence, `recovered_via` (when a fatal hardware fault was recovered by a BMC reset), and any evidence conflicts.
-  2. **Boot Continuity**: Previous boot ID, current boot ID, previous-boot last-seen timestamp, current-boot start timestamp, and estimated outage gap.
-  3. **Hardware Reset & BMC**: Chipset reset status (AMD FCH `S5_RESET_STATUS` / Intel PCH / watchdog), BMC SEL summary (including dual-clock flag if detected), and an actionable OOB hint when `/dev/ipmi0` (`ipmi_si`) is unavailable.
-  4. **Pre-Death Blackbox (Last 10s)**: Peak/average power, CPU/DIMM/VRM temperatures, clocks, voltage, utilization, throttle flags (`(none)` vs `(not reported by provider)`), missing metrics list, plus an optional frame-by-frame table when `--frames [N]` is given.
+  1. **Verdict & Conflicts**: Priority (`P0`–`P4`), category, confidence, `recovered_via`, evidence conflicts, plus `v0.4.0+` **Attribution** (`primary`, confidence, 4-way scores, `Attr Reason`, and Top 5 signed `Attr Evidence`).
+  2. **Boot Continuity**: Previous boot ID, current boot ID, previous-boot last-seen timestamp, current-boot start timestamp, estimated outage gap, plus cross-boot **History Pattern** when historical boots exist.
+  3. **Hardware Reset & BMC**: Chipset reset status (AMD FCH `S5_RESET_STATUS` / Intel PCH / watchdog), BMC SEL summary (including dual-clock flag if detected), OOB `ipmi_si` hint when `/dev/ipmi0` is absent, plus **OC Posture**, **Hardware Health**, **MCA Faults**, and **Software Faults** summaries.
+  4. **Pre-Death Blackbox (Last 10s)**: Peak/average power, CPU/DIMM/VRM temperatures, clocks, voltage, utilization, adaptive `{slope_window_s}s` power/CPU deltas, **Load Waveform**, throttle flags (`(none)` vs `(not reported by provider)`), missing metrics list, plus an optional frame-by-frame table when `--frames [N]` is given.
   5. **Prev Boot Last Words**: Condensed previous-boot kernel/journal tail with repetitive spam-line folding.
   6. **Doctor Warnings**: Zero-subprocess host readiness warnings affecting forensic coverage.
 
@@ -427,7 +451,7 @@ Designed for monitoring agents, orchestration tools, and fleet dashboards (full 
 | Action | Required / Optional Flags | Returns |
 | :--- | :--- | :--- |
 | `version` | `--api <V>` (accepts any positive int) | Supported API versions (`{"api_versions":[1]}`). |
-| `status` | `--api 1` | `state_dir`, `incident_count`, `latest_incident_id`, `ring_exists`, `ring_valid_frames`, `last_seq`, `last_frame_age_s`, `active_provider_kind`, `provider_state`. |
+| `status` | `--api 1` | `state_dir`, `incident_count`, `latest_incident_id`, `ring_exists`, `ring_valid_frames`, `last_seq`, `last_frame_age_s`, `active_provider_kind`, `provider_state`, plus optional `latest_attribution` (`v0.4.0+`, omitted when unset). |
 | `latest` | `--api 1` | Summary/verdict of the most recent incident. |
 | `list` | `--api 1 [--limit N]` | Chronological list (newest first) of stored incident IDs. |
 | `report` | `--api 1 --incident <ID\|latest>` | Full stored `IncidentReport` JSON payload. |
@@ -542,6 +566,14 @@ power_limit_bool = ["any_true:/data/sockets/*/power_limited", "/metrics/cpu/powe
 psu_arrangement_kind = ["/data/psu/arrangement_kind", "/metrics/psu/redundancy_state"]
 vrm_alert_bool = ["any_true:/data/vrms/*/alert", "/metrics/vrm/alert_active"]
 fan_fault_bool = ["any_true:/data/fans/*/fault", "/metrics/fans/fault_active"]
+
+# Optional OC / Undervolt Posture Metadata (v0.4.0+; stored in provider_oc_baseline.json sidecar,
+# leaving the 256-byte IngestFrameV1 wire layout 100% frozen; ppt_limit_w above is reused too)
+# oc_active = ["/metrics/oc/active", "/data/oc/active"]                         # bool
+# vcore_offset_mv = ["/metrics/oc/vcore_offset_mv", "/data/oc/vcore_offset_mv"] # mV (-1000..=1000, negative = undervolt)
+# co_profile = ["/metrics/oc/co_profile", "/data/oc/co_profile"]                # string (<= 64 B UTF-8)
+# bclk_mhz = ["/metrics/oc/bclk_mhz", "/data/oc/bclk_mhz"]                      # MHz (80.0..=150.0)
+# fclk_mhz = ["/metrics/oc/fclk_mhz", "/data/oc/fclk_mhz"]                      # MHz (400..=4000)
 ```
 
 ### Executable Trust & Permission Rules (`require_root_owned = true`)
@@ -575,6 +607,9 @@ Missing paths or `null` values cleanly yield `None` and leave the corresponding 
 | **Voltage** | `vcore_v`, `vcore_mv` | Volts -> `mV` (or direct `mV` fallback) |
 | **Utilization** | `cpu_busy_pct`, `mem_used_pct` | `0..100 %` -> `0..10000 bp` |
 | **Throttle & Alerts** | `prochot_bool`, `throttle_text`, `throttle_bool`, `power_limit_bool`, `psu_arrangement_kind`, `vrm_alert_bool`, `fan_fault_bool` | Sets `throttle_flags` bitmask & `PRESENCE_THROTTLE` |
+| **OC Metadata *(optional, v0.4.0+)*** | `oc_active`, `vcore_offset_mv` (`-1000..=1000` mV), `co_profile` (`<= 64 B`), `bclk_mhz` (`80.0..=150.0` MHz), `fclk_mhz` (`400..=4000` MHz), `ppt_limit_w` (`10.0..=3000.0` W) | Persisted cross-boot in `<state_dir>/provider_oc_baseline.json` (`<= 16 KiB`, max 4 boots, mode `0644`); **256B `IngestFrameV1` ABI remains 100% frozen** |
+
+- **Cross-Boot OC Sidecar (`provider_oc_baseline.json`)**: Whenever `hwbox watch` observes any of the 6 optional OC metadata fields (from `baseline_command` on startup or live `exec-json` ticks), it atomically records them under the current `boot_id_hash` in `<state_dir>/provider_oc_baseline.json` (`<= 16 KiB`, retaining up to 4 boots, rejecting symlinks). On the next boot, `hwbox collect` reads the previous boot's entry to feed `oc_posture` and fault attribution. Out-of-range or absent fields cleanly resolve to `None` without affecting regular telemetry, and `hwbox doctor --test-providers` displays any extracted `oc_meta` for verification.
 
 ### Live Verification & Timeout Tuning
 

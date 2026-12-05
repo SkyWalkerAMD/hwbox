@@ -3,6 +3,8 @@
 mod blackbox;
 mod commands;
 mod config;
+mod history;
+mod oc_baseline;
 mod store;
 mod telemetry;
 

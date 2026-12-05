@@ -3,20 +3,25 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use hwbox_proto::fault::{FaultEvent, Severity, Subsystem};
+use hwbox_proto::fault::{
+    FaultEvent, Severity, Subsystem, CODE_KERNEL_SOFTWARE_FAULT, CODE_OS_OOM_KILLER,
+    CODE_OS_SYSRQ_RESET,
+};
 use hwbox_proto::hash::boot_id_hash;
 use hwbox_proto::ingest::{
     provider_kind_name, provider_state_name, IngestFrameV1, FRAME_TYPE_TELEMETRY,
     MARKER_PREPARE_FOR_SHUTDOWN, MARKER_SHUTDOWN_SIGNAL, MARKER_WATCH_START, PRESENCE_CPU_BUSY,
-    PRESENCE_THROTTLE, THROTTLE_PROCHOT, THROTTLE_PSU_REDUNDANCY_LOST, THROTTLE_VRM_ALERT,
+    PRESENCE_PCIE_AER, PRESENCE_THROTTLE, THROTTLE_PROCHOT, THROTTLE_PSU_REDUNDANCY_LOST,
+    THROTTLE_THERMAL, THROTTLE_VRM_ALERT,
 };
 use hwbox_proto::report::{
-    format_utc_iso8601, BlackboxTailSummary, Confidence, IncidentKind, RebootCategory,
-    SilentResetSummary, Verdict, VerdictPriority,
+    format_utc_iso8601, BlackboxTailSummary, CollectorState, CollectorStatus, Confidence,
+    HardwareHealthSummary, HealthState, IncidentKind, LoadWaveform, McaDomain, McaFaultRecord,
+    RebootCategory, SilentResetSummary, Verdict, VerdictPriority,
 };
 
 const WINDOW_10S_NS: u64 = 10 * 1_000_000_000;
-const WINDOW_3S_NS: u64 = 3 * 1_000_000_000;
+const WINDOW_60S_NS: u64 = 60 * 1_000_000_000;
 const WINDOW_5M_NS: u64 = 300 * 1_000_000_000;
 const DEFAULT_TAIL_SUMMARY_WINDOW_SEC: u64 = 10;
 const SHUTDOWN_SUPERSEDED_TELEMETRY_NS: u64 = 1_000_000_000;
@@ -137,6 +142,7 @@ pub fn classify_incident_with_journal_tail(
         // --- P0: GracefulShutdown (with stale OS_JOURNAL_SHUTDOWN guard) ---
         if upper_code == "OS_GRACEFUL_SHUTDOWN"
             || upper_code == "OS_JOURNAL_SHUTDOWN"
+            || upper_code == CODE_OS_SYSRQ_RESET
             || ev.subsystem == Subsystem::OsShutdown
         {
             if upper_code == "OS_JOURNAL_SHUTDOWN" {
@@ -310,8 +316,9 @@ pub fn classify_incident_with_journal_tail(
     // 3. Pick winning tier:
     //    - Genuine graceful shutdown (p0_graceful) wins first.
     //    - P1/P2 hardware faults beat remote_bmc_reset (annotating recovered_via = "remote_bmc_reset").
-    //    - Standalone remote_bmc_reset (no P1/P2) stays P0 remote_bmc_reset with recovered_via = None.
-    //    - Otherwise P3, then P4 fallback.
+    //    - P3 KernelSoftwareFault / KernelPanic also beat remote_bmc_reset (annotating recovered_via = "remote_bmc_reset").
+    //    - Standalone remote_bmc_reset (no P1/P2/P3 software fault) stays P0 remote_bmc_reset with recovered_via = None.
+    //    - Otherwise P3 (e.g. WatchdogTimeout), then P4 fallback.
     let (winner, recovered_via): (Option<(VerdictPriority, &TierEvidence)>, Option<String>) =
         if !p0_graceful.is_empty() {
             (Some((VerdictPriority::P0, &p0_graceful)), None)
@@ -321,6 +328,12 @@ pub fn classify_incident_with_journal_tail(
         } else if !p2.is_empty() {
             let rec = (!p0_bmc_reset.is_empty()).then(|| "remote_bmc_reset".to_string());
             (Some((VerdictPriority::P2, &p2)), rec)
+        } else if !p3.is_empty()
+            && (p3.categories.contains(&RebootCategory::KernelSoftwareFault)
+                || p3.categories.contains(&RebootCategory::KernelPanic))
+        {
+            let rec = (!p0_bmc_reset.is_empty()).then(|| "remote_bmc_reset".to_string());
+            (Some((VerdictPriority::P3, &p3)), rec)
         } else if !p0_bmc_reset.is_empty() {
             (Some((VerdictPriority::P0, &p0_bmc_reset)), None)
         } else if !p3.is_empty() {
@@ -707,9 +720,21 @@ fn match_p2_event(ev: &FaultEvent, upper_code: &str) -> Option<RebootCategory> {
 }
 
 fn match_p3_event(ev: &FaultEvent, upper_code: &str) -> Option<RebootCategory> {
+    if upper_code == CODE_OS_OOM_KILLER || upper_code == "KMSG_OOM_KILLER" {
+        return None;
+    }
+
+    if upper_code == CODE_KERNEL_SOFTWARE_FAULT
+        || upper_code == "KMSG_HARD_LOCKUP"
+        || upper_code == "KMSG_SOFT_LOCKUP"
+        || upper_code == "KMSG_RCU_STALL"
+        || upper_code == "KMSG_HUNG_TASK"
+    {
+        return Some(RebootCategory::KernelSoftwareFault);
+    }
+
     if upper_code == "KERNEL_PANIC"
         || upper_code == "KERNEL_OOPS"
-        || upper_code == "KMSG_HARD_LOCKUP"
         || upper_code == "KMSG_NMI"
         || (ev.subsystem == Subsystem::KernelCrash && ev.severity == Severity::Fatal)
     {
@@ -750,7 +775,11 @@ fn pick_category_for_tier(
             RebootCategory::SyncFlood,
             RebootCategory::HwMceFatal,
         ],
-        VerdictPriority::P3 => &[RebootCategory::KernelPanic, RebootCategory::WatchdogTimeout],
+        VerdictPriority::P3 => &[
+            RebootCategory::KernelPanic,
+            RebootCategory::KernelSoftwareFault,
+            RebootCategory::WatchdogTimeout,
+        ],
         VerdictPriority::P4 => &[RebootCategory::SilentHardReset, RebootCategory::Unknown],
     };
 
@@ -1055,6 +1084,343 @@ fn select_relevant_frames<'a>(input: &ClassificationInput<'a>) -> Vec<&'a Ingest
     chosen
 }
 
+/// Compute an adaptive pre-death slope window (in seconds, clamped to `3..=10`) based on the
+/// median inter-frame cadence of telemetry frames so slower providers (e.g. 3.5s `exec-json`)
+/// reliably retain `>= 2` frames for `delta_pkg_power_w` and `delta_cpu_busy_pct`.
+pub fn compute_adaptive_slope_window_s(telemetry_frames: &[&IngestFrameV1]) -> u32 {
+    let mut tel: Vec<&IngestFrameV1> = telemetry_frames
+        .iter()
+        .copied()
+        .filter(|f| f.frame_type == FRAME_TYPE_TELEMETRY)
+        .collect();
+    if tel.len() < 2 {
+        return 3;
+    }
+    tel.sort_by_key(|f| (f.seq, f.mono_ns));
+
+    let recent = slice_tail_window(&tel, WINDOW_60S_NS);
+    let sample_slice: &[&IngestFrameV1] = if recent.len() >= 2 { &recent } else { &tel };
+
+    let mut deltas_ms: Vec<u64> = Vec::with_capacity(sample_slice.len().saturating_sub(1));
+    for pair in sample_slice.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        let delta_ns: Option<u64> = if a.wall_ns > 0 && b.wall_ns > 0 {
+            (b.wall_ns > a.wall_ns).then(|| (b.wall_ns - a.wall_ns) as u64)
+        } else {
+            (b.mono_ns > a.mono_ns).then(|| b.mono_ns - a.mono_ns)
+        };
+        if let Some(ns) = delta_ns {
+            let ms = (ns / 1_000_000).max(1);
+            deltas_ms.push(ms);
+        }
+    }
+
+    let median_interval_ms = if deltas_ms.is_empty() {
+        1_000u64
+    } else {
+        deltas_ms.sort_unstable();
+        deltas_ms[(deltas_ms.len() - 1) / 2]
+    };
+
+    ((median_interval_ms.saturating_mul(2).saturating_add(999)) / 1_000).clamp(3, 10) as u32
+}
+
+/// Classify the pre-death telemetry load waveform in strict priority order:
+/// 1. `ThermalSaturation`
+/// 2. `TransientLoadDrop`
+/// 3. `SteadyHighLoad`
+/// 4. `LowLoad`
+/// 5. `Normal`
+pub fn classify_load_waveform(
+    telemetry_frames: &[&IngestFrameV1],
+    window_ns: u64,
+    delta_pkg_power_w: Option<f64>,
+    delta_cpu_busy_pct: Option<f64>,
+) -> LoadWaveform {
+    let tel: Vec<&IngestFrameV1> = telemetry_frames
+        .iter()
+        .copied()
+        .filter(|f| f.frame_type == FRAME_TYPE_TELEMETRY)
+        .collect();
+    if tel.is_empty() {
+        return LoadWaveform::Normal;
+    }
+
+    let tail = slice_tail_window(&tel, window_ns);
+
+    // 1. ThermalSaturation: within 1.0C of TjMax OR THROTTLE_THERMAL | THROTTLE_PROCHOT
+    for f in &tail {
+        if let (Some(cpu_mc), Some(tjmax_mc)) = (f.cpu_temp_max_mc_opt(), f.tjmax_mc_opt()) {
+            if tjmax_mc > 0 && cpu_mc >= tjmax_mc.saturating_sub(1_000) {
+                return LoadWaveform::ThermalSaturation;
+            }
+        }
+        if f.throttle_flags_opt()
+            .is_some_and(|tf| (tf & (THROTTLE_THERMAL | THROTTLE_PROCHOT)) != 0)
+        {
+            return LoadWaveform::ThermalSaturation;
+        }
+    }
+
+    if tail.len() < 2 {
+        return LoadWaveform::Normal;
+    }
+
+    let busy_vals: Vec<f64> = tail
+        .iter()
+        .filter_map(|f| f.cpu_busy_bp_opt().map(|bp| f64::from(bp) / 100.0))
+        .collect();
+    let pkg_vals: Vec<f64> = tail
+        .iter()
+        .filter_map(|f| f.pkg_power_mw_opt().map(|mw| f64::from(mw) / 1000.0))
+        .collect();
+
+    // 2. TransientLoadDrop: sharp drop in CPU busy (>= 30%) or package power (>= 80W)
+    let prior_busy_drop = if busy_vals.len() >= 2 {
+        let last_busy = *busy_vals.last().expect("len >= 2");
+        let max_prior = busy_vals[..busy_vals.len() - 1]
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        (max_prior - last_busy) >= 30.0
+    } else {
+        false
+    };
+    let prior_pkg_drop = if pkg_vals.len() >= 2 {
+        let last_pkg = *pkg_vals.last().expect("len >= 2");
+        let max_prior = pkg_vals[..pkg_vals.len() - 1]
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        (max_prior - last_pkg) >= 80.0
+    } else {
+        false
+    };
+    if delta_cpu_busy_pct.is_some_and(|d| d <= -30.0)
+        || delta_pkg_power_w.is_some_and(|d| d <= -80.0)
+        || prior_busy_drop
+        || prior_pkg_drop
+    {
+        return LoadWaveform::TransientLoadDrop;
+    }
+
+    // 3. SteadyHighLoad: mean CPU busy >= 90.0%
+    if !busy_vals.is_empty() {
+        let mean_busy = busy_vals.iter().sum::<f64>() / (busy_vals.len() as f64);
+        if mean_busy >= 90.0 {
+            return LoadWaveform::SteadyHighLoad;
+        }
+        // 4. LowLoad: max CPU busy < 20.0%
+        let max_busy = busy_vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        if max_busy < 20.0 {
+            return LoadWaveform::LowLoad;
+        }
+    }
+
+    // 5. Normal
+    LoadWaveform::Normal
+}
+
+/// Inputs for building the structured [`HardwareHealthSummary`] peripheral exclusion checklist.
+#[derive(Debug, Clone, Default)]
+pub struct HardwareHealthInput<'a> {
+    pub events: &'a [FaultEvent],
+    pub mca_faults: &'a [McaFaultRecord],
+    pub collectors_status: &'a [CollectorStatus],
+    pub blackbox_frames: &'a [IngestFrameV1],
+    pub blackbox_tail: Option<&'a BlackboxTailSummary>,
+    pub has_acpi_hest: bool,
+    pub psu_redundancy_ok_reported: Option<bool>,
+}
+
+fn collector_is_ok(collectors_status: &[CollectorStatus], name: &str) -> bool {
+    collectors_status
+        .iter()
+        .any(|c| c.name == name && c.status == CollectorState::Ok)
+}
+
+fn is_deasserted_event(ev: &FaultEvent) -> bool {
+    ev.details
+        .get("is_deassert")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+/// Build the structured hardware health exclusion checklist (`ECC`, `NVMe`, `PCIe AER`, `PSU`,
+/// and `ThermalMargin`).
+pub fn build_hardware_health(input: &HardwareHealthInput<'_>) -> HardwareHealthSummary {
+    let mut ecc_errors = input
+        .mca_faults
+        .iter()
+        .any(|m| m.domain == McaDomain::MemoryChannel);
+    let mut nvme_errors = false;
+    let mut pcie_errors = input
+        .mca_faults
+        .iter()
+        .any(|m| m.domain == McaDomain::PcieIoPeripheral);
+    let mut psu_degraded = input
+        .blackbox_tail
+        .is_some_and(|t| (t.throttle_flags & THROTTLE_PSU_REDUNDANCY_LOST) != 0)
+        || input.blackbox_frames.iter().any(|f| {
+            f.throttle_flags_opt()
+                .is_some_and(|tf| (tf & THROTTLE_PSU_REDUNDANCY_LOST) != 0)
+        });
+    let mut has_sysfs_aer_telemetry = input
+        .blackbox_frames
+        .iter()
+        .any(|f| f.has_presence(PRESENCE_PCIE_AER));
+
+    for ev in input.events {
+        if is_deasserted_event(ev) {
+            continue;
+        }
+        let upper = ev.code.to_ascii_uppercase();
+        if ev.subsystem == Subsystem::PcieAer
+            && (upper.starts_with("PCIE_AER_")
+                || ev.details.get("static_zero_aer").and_then(|v| v.as_bool()) == Some(true))
+        {
+            has_sysfs_aer_telemetry = true;
+        }
+        if is_informational_static_baseline(ev) {
+            continue;
+        }
+
+        if (ev.subsystem == Subsystem::MemoryEdac && ev.severity >= Severity::Warning)
+            || matches!(
+                upper.as_str(),
+                "CPER_MEM_UE"
+                    | "CPER_MEM_CE"
+                    | "CPER_MEMORY_UNCORRECTED"
+                    | "CPER_MEMORY_CORRECTED"
+                    | "IPMI_SEL_OEM_MEM_UE"
+                    | "IPMI_SEL_OEM_MEM_CE"
+                    | "IPMI_SEL_MEM_PARITY"
+            )
+            || upper.contains("MEM_UE")
+            || upper.contains("MEMORY_UE")
+            || upper.contains("ECC_UE")
+            || upper.contains("ECC_CE")
+            || upper.contains("MEM_CE")
+        {
+            ecc_errors = true;
+        }
+
+        if (ev.subsystem == Subsystem::StorageNvme && ev.severity >= Severity::Warning)
+            || (ev.subsystem == Subsystem::StorageBlock && ev.severity >= Severity::Error)
+        {
+            nvme_errors = true;
+        }
+
+        if (ev.subsystem == Subsystem::PcieAer && ev.severity >= Severity::Error)
+            || matches!(
+                upper.as_str(),
+                "CPER_PCIE_FATAL"
+                    | "CPER_PCIE_NONFATAL"
+                    | "IPMI_SEL_OEM_PCIE_FATAL"
+                    | "IPMI_SEL_PCI_SERR"
+            )
+        {
+            pcie_errors = true;
+        }
+
+        if match_p1_event(ev, &upper) == Some(RebootCategory::PsuFailure) {
+            psu_degraded = true;
+        }
+    }
+
+    let ecc = if ecc_errors {
+        HealthState::Errors
+    } else if collector_is_ok(input.collectors_status, "edac") {
+        HealthState::Clean
+    } else {
+        HealthState::Unavailable
+    };
+
+    let nvme = if nvme_errors {
+        HealthState::Errors
+    } else if collector_is_ok(input.collectors_status, "nvme") {
+        HealthState::Clean
+    } else {
+        HealthState::Unavailable
+    };
+
+    let pcie_aer = if pcie_errors {
+        HealthState::Errors
+    } else if input.has_acpi_hest && !has_sysfs_aer_telemetry {
+        HealthState::FirmwareFirst
+    } else if collector_is_ok(input.collectors_status, "pcie_aer") {
+        HealthState::Clean
+    } else {
+        HealthState::Unavailable
+    };
+
+    let psu = if psu_degraded {
+        HealthState::Degraded
+    } else if input.psu_redundancy_ok_reported == Some(true)
+        || (input.psu_redundancy_ok_reported != Some(false)
+            && input.blackbox_tail.is_some_and(|t| {
+                t.throttle_reported
+                    && (t.throttle_flags & THROTTLE_PSU_REDUNDANCY_LOST) == 0
+                    && t.psu_input_w.is_some()
+            }))
+    {
+        HealthState::Redundant
+    } else {
+        HealthState::Unknown
+    };
+
+    // Thermal margin: (tjmax_c - peak_cpu_temp_c) from tail telemetry frames.
+    let tel_refs: Vec<&IngestFrameV1> = input
+        .blackbox_frames
+        .iter()
+        .filter(|f| f.frame_type == FRAME_TYPE_TELEMETRY)
+        .collect();
+    let win_ns = input
+        .blackbox_tail
+        .map_or(DEFAULT_TAIL_SUMMARY_WINDOW_SEC, |t| t.window_sec)
+        .saturating_mul(1_000_000_000);
+    let tail_frames = slice_tail_window(&tel_refs, win_ns);
+
+    let tjmax_c: Option<f64> = tail_frames
+        .iter()
+        .filter_map(|f| f.tjmax_mc_opt().filter(|&v| v > 0))
+        .map(|mc| f64::from(mc) / 1000.0)
+        .fold(None, |acc, v| Some(acc.map_or(v, |cur| cur.max(v))));
+    let peak_cpu_c: Option<f64> = input.blackbox_tail.and_then(|t| t.cpu_temp_c).or_else(|| {
+        tail_frames
+            .iter()
+            .filter_map(|f| f.cpu_temp_max_mc_opt())
+            .map(|mc| f64::from(mc) / 1000.0)
+            .fold(None, |acc, v| Some(acc.map_or(v, |cur| cur.max(v))))
+    });
+    let thermal_margin_c = match (tjmax_c, peak_cpu_c) {
+        (Some(tj), Some(peak)) => Some((tj - peak) as f32),
+        _ => None,
+    };
+
+    let margin_str = match thermal_margin_c {
+        Some(m) => format!("{m:+.1}C"),
+        None => "n/a".to_string(),
+    };
+    let summary_line = format!(
+        "ECC={} | NVMe={} | PCIe={} | PSU={} | ThermalMargin={margin_str}",
+        ecc.as_str(),
+        nvme.as_str(),
+        pcie_aer.as_str(),
+        psu.as_str(),
+    );
+
+    HardwareHealthSummary {
+        ecc,
+        nvme,
+        pcie_aer,
+        psu,
+        thermal_margin_c,
+        summary_line,
+    }
+}
+
 /// Compute a universal blackbox telemetry tail summary for any incident priority (P0-P4) or
 /// standalone ring inspection (`hwbox analyze --ring`).
 ///
@@ -1142,7 +1508,10 @@ pub fn compute_blackbox_tail_summary(
     }
 
     if !telemetry_frames.is_empty() {
-        let delta_window_ns = window_ns.min(WINDOW_3S_NS);
+        let slope_s = compute_adaptive_slope_window_s(&telemetry_frames);
+        summary.slope_window_s = Some(slope_s);
+        let slope_ns = u64::from(slope_s).saturating_mul(1_000_000_000);
+        let delta_window_ns = window_ns.min(slope_ns);
         let frames_delta = slice_tail_window(&telemetry_frames, delta_window_ns);
 
         let pkg_samples: Vec<u32> = frames_delta
@@ -1166,6 +1535,13 @@ pub fn compute_blackbox_tail_summary(
                     Some((f64::from(last_bp) - f64::from(first_bp)) / 100.0);
             }
         }
+
+        summary.load_waveform = Some(classify_load_waveform(
+            &telemetry_frames,
+            window_ns,
+            summary.delta_pkg_power_w,
+            summary.delta_cpu_busy_pct,
+        ));
     }
 
     if summary.pkg_power_w.is_none() {
@@ -1330,10 +1706,14 @@ fn compute_silent_reset_summary(
             }
         }
 
-        // Last 3-second window deltas: last - first among frames with valid presence bits.
-        let frames_3s = slice_tail_window(&telemetry_frames, WINDOW_3S_NS);
+        // Adaptive slope window deltas (clamped 3..=10s): last - first among frames with valid presence bits.
+        let slope_s = compute_adaptive_slope_window_s(&telemetry_frames);
+        let slope_ns = u64::from(slope_s)
+            .saturating_mul(1_000_000_000)
+            .min(WINDOW_10S_NS);
+        let frames_slope = slice_tail_window(&telemetry_frames, slope_ns);
 
-        let pkg_samples: Vec<u32> = frames_3s
+        let pkg_samples: Vec<u32> = frames_slope
             .iter()
             .filter_map(|f| f.pkg_power_mw_opt())
             .collect();
@@ -1344,7 +1724,7 @@ fn compute_silent_reset_summary(
             }
         }
 
-        let busy_samples: Vec<u16> = frames_3s
+        let busy_samples: Vec<u16> = frames_slope
             .iter()
             .filter_map(|f| f.cpu_busy_bp_opt())
             .collect();
@@ -3224,5 +3604,303 @@ mod tests {
             .expect("runtime fault tail summary");
         assert_eq!(tail_rt.boot_id_hash, boot_id_hash("boot-curr"));
         assert_eq!(tail_rt.pkg_power_w, Some(85.0));
+    }
+
+    #[test]
+    fn v040_software_fault_beats_remote_bmc_reset_and_sysrq_is_p0_and_oom_never_overrides() {
+        let bmc_reset = FaultEvent::new(
+            "ipmi-restart-cause",
+            Subsystem::BmcIpmi,
+            Severity::Info,
+            "IPMI_RESTART_CHASSIS_CONTROL",
+            "Restart caused by IPMI chassis control",
+        );
+        let sw_lockup = FaultEvent::new(
+            "swfault-1",
+            Subsystem::KernelCrash,
+            Severity::Fatal,
+            CODE_KERNEL_SOFTWARE_FAULT,
+            "Kernel software fault (hard_lockup [module=net_drv])",
+        );
+
+        // 1. P3 KernelSoftwareFault beats remote_bmc_reset and annotates recovered_via!
+        let out_sw = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[bmc_reset.clone(), sw_lockup.clone()],
+            blackbox_frames: &[],
+            prev_boot_id: Some("boot-1"),
+            current_boot_id: "boot-2",
+            boot_changed: true,
+        });
+        assert_eq!(out_sw.verdict.priority, VerdictPriority::P3);
+        assert_eq!(out_sw.verdict.category, RebootCategory::KernelSoftwareFault);
+        assert_eq!(
+            out_sw.verdict.recovered_via.as_deref(),
+            Some("remote_bmc_reset")
+        );
+        assert!(out_sw
+            .verdict
+            .summary
+            .ends_with(" (recovered via remote_bmc_reset)"));
+        assert!(out_sw
+            .verdict
+            .secondary_evidence_ids
+            .contains(&"ipmi-restart-cause".to_string()));
+
+        // 2. When both KERNEL_PANIC and KERNEL_SOFTWARE_FAULT exist, P3 prefers KernelPanic.
+        let panic_ev = FaultEvent::new(
+            "pstore-panic-1",
+            Subsystem::KernelCrash,
+            Severity::Fatal,
+            "KERNEL_PANIC",
+            "Kernel panic - not syncing",
+        );
+        let out_panic = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[sw_lockup, panic_ev, bmc_reset],
+            blackbox_frames: &[],
+            prev_boot_id: Some("boot-1"),
+            current_boot_id: "boot-2",
+            boot_changed: true,
+        });
+        assert_eq!(out_panic.verdict.priority, VerdictPriority::P3);
+        assert_eq!(out_panic.verdict.category, RebootCategory::KernelPanic);
+        assert_eq!(
+            out_panic.verdict.recovered_via.as_deref(),
+            Some("remote_bmc_reset")
+        );
+
+        // 3. OS_SYSRQ_RESET enters P0 GracefulShutdown.
+        let sysrq = FaultEvent::new(
+            "swfault-sysrq",
+            Subsystem::OsShutdown,
+            Severity::Info,
+            CODE_OS_SYSRQ_RESET,
+            "OS SysRq reset requested",
+        );
+        let out_sysrq = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[sysrq],
+            blackbox_frames: &[],
+            prev_boot_id: Some("boot-1"),
+            current_boot_id: "boot-2",
+            boot_changed: true,
+        });
+        assert_eq!(out_sysrq.verdict.priority, VerdictPriority::P0);
+        assert_eq!(out_sysrq.verdict.category, RebootCategory::GracefulShutdown);
+
+        // 4. OS_OOM_KILLER stays Warning secondary evidence and never overrides P4 or P2.
+        let oom = FaultEvent::new(
+            "swfault-oom",
+            Subsystem::KernelCrash,
+            Severity::Warning,
+            CODE_OS_OOM_KILLER,
+            "Kernel OOM killer invoked",
+        );
+        let out_oom = classify_incident(&ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[oom],
+            blackbox_frames: &[],
+            prev_boot_id: Some("boot-1"),
+            current_boot_id: "boot-2",
+            boot_changed: true,
+        });
+        assert_eq!(out_oom.verdict.priority, VerdictPriority::P4);
+        assert_eq!(out_oom.verdict.category, RebootCategory::SilentHardReset);
+        assert!(out_oom
+            .verdict
+            .secondary_evidence_ids
+            .contains(&"swfault-oom".to_string()));
+    }
+
+    #[test]
+    fn v040_adaptive_slope_window_handles_slow_provider_cadence() {
+        // 3.5-second provider cadence (e.g. slow exec-json) -> slope window adapts to 7s and captures delta!
+        let mut frames = Vec::new();
+        for i in 0..4u64 {
+            let t_ns = (100_000 + i * 3_500) * 1_000_000;
+            let wall_ns = (1_700_000_000_000i64 + (i as i64) * 3_500) * 1_000_000;
+            let mut f = IngestFrameV1::new_telemetry(i + 1, "boot-slow", t_ns, wall_ns);
+            f.set_pkg_power_mw(Some(200_000 + (i as u32) * 50_000));
+            f.set_cpu_busy_bp(Some(9_500));
+            frames.push(f);
+        }
+        let refs: Vec<&IngestFrameV1> = frames.iter().collect();
+        assert_eq!(compute_adaptive_slope_window_s(&refs), 7);
+
+        let tail = compute_blackbox_tail_summary(&[], &refs, 10).expect("tail");
+        assert_eq!(tail.slope_window_s, Some(7));
+        assert_eq!(tail.delta_pkg_power_w, Some(100.0)); // frames at t+3.5s, t+7.0s, t+10.5s -> 350 - 250 = 100
+        assert_eq!(tail.load_waveform, Some(LoadWaveform::SteadyHighLoad));
+
+        // 1s cadence -> 3s; 8s cadence -> clamped to 10s
+        let f_1s = [make_frame(1, "b", 10), make_frame(2, "b", 11)];
+        let r_1s: Vec<&IngestFrameV1> = f_1s.iter().collect();
+        assert_eq!(compute_adaptive_slope_window_s(&r_1s), 3);
+
+        let f_8s = [make_frame(1, "b", 10), make_frame(2, "b", 18)];
+        let r_8s: Vec<&IngestFrameV1> = f_8s.iter().collect();
+        assert_eq!(compute_adaptive_slope_window_s(&r_8s), 10);
+    }
+
+    #[test]
+    fn v040_load_waveform_priority_and_states() {
+        // 1. ThermalSaturation beats TransientLoadDrop
+        let mut t1 = make_frame(1, "b", 10);
+        t1.set_cpu_busy_bp(Some(9_800));
+        t1.set_cpu_temp_max_mc(Some(99_200));
+        t1.set_tjmax_mc(Some(100_000));
+        let mut t2 = make_frame(2, "b", 11);
+        t2.set_cpu_busy_bp(Some(2_000));
+        assert_eq!(
+            classify_load_waveform(&[&t1, &t2], WINDOW_10S_NS, Some(-150.0), Some(-78.0)),
+            LoadWaveform::ThermalSaturation
+        );
+
+        // 2. TransientLoadDrop via prior peak -> last drop >= 80W
+        let mut d1 = make_frame(1, "b", 10);
+        d1.set_pkg_power_mw(Some(350_000));
+        d1.set_cpu_busy_bp(Some(9_600));
+        let mut d2 = make_frame(2, "b", 11);
+        d2.set_pkg_power_mw(Some(220_000));
+        d2.set_cpu_busy_bp(Some(9_200));
+        assert_eq!(
+            classify_load_waveform(&[&d1, &d2], WINDOW_10S_NS, None, None),
+            LoadWaveform::TransientLoadDrop
+        );
+
+        // 3. SteadyHighLoad
+        let mut h1 = make_frame(1, "b", 10);
+        h1.set_cpu_busy_bp(Some(9_200));
+        let mut h2 = make_frame(2, "b", 11);
+        h2.set_cpu_busy_bp(Some(9_400));
+        assert_eq!(
+            classify_load_waveform(&[&h1, &h2], WINDOW_10S_NS, Some(5.0), Some(2.0)),
+            LoadWaveform::SteadyHighLoad
+        );
+
+        // 4. LowLoad
+        let mut l1 = make_frame(1, "b", 10);
+        l1.set_cpu_busy_bp(Some(500));
+        let mut l2 = make_frame(2, "b", 11);
+        l2.set_cpu_busy_bp(Some(1_200));
+        assert_eq!(
+            classify_load_waveform(&[&l1, &l2], WINDOW_10S_NS, Some(0.0), Some(7.0)),
+            LoadWaveform::LowLoad
+        );
+
+        // 5. Normal
+        let mut n1 = make_frame(1, "b", 10);
+        n1.set_cpu_busy_bp(Some(4_500));
+        let mut n2 = make_frame(2, "b", 11);
+        n2.set_cpu_busy_bp(Some(5_000));
+        assert_eq!(
+            classify_load_waveform(&[&n1, &n2], WINDOW_10S_NS, Some(10.0), Some(5.0)),
+            LoadWaveform::Normal
+        );
+    }
+
+    #[test]
+    fn v040_hardware_health_exclusion_checklist_and_hest_firmware_first() {
+        let mut f1 = make_frame(1, "boot-prev", 98);
+        f1.set_cpu_temp_max_mc(Some(74_000));
+        f1.set_tjmax_mc(Some(100_000));
+        f1.set_psu_input_mw(Some(520_000));
+        f1.set_throttle_flags(Some(0));
+
+        let tail = compute_blackbox_tail_summary(&[], &[&f1], 10).expect("tail");
+        let collectors = vec![
+            CollectorStatus {
+                name: "edac".to_string(),
+                status: CollectorState::Ok,
+                detail: None,
+            },
+            CollectorStatus {
+                name: "nvme".to_string(),
+                status: CollectorState::Ok,
+                detail: None,
+            },
+            CollectorStatus {
+                name: "pcie_aer".to_string(),
+                status: CollectorState::Ok,
+                detail: None,
+            },
+        ];
+
+        let health = build_hardware_health(&HardwareHealthInput {
+            events: &[],
+            mca_faults: &[],
+            collectors_status: &collectors,
+            blackbox_frames: &[f1],
+            blackbox_tail: Some(&tail),
+            has_acpi_hest: true,
+            psu_redundancy_ok_reported: Some(true),
+        });
+        assert_eq!(health.ecc, HealthState::Clean);
+        assert_eq!(health.nvme, HealthState::Clean);
+        assert_eq!(health.pcie_aer, HealthState::FirmwareFirst);
+        assert_eq!(health.psu, HealthState::Redundant);
+        assert_eq!(health.thermal_margin_c, Some(26.0));
+        assert_eq!(
+            health.summary_line,
+            "ECC=clean | NVMe=clean | PCIe=firmware_first | PSU=redundant | ThermalMargin=+26.0C"
+        );
+
+        // Errors, Degraded PSU, and Unavailable/Unknown states with no thermal margin
+        let evs = vec![
+            FaultEvent::new(
+                "edac-ue-1",
+                Subsystem::MemoryEdac,
+                Severity::Fatal,
+                "EDAC_MEM_UE",
+                "EDAC UE on DIMM_A1",
+            ),
+            FaultEvent::new(
+                "nvme-err-1",
+                Subsystem::StorageNvme,
+                Severity::Error,
+                "NVME_MEDIA_ERRORS",
+                "NVMe media error",
+            ),
+            FaultEvent::new(
+                "pcie-fat-1",
+                Subsystem::PcieAer,
+                Severity::Fatal,
+                "PCIE_AER_FATAL",
+                "PCIe AER fatal",
+            ),
+            FaultEvent::new(
+                "psu-fail-1",
+                Subsystem::BmcIpmi,
+                Severity::Fatal,
+                "IPMI_SEL_OEM_PSU_FAIL",
+                "PSU failure",
+            ),
+        ];
+        let err_health = build_hardware_health(&HardwareHealthInput {
+            events: &evs,
+            mca_faults: &[],
+            collectors_status: &[],
+            blackbox_frames: &[],
+            blackbox_tail: None,
+            has_acpi_hest: false,
+            psu_redundancy_ok_reported: None,
+        });
+        assert_eq!(err_health.ecc, HealthState::Errors);
+        assert_eq!(err_health.nvme, HealthState::Errors);
+        assert_eq!(err_health.pcie_aer, HealthState::Errors);
+        assert_eq!(err_health.psu, HealthState::Degraded);
+        assert_eq!(err_health.thermal_margin_c, None);
+        assert_eq!(
+            err_health.summary_line,
+            "ECC=errors | NVMe=errors | PCIe=errors | PSU=degraded | ThermalMargin=n/a"
+        );
+
+        // Unavailable / Unknown when no collectors or events present
+        let empty_health = build_hardware_health(&HardwareHealthInput::default());
+        assert_eq!(empty_health.ecc, HealthState::Unavailable);
+        assert_eq!(empty_health.nvme, HealthState::Unavailable);
+        assert_eq!(empty_health.pcie_aer, HealthState::Unavailable);
+        assert_eq!(empty_health.psu, HealthState::Unknown);
     }
 }

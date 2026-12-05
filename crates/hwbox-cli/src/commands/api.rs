@@ -297,6 +297,13 @@ pub(crate) fn handle_status_with_clock(
         }
     };
     let latest_incident_id = incidents.first().cloned();
+    let latest_attribution: Option<String> = latest_incident_id.as_deref().and_then(|id| {
+        store
+            .try_load_incident(id)
+            .ok()
+            .flatten()
+            .and_then(|report| report.attribution.map(|a| a.primary.as_str().to_string()))
+    });
     let ring_path = store.state_dir().join("blackbox.ring");
     let ring_exists = ring_path.is_file();
 
@@ -319,25 +326,27 @@ pub(crate) fn handle_status_with_clock(
     let active_provider_kind: Option<&str> = tail.map(|f| provider_kind_name(f.provider_kind));
     let provider_state: Option<&str> = tail.map(|f| provider_state_name(f.provider_state));
 
-    (
-        ApiEnvelope::ok(
-            "status",
-            request_id,
-            ApiMode::Ro,
-            json!({
-                "state_dir": store.state_dir().to_string_lossy().to_string(),
-                "incident_count": incidents.len(),
-                "latest_incident_id": latest_incident_id,
-                "ring_exists": ring_exists,
-                "ring_valid_frames": ring_valid_frames,
-                "last_seq": last_seq,
-                "last_frame_age_s": last_frame_age_s,
-                "active_provider_kind": active_provider_kind,
-                "provider_state": provider_state,
-            }),
-        ),
-        0,
-    )
+    let mut data = json!({
+        "state_dir": store.state_dir().to_string_lossy().to_string(),
+        "incident_count": incidents.len(),
+        "latest_incident_id": latest_incident_id,
+        "ring_exists": ring_exists,
+        "ring_valid_frames": ring_valid_frames,
+        "last_seq": last_seq,
+        "last_frame_age_s": last_frame_age_s,
+        "active_provider_kind": active_provider_kind,
+        "provider_state": provider_state,
+    });
+    if let Some(attr) = latest_attribution {
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert(
+                "latest_attribution".to_string(),
+                serde_json::Value::String(attr),
+            );
+        }
+    }
+
+    (ApiEnvelope::ok("status", request_id, ApiMode::Ro, data), 0)
 }
 
 fn handle_latest(store: &IncidentStore, request_id: Option<String>) -> (ApiEnvelope, i32) {
@@ -859,6 +868,12 @@ mod tests {
             timeline: Vec::new(),
             events: Vec::new(),
             collectors_status: Vec::new(),
+            attribution: None,
+            software_faults: Vec::new(),
+            mca_faults: Vec::new(),
+            oc_posture: None,
+            hardware_health: None,
+            history_pattern: None,
         };
         store.save_incident(&report, &[]).expect("save report");
 
@@ -1058,5 +1073,106 @@ mod tests {
         assert_eq!(dd["active_provider_kind"], "native");
         assert_eq!(dd["provider_state"], "fallback");
         let _ = fs::remove_dir_all(&dir_nowall);
+    }
+
+    #[test]
+    fn status_includes_latest_attribution_when_present_and_omits_when_absent() {
+        use hwbox_os::MockClock;
+        use hwbox_proto::report::{AttributionAssessment, AttributionClass, AttributionScores};
+
+        let dir = temp_dir("status-attr");
+        let store = IncidentStore::new(dir.clone(), 50);
+        let clock = MockClock::from_secs(1_796_472_000, 100);
+
+        // 1. Empty state dir -> latest_attribution key MUST be omitted
+        let (env_empty, code_empty) = handle_status_with_clock(&store, &clock, None);
+        assert_eq!(code_empty, 0);
+        let d_empty = env_empty.data.as_ref().unwrap().as_object().unwrap();
+        assert!(!d_empty.contains_key("latest_attribution"));
+
+        // 2. Legacy v0.3.x report with attribution: None -> latest_attribution key MUST be omitted
+        let id_old = store.allocate_incident_id(1_796_471_000, "1111aaaa");
+        let report_old = IncidentReport {
+            schema_version: REPORT_SCHEMA_VERSION,
+            incident_id: id_old,
+            kind: IncidentKind::BootCollect,
+            created_at_s: 1_796_471_000,
+            boot_id: "1111aaaa".to_string(),
+            prev_boot_id: None,
+            host: HostSummary {
+                hostname: "node-sim-01".to_string(),
+                kernel: "6.8.0-sim".to_string(),
+                arch: "x86_64".to_string(),
+                lockdown: "none".to_string(),
+                secure_boot: None,
+            },
+            verdict: Verdict {
+                priority: VerdictPriority::P4,
+                category: RebootCategory::SilentHardReset,
+                confidence: Confidence::Low,
+                summary: "legacy report without attribution".to_string(),
+                primary_evidence_ids: Vec::new(),
+                secondary_evidence_ids: Vec::new(),
+                conflicts: Vec::new(),
+                recovered_via: None,
+            },
+            bmc_clock: BmcClockInfo::default(),
+            silent_reset_summary: None,
+            blackbox_tail_summary: None,
+            same_boot_force: false,
+            boot_continuity: None,
+            raw_snapshots: Vec::new(),
+            baseline_snapshot: None,
+            correlations: Vec::new(),
+            timeline: Vec::new(),
+            events: Vec::new(),
+            collectors_status: Vec::new(),
+            attribution: None,
+            software_faults: Vec::new(),
+            mca_faults: Vec::new(),
+            oc_posture: None,
+            hardware_health: None,
+            history_pattern: None,
+        };
+        store.save_incident(&report_old, &[]).expect("save old");
+
+        let (env_old, code_old) = handle_status_with_clock(&store, &clock, None);
+        assert_eq!(code_old, 0);
+        let d_old = env_old.data.as_ref().unwrap().as_object().unwrap();
+        assert!(
+            !d_old.contains_key("latest_attribution"),
+            "v0.3.x incident without attribution must omit latest_attribution key"
+        );
+
+        // 3. Newer v0.4.0 report with attribution: Some(...) -> latest_attribution present
+        let id_new = store.allocate_incident_id(1_796_472_000, "2222bbbb");
+        let mut report_new = report_old;
+        report_new.incident_id = id_new;
+        report_new.created_at_s = 1_796_472_000;
+        report_new.boot_id = "2222bbbb".to_string();
+        report_new.attribution = Some(AttributionAssessment {
+            primary: AttributionClass::SoftwareKernel,
+            confidence: Confidence::High,
+            scores: AttributionScores {
+                software_kernel: 70,
+                hardware_oc_suspected: 0,
+                hardware_stock_defect: 0,
+                external_ops: 0,
+            },
+            evidence: Vec::new(),
+            summary: "Kernel soft lockup without hardware faults".to_string(),
+        });
+        store.save_incident(&report_new, &[]).expect("save new");
+
+        let (env_new, code_new) = handle_status_with_clock(&store, &clock, Some("req-v040".into()));
+        assert_eq!(code_new, 0);
+        assert!(env_new.ok);
+        let line = env_new.to_single_line_json();
+        assert!(!line.contains('\n'));
+        let d_new = env_new.data.as_ref().unwrap();
+        assert_eq!(d_new["latest_attribution"], "software_kernel");
+        assert!(!dir.join("blackbox.ring").exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -39,10 +39,10 @@ This document describes the internal architecture, memory-safety boundary, read-
 
 | Crate | `unsafe` Policy | Core Responsibilities |
 | --- | --- | --- |
-| `hwbox-proto` | `#![forbid(unsafe_code)]` | 256-byte `IngestFrameV1` encode/decode, `FaultEvent` (`event-v1`), `IncidentReport` (`report-v1`, incl. `BlackboxTailSummary`, `BootContinuity`, `RawSnapshotEntry`), `ApiEnvelope` (`hwbox-api-v1`), control-character sanitization (`\u{FFFD}`), pure-Rust FNV-1a 64-bit & FIPS 180-4 SHA-256. |
-| `hwbox-decode` | `#![forbid(unsafe_code)]` | Pure, deterministic binary/text decoders (SMBIOS DMI, IPMI & dual-clock SEL, ACPI BERT/CPER, pstore/zlib, wtmp & boot continuity, EDAC, PCIe AER, NVMe, watchdog, kmsg/journald, chipset reset, turbostat), cross-subsystem correlation (`timeline`), and P0–P4 classifier (`classifier`). |
-| `hwbox-os` | Isolated minimal `unsafe` | Trait-abstracted `Clock`, `SysfsAccess`, `IpmiTransport`, `NvmeTransport`; Linux `ioctl` wrappers (`ipmi_ioctl`, `nvme_ioctl`), non-blocking `/dev/kmsg` (safe `O_NONBLOCK \| O_CLOEXEC` boot0 head read), atomic file persistence, drop-in executable security verification, Lockdown-aware chipset reset probe, signal handling. |
-| `hwbox-cli` | `#![forbid(unsafe_code)]` | Config & `providers.d/*.toml` loader, fixed-size `blackbox.ring`, non-blocking UDP mirror & `receiver`, 5-level `TelemetryManager`, FIFO `IncidentStore` + bounded raw snapshots, and all 9 CLI subcommands (including `triage` and self-contained zero-PSK `bundle`). |
+| `hwbox-proto` | `#![forbid(unsafe_code)]` | 256-byte `IngestFrameV1` encode/decode (frozen ABI), `FaultEvent` (`event-v1`), `IncidentReport` (`report-v1`, incl. `BlackboxTailSummary`, `BootContinuity`, `RawSnapshotEntry`, `AttributionAssessment`, `SoftwareFaultRecord`, `McaFaultRecord`, `OcPosture`, `HardwareHealthSummary`, `HistoryPattern`), `ApiEnvelope` (`hwbox-api-v1`), control-character sanitization (`\u{FFFD}`), pure-Rust FNV-1a 64-bit & FIPS 180-4 SHA-256. |
+| `hwbox-decode` | `#![forbid(unsafe_code)]` | Pure, deterministic binary/text decoders (SMBIOS DMI Type 4/17/38, IPMI & dual-clock SEL, ACPI BERT/CPER, pstore/zlib, wtmp & boot continuity, EDAC, PCIe AER, NVMe, watchdog, kmsg/journald, chipset reset, turbostat, kernel software faults, 5-domain MCA, OC posture), cross-subsystem correlation (`timeline`), P0–P4 classifier with adaptive slope window & load waveforms (`classifier`), and 4-way fault attribution engine (`attribution`). |
+| `hwbox-os` | Isolated minimal `unsafe` | Trait-abstracted `Clock`, `SysfsAccess`, `IpmiTransport`, `NvmeTransport`; Linux `ioctl` wrappers (`ipmi_ioctl`, `nvme_ioctl`), non-blocking `/dev/kmsg` (safe `O_NONBLOCK \| O_CLOEXEC` boot0 head read), bounded `<= 64 KiB` `/var/log/mcelog` tail reader and RAPL/cpufreq baseline probe (pure Safe Rust), atomic file persistence, drop-in executable security verification, Lockdown-aware chipset reset probe, signal handling. |
+| `hwbox-cli` | `#![forbid(unsafe_code)]` | Config & `providers.d/*.toml` loader, fixed-size `blackbox.ring`, cross-boot `provider_oc_baseline.json` sidecar (`oc_baseline`), bounded cross-boot history scanner (`history`), non-blocking UDP mirror & `receiver`, interruptible 5-level `TelemetryManager`, FIFO `IncidentStore` + bounded raw snapshots, and all 9 CLI subcommands (including `triage` and self-contained zero-PSK `bundle`). |
 
 ---
 
@@ -246,7 +246,33 @@ A misbehaving overclock, unstable memory training loop, or faulty PSU can trigge
 
 ---
 
-## 8. Cross-Distro Packaging & 8-Distro Container Smoke Matrix (v0.3.0+)
+## 8. Four-Way Fault Attribution Engine, Adaptive Slope & Cross-Boot Signals (v0.4.0+)
+
+Beyond determining *what* rebooted a server (`P0`–`P4` `Verdict`), `v0.4.0` introduces a deterministic **4-way fault attribution engine** (`software_kernel` vs `hardware_oc_suspected` vs `hardware_stock_defect` vs `external_ops`, plus `indeterminate`) built from six orthogonal evidence modules without adding any external dependencies or `unsafe` blocks:
+
+1. **Kernel Software Fault Parser & `P3 kernel_software_fault` (`software_fault.rs`, `classifier.rs`)**:
+   - Pure-Rust line-level state machine scanning previous-boot kernel error logs, `journald`, salvaged `pstore`, and `kdump` (`vmcore-dmesg.txt`) for 7 software fault kinds (`soft_lockup`, `hard_lockup`, `rcu_stall`, `hung_task`, `kernel_oops_bug`, `oom_killer`, `sysrq_reset`; deduplicated, max `16` records), with a 25-line lookahead extracting `RIP:` symbols and culprit kernel modules (`Modules linked in:` fallback).
+   - Fatal lockups/stalls/hung tasks classify as **`P3 kernel_software_fault`** (alongside `P3 kernel_panic`), overriding `P0 remote_bmc_reset` when an operator reset a software-locked host (`verdict.recovered_via = "remote_bmc_reset"`), while confirmed P1/P2 hardware faults still take precedence. `sysrq_reset` routes to `P0 graceful_shutdown`; `oom_killer` emits `Warning` only and never overrides hardware verdicts.
+2. **5-Domain MCA Fault Classification (`mca.rs`, `pstore_kdump::read_mcelog_tail`)**:
+   - Classifies MCE/MCA records extracted from kernel logs, bounded `<= 64 KiB` non-symlink `/var/log/mcelog` tails, and UEFI CPER events into 5 architectural domains: `memory_channel`, `pcie_io_peripheral`, `power_thermal`, `core_cache_interconnect`, and `unknown` (deduplicated, max `32` records).
+3. **OC / Undervolt Posture & Cross-Boot `provider_oc_baseline.json` Sidecar (`oc_posture.rs`, `oc_baseline.rs`, `smbios.rs`)**:
+   - Combines SMBIOS Type 4 processor speeds, Type 17 rated vs configured DIMM speeds (including SMBIOS 3.2+ extended speed words at offsets `0x54`/`0x58`), RAPL `PL1`/`PL2`/`spec_tdp_w` baselines, blackbox peak power/frequency, and optional drop-in `exec-json` OC metadata (`oc_active`, `vcore_offset_mv`, `co_profile`, `bclk_mhz`, `fclk_mhz`, `ppt_limit_w`).
+   - **Frozen 256B ABI**: Cross-boot drop-in OC metadata is persisted atomically in `<state_dir>/provider_oc_baseline.json` (`<= 16 KiB`, max `4` boots keyed by 16-hex `boot_id_hash`, `0644` on Unix, rejecting symlinks) rather than changing `IngestFrameV1`.
+   - **Zero Turbo/PBO False Positives**: Normal boost clocks (`peak_observed_freq_mhz > base_freq_mhz`) NEVER trigger `overclocked` on their own.
+4. **Adaptive Slope Window, Load Waveforms & Clean `SIGTERM` Stop (`classifier.rs`, `dropin_exec.rs`, `telemetry/mod.rs`, `watch.rs`)**:
+   - **Adaptive Slope Window (`slope_window_s`)**: Computes `clamp(ceil(2 * median_interval_ms / 1000), 3, 10)` seconds from non-marker telemetry frames so slower `exec-json` providers (`1.5–4 s` cadence) still yield valid `delta_pkg_power_w` / `delta_cpu_busy_pct` slopes instead of `null`.
+   - **Load Waveform Fingerprinting (`load_waveform`)**: Classifies the pre-crash blackbox tail deterministically in priority order: `thermal_saturation` (`cpu_temp >= tjmax - 1.0°C` or `PROCHOT`/`THERMAL` flag) -> `transient_load_drop` (`delta_cpu_busy <= -30%` or `delta_pkg_power <= -80 W`) -> `steady_high_load` (mean `cpu_busy >= 90%`) -> `low_load` (max `cpu_busy < 20%`) -> `normal`.
+   - **Interruptible `SIGTERM` Clean Stop**: `execute_dropin_interruptible` and `sample_into_frame_interruptible` abort immediately when shutdown is signaled, preventing `hwbox watch` from falling through to a spurious `native`/`fallback` frame before writing `MARKER_SERVICE_STOP` (or `MARKER_SHUTDOWN_SIGNAL` during genuine host shutdown).
+5. **Hardware Health Exclusion Checklist (`HardwareHealthSummary`) & Bounded Cross-Boot History Pattern (`history.rs`)**:
+   - Summarizes peripheral health (`ecc`, `nvme`, `pcie_aer`, `psu`, `thermal_margin_c`) so clean peripherals differentiate core/OC instability from localized physical defects.
+   - `scan_history_pattern` inspects at most `10` stored incidents (`<= 256 KiB` regular non-symlink `report.json`, zero writes), deduplicating by crash boot key so same-boot `--force` re-collections never inflate counts, and identifies `pinned_hardware_target` (same DIMM/BDF/NVMe/core recurring `>= 2` times), `random_core_or_mixed_oc_pattern`, and `recurring_software_module`.
+6. **Deterministic Integer Attribution Scoring (`attribution.rs`)**:
+   - Evaluates additive/subtractive evidence weights across the 4 attribution classes, clamps each class score to `>= 0`, and selects `primary = top_class` only when **`top_score >= 40 && (top_score - second_score) >= 15`** (otherwise `indeterminate` with `low` confidence).
+   - Confidence tiers for non-indeterminate attributions: **`high`** (`top >= 70 && margin >= 30`), **`medium`** (`top >= 50 && margin >= 20`), **`low`** (otherwise). Evidence entries are sorted by `|delta|` descending and surfaced in `report.json`, `hwbox triage`, `hwbox analyze`, `SUMMARY.txt`, and optional `latest_attribution` in `hwbox api status --api 1`.
+
+---
+
+## 9. Cross-Distro Packaging & 8-Distro Container Smoke Matrix (v0.3.0+)
 
 To guarantee that a single release builds and installs cleanly from CentOS 7.9 through Rocky Linux 10 and Debian 12 through Ubuntu 26.04 without glibc or compressor incompatibilities:
 

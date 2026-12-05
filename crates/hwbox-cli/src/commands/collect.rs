@@ -4,11 +4,15 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use hwbox_decode::attribution::{assess_attribution, AttributionInput};
 use hwbox_decode::chipset_reset::{
     amd_chipset_reset_to_fault_events_with_raw, decode_amd_fch_s5_reset_status,
     decode_intel_gen_pmcon, intel_chipset_reset_to_fault_events,
 };
-use hwbox_decode::classifier::{classify_incident_with_journal_tail, ClassificationInput};
+use hwbox_decode::classifier::{
+    build_hardware_health, classify_incident_with_journal_tail, ClassificationInput,
+    HardwareHealthInput,
+};
 use hwbox_decode::cper::{
     cper_block_to_fault_events, parse_bert_table_header, parse_cper_status_block,
 };
@@ -20,16 +24,22 @@ use hwbox_decode::ipmi::{
     ipmi_to_fault_events_with_clock_check, walk_sel_chain, SelRecord,
 };
 use hwbox_decode::kmsg::{extract_last_journal_timestamp_s, parse_kernel_logs};
+use hwbox_decode::mca::{dedup_mca_faults, parse_mca_from_cper_events, parse_mca_from_text};
 use hwbox_decode::nvme::{
     evaluate_block_ioerr_snapshot, is_filtered_virtual_or_removable_block, nvme_to_fault_events,
     parse_block_ioerr_cnt, parse_nvme_error_log, parse_nvme_identify_elpe, parse_nvme_smart_log,
     BlockDeviceSample,
 };
+use hwbox_decode::oc_posture::{evaluate_oc_posture, OcPostureInput};
 use hwbox_decode::pcie_aer::{
     parse_aer_kv_text, PcieAerCounters, PcieAerMonitorState, PcieDeviceSample,
 };
-use hwbox_decode::pstore::{decode_pstore_file, pstore_to_fault_events};
-use hwbox_decode::smbios::{parse_smbios_dmi, SmbiosDimm};
+use hwbox_decode::pstore::{
+    decode_pstore_file, decompress_pstore_zlib, pstore_to_fault_events,
+    MAX_PSTORE_DECOMPRESSED_BYTES,
+};
+use hwbox_decode::smbios::{parse_smbios_dmi, summarize_dimm_speeds, SmbiosDimm, SmbiosTable};
+use hwbox_decode::software_fault::{parse_software_faults, software_faults_to_events};
 use hwbox_decode::timeline::{build_correlations, build_timeline};
 use hwbox_decode::watchdog::{parse_bootstatus_str, watchdog_to_fault_events};
 use hwbox_decode::wtmp::{
@@ -44,9 +54,9 @@ use hwbox_os::ipmi_ioctl::{LinuxIpmiDevice, IPMI_SESSION_DEADLINE_MS};
 use hwbox_os::kmsg_reader::read_boot_kmsg_head;
 use hwbox_os::nvme_ioctl::LinuxNvmeDevice;
 use hwbox_os::pstore_kdump::{
-    probe_block_devices, probe_hwmon_snapshot, probe_kdump_dir, probe_thermal_throttle,
-    probe_watchdog_bootstatus, read_current_boot_kernel_journal_head,
-    read_previous_journald_kernel_err, read_previous_journald_kernel_logs,
+    probe_block_devices, probe_host_power_freq_baseline, probe_hwmon_snapshot, probe_kdump_dir,
+    probe_thermal_throttle, probe_watchdog_bootstatus, read_current_boot_kernel_journal_head,
+    read_mcelog_tail, read_previous_journald_kernel_err, read_previous_journald_kernel_logs,
     read_previous_journald_last_line, read_previous_journald_logs,
     read_previous_journald_pid1_logs, read_previous_journald_tail, read_wtmp_bytes, salvage_pstore,
     truncate_utf8_bytes,
@@ -55,15 +65,20 @@ use hwbox_os::sysfs::{read_pcie_parent_max_link_width, RealSysfs};
 use hwbox_os::{Clock, IpmiTransport, NvmeTransport, ReadOnlyIpmiCmd, SysfsAccess, SystemClock};
 use hwbox_proto::api::sanitize_control_chars;
 use hwbox_proto::fault::{FaultEvent, Severity, Subsystem};
-use hwbox_proto::ingest::{boot_id_hash, IngestFrameV1};
+use hwbox_proto::ingest::{
+    boot_id_hash, IngestFrameV1, FRAME_TYPE_TELEMETRY, PRESENCE_PSU_INPUT, PRESENCE_THROTTLE,
+    THROTTLE_PSU_REDUNDANCY_LOST,
+};
 use hwbox_proto::report::{
     BmcClockInfo, CollectorState, CollectorStatus, HostSummary, IncidentKind, IncidentReport,
-    RawSnapshotEntry, REPORT_SCHEMA_VERSION,
+    RawSnapshotEntry, SoftwareFaultRecord, REPORT_SCHEMA_VERSION,
 };
 use serde_json::json;
 
 use crate::blackbox::ring::RingBuffer;
 use crate::config::HwboxConfig;
+use crate::history::scan_history_pattern;
+use crate::oc_baseline::lookup_boot_oc_metadata;
 use crate::store::IncidentStore;
 use crate::telemetry::TelemetryManager;
 
@@ -214,29 +229,30 @@ pub fn run_collect_with_options(
     let mut bmc_clock = BmcClockInfo::default();
     let mut max_sel_record_id: Option<u16> = None;
 
-    // 1. SMBIOS DMI (Type 17 DIMMs + Type 38 IPMI)
-    let dimms = collect_smbios(sysfs, &mut raw_files, &mut collectors_status);
+    // 1. SMBIOS DMI (Type 4 Processors + Type 17 DIMMs + Type 38 IPMI)
+    let smbios_table = collect_smbios(sysfs, &mut raw_files, &mut collectors_status);
+    let dimms = &smbios_table.dimms;
 
     // 2. ACPI BERT & data/BERT (NEVER reads raw physical memory)
     collect_acpi_bert(
         sysfs,
-        &dimms,
+        dimms,
         &mut events,
         &mut raw_files,
         &mut collectors_status,
     );
 
     // 3. pstore (ERST CPER + dmesg/console including *.enc.z)
-    collect_pstore(
+    let pstore_texts = collect_pstore(
         sysfs,
-        &dimms,
+        dimms,
         &mut events,
         &mut raw_files,
         &mut collectors_status,
     );
 
     // 4. kdump (/var/crash)
-    collect_kdump(sysfs, &mut events, &mut raw_files, &mut collectors_status);
+    let kdump_texts = collect_kdump(sysfs, &mut events, &mut raw_files, &mut collectors_status);
 
     // 5. wtmp
     let wtmp_summary = collect_wtmp(sysfs, &mut events, &mut collectors_status);
@@ -245,6 +261,37 @@ pub fn run_collect_with_options(
     let (journal_prev_lines, journal_prev_text, last_journal_ts_s) =
         collect_journald(sysfs, &mut events, &mut raw_files, &mut collectors_status);
 
+    // Acquire previous-boot kernel warning..emerg log once (reused for software/MCA parsing and snapshot #3).
+    let prev_boot_kernel_err_raw = if sysfs.is_custom_root() {
+        sysfs
+            .read_to_string("var/log/journal_prev_kernel_err.log")
+            .ok()
+    } else {
+        read_previous_journald_kernel_err(
+            SNAPSHOT_KERNEL_ERR_LINES,
+            SNAPSHOT_KERNEL_ERR_BYTES,
+            2_000,
+        )
+        .ok()
+    };
+
+    // 6b. Bounded /var/log/mcelog tail (<= 64 KiB, regular non-symlink file only)
+    let mcelog_tail = read_mcelog_tail(sysfs);
+    if let Some(ref text) = mcelog_tail {
+        raw_files.push(("mcelog_tail.log".to_string(), text.as_bytes().to_vec()));
+        collectors_status.push(CollectorStatus {
+            name: "mcelog".to_string(),
+            status: CollectorState::Ok,
+            detail: Some(format!("{} bytes read", text.len())),
+        });
+    } else {
+        collectors_status.push(CollectorStatus {
+            name: "mcelog".to_string(),
+            status: CollectorState::Unavailable,
+            detail: Some("var/log/mcelog unavailable or empty".to_string()),
+        });
+    }
+
     // 7. Watchdog bootstatus
     collect_watchdog(sysfs, &mut events, &mut collectors_status);
 
@@ -252,7 +299,7 @@ pub fn run_collect_with_options(
     collect_thermal_throttle(sysfs, &mut events, &mut collectors_status);
 
     // 9. EDAC (dimm* preferred, csrow* fallback)
-    collect_edac(sysfs, &dimms, &mut events, &mut collectors_status);
+    collect_edac(sysfs, dimms, &mut events, &mut collectors_status);
 
     // 10. PCIe AER
     collect_pcie_aer(sysfs, &mut events, &mut collectors_status);
@@ -340,7 +387,8 @@ pub fn run_collect_with_options(
 
     // 15. Optional drop-in baseline snapshot (read-only: never touch live watch ingest socket)
     let tm = TelemetryManager::new_readonly(cfg, clock.clone());
-    let (baseline_snapshot, baseline_errors) = tm.collect_baseline_snapshot_with_status();
+    let (baseline_snapshot, baseline_oc_meta, baseline_errors) =
+        tm.collect_baseline_snapshot_and_oc_meta_with_status();
     if baseline_snapshot.is_some() {
         collectors_status.push(CollectorStatus {
             name: "dropin_baseline".to_string(),
@@ -355,8 +403,38 @@ pub fn run_collect_with_options(
         });
     }
 
+    // 15b. Probe host CPU/RAPL baseline + parse software faults & MCA fault records BEFORE classification
+    let host_baseline = probe_host_power_freq_baseline(sysfs);
+    let mut text_sources: Vec<(&str, &str)> = Vec::new();
+    if let Some(ref kerr) = prev_boot_kernel_err_raw {
+        text_sources.push(("journal_kernel_err", kerr.as_str()));
+    }
+    if let Some(ref jprev) = journal_prev_text {
+        text_sources.push(("journald", jprev.as_str()));
+    }
+    for (src, txt) in &pstore_texts {
+        text_sources.push((src.as_str(), txt.as_str()));
+    }
+    for (src, txt) in &kdump_texts {
+        text_sources.push((src.as_str(), txt.as_str()));
+    }
+
+    let software_faults = merge_software_faults(&text_sources);
+    events.extend(software_faults_to_events(&software_faults));
+
+    let vendor_hint = host_baseline.cpu_vendor.as_deref();
+    let mut raw_mca_faults = Vec::new();
+    for &(src, txt) in &text_sources {
+        raw_mca_faults.extend(parse_mca_from_text(src, txt, vendor_hint));
+    }
+    if let Some(ref mce_txt) = mcelog_tail {
+        raw_mca_faults.extend(parse_mca_from_text("mcelog", mce_txt, vendor_hint));
+    }
+    raw_mca_faults.extend(parse_mca_from_cper_events(&events, vendor_hint));
+    let mca_faults = dedup_mca_faults(raw_mca_faults);
+
     // Correlate, build timeline, classify P0-P4
-    let correlations = build_correlations(&events, &dimms);
+    let correlations = build_correlations(&events, dimms);
     let timeline = build_timeline(&events);
     let mut class_out = classify_incident_with_journal_tail(
         &ClassificationInput {
@@ -382,6 +460,73 @@ pub fn run_collect_with_options(
             .conflicts
             .push("bmc_sel_dual_clock_detected".to_string());
     }
+
+    // 15c. Evaluate OC posture & hardware health exclusion checklist
+    let (mem_rated_mts, mem_configured_mts) = summarize_dimm_speeds(&smbios_table.dimms);
+    let base_freq_mhz = host_baseline.base_freq_mhz.or_else(|| {
+        smbios_table
+            .processors
+            .iter()
+            .filter_map(|p| p.current_speed_mhz)
+            .max()
+    });
+    let current_boot_hash = boot_id_hash(&boot_id);
+    let target_oc_boot_hash = class_out
+        .blackbox_tail_summary
+        .as_ref()
+        .filter(|b| b.boot_id_hash != 0)
+        .map(|b| b.boot_id_hash)
+        .or_else(|| effective_prev_boot_id.as_deref().map(boot_id_hash))
+        .unwrap_or(current_boot_hash);
+    let mut provider_meta = lookup_boot_oc_metadata(&cfg.state_dir, target_oc_boot_hash);
+    if provider_meta.is_none() && target_oc_boot_hash == current_boot_hash {
+        provider_meta = baseline_oc_meta;
+    }
+    let peak_observed_pkg_w = class_out
+        .silent_reset_summary
+        .as_ref()
+        .and_then(|s| s.peak_pkg_power_w)
+        .or_else(|| {
+            class_out
+                .blackbox_tail_summary
+                .as_ref()
+                .and_then(|b| b.pkg_power_w)
+        })
+        .map(|w| w as f32);
+    let peak_observed_freq_mhz = class_out
+        .silent_reset_summary
+        .as_ref()
+        .and_then(|s| s.peak_core_mhz)
+        .or_else(|| {
+            class_out
+                .blackbox_tail_summary
+                .as_ref()
+                .and_then(|b| b.core_freq_mhz)
+        });
+    let oc_posture = Some(evaluate_oc_posture(&OcPostureInput {
+        spec_tdp_w: host_baseline.spec_tdp_w,
+        pl1_w: host_baseline.pl1_w,
+        pl2_w: host_baseline.pl2_w,
+        peak_observed_pkg_w,
+        mem_rated_mts,
+        mem_configured_mts,
+        base_freq_mhz,
+        peak_observed_freq_mhz,
+        provider_meta,
+    }));
+
+    let has_acpi_hest = sysfs.exists("sys/firmware/acpi/tables/HEST");
+    let psu_redundancy_ok_reported =
+        detect_psu_redundancy_reported(&blackbox_frames, baseline_snapshot.is_some());
+    let hardware_health = Some(build_hardware_health(&HardwareHealthInput {
+        events: &events,
+        mca_faults: &mca_faults,
+        collectors_status: &collectors_status,
+        blackbox_frames: &blackbox_frames,
+        blackbox_tail: class_out.blackbox_tail_summary.as_ref(),
+        has_acpi_hest,
+        psu_redundancy_ok_reported,
+    }));
 
     // Boot continuity summary (wtmp + strictly anchored prev-boot blackbox/journal tail)
     let created_at_s = clock.now_realtime_s();
@@ -428,6 +573,7 @@ pub fn run_collect_with_options(
             sysfs,
             &blackbox_frames,
             journal_prev_text.as_deref(),
+            prev_boot_kernel_err_raw.as_deref(),
             boot0_probe.snapshot_text(),
             wtmp_summary.as_ref(),
             &mut raw_files,
@@ -436,7 +582,7 @@ pub fn run_collect_with_options(
 
     let incident_id = store.allocate_incident_id(created_at_s, &boot_id);
 
-    let report = IncidentReport {
+    let mut report = IncidentReport {
         schema_version: REPORT_SCHEMA_VERSION,
         incident_id,
         kind: IncidentKind::BootCollect,
@@ -456,7 +602,27 @@ pub fn run_collect_with_options(
         timeline,
         events,
         collectors_status,
+        attribution: None,
+        software_faults,
+        mca_faults,
+        oc_posture,
+        hardware_health,
+        history_pattern: None,
     };
+
+    let history_pattern = Some(scan_history_pattern(&cfg.state_dir, &report));
+    let attribution = Some(assess_attribution(&AttributionInput {
+        verdict: &report.verdict,
+        events: &report.events,
+        software_faults: &report.software_faults,
+        mca_faults: &report.mca_faults,
+        oc_posture: report.oc_posture.as_ref(),
+        hardware_health: report.hardware_health.as_ref(),
+        blackbox_tail: report.blackbox_tail_summary.as_ref(),
+        history_pattern: history_pattern.as_ref(),
+    }));
+    report.history_pattern = history_pattern;
+    report.attribution = attribution;
 
     let path = store.save_incident(&report, &raw_files)?;
     if boot_changed {
@@ -650,7 +816,7 @@ fn collect_smbios(
     sysfs: &dyn SysfsAccess,
     raw_files: &mut Vec<(String, Vec<u8>)>,
     status: &mut Vec<CollectorStatus>,
-) -> Vec<SmbiosDimm> {
+) -> SmbiosTable {
     match sysfs.read_bytes("sys/firmware/dmi/tables/DMI") {
         Ok(bytes) => {
             raw_files.push(("smbios_dmi.bin".to_string(), bytes.clone()));
@@ -660,12 +826,13 @@ fn collect_smbios(
                         name: "smbios".to_string(),
                         status: CollectorState::Ok,
                         detail: Some(format!(
-                            "{} DIMMs, {} IPMI entries",
+                            "{} DIMMs, {} processors, {} IPMI entries",
                             table.dimms.len(),
+                            table.processors.len(),
                             table.ipmi_devices.len()
                         )),
                     });
-                    table.dimms
+                    table
                 }
                 Err(e) => {
                     status.push(CollectorStatus {
@@ -673,7 +840,7 @@ fn collect_smbios(
                         status: CollectorState::Degraded,
                         detail: Some(format!("DMI parse failed: {e}")),
                     });
-                    Vec::new()
+                    SmbiosTable::default()
                 }
             }
         }
@@ -683,7 +850,7 @@ fn collect_smbios(
                 status: CollectorState::Unavailable,
                 detail: Some("sys/firmware/dmi/tables/DMI not readable".to_string()),
             });
-            Vec::new()
+            SmbiosTable::default()
         }
     }
 }
@@ -776,7 +943,8 @@ fn collect_pstore(
     events: &mut Vec<FaultEvent>,
     raw_files: &mut Vec<(String, Vec<u8>)>,
     status: &mut Vec<CollectorStatus>,
-) {
+) -> Vec<(String, String)> {
+    let mut texts = Vec::new();
     match salvage_pstore(sysfs, None) {
         Ok(files) => {
             let mut decoded_events = 0usize;
@@ -797,6 +965,21 @@ fn collect_pstore(
                         Err(_) => parse_errors += 1,
                     }
                 } else {
+                    let decompressed =
+                        if f.filename.ends_with(".enc.z") || f.filename.ends_with(".z") {
+                            decompress_pstore_zlib(&f.bytes).ok()
+                        } else if f.bytes.len() <= MAX_PSTORE_DECOMPRESSED_BYTES {
+                            Some(f.bytes.clone())
+                        } else {
+                            None
+                        };
+                    if let Some(raw_bytes) = decompressed {
+                        let text = String::from_utf8_lossy(&raw_bytes).into_owned();
+                        if !text.trim().is_empty() {
+                            texts.push((format!("pstore:{}", f.filename), text));
+                        }
+                    }
+
                     match decode_pstore_file(&f.filename, &f.bytes) {
                         Ok(decoded) => {
                             let evs = pstore_to_fault_events(&decoded);
@@ -831,6 +1014,7 @@ fn collect_pstore(
             });
         }
     }
+    texts
 }
 
 fn collect_kdump(
@@ -838,7 +1022,8 @@ fn collect_kdump(
     events: &mut Vec<FaultEvent>,
     raw_files: &mut Vec<(String, Vec<u8>)>,
     status: &mut Vec<CollectorStatus>,
-) {
+) -> Vec<(String, String)> {
+    let mut texts = Vec::new();
     let entries = probe_kdump_dir(sysfs);
     if entries.is_empty() {
         status.push(CollectorStatus {
@@ -850,7 +1035,7 @@ fn collect_kdump(
             },
             detail: Some("0 crash dumps".to_string()),
         });
-        return;
+        return texts;
     }
 
     for (idx, entry) in entries.iter().enumerate() {
@@ -858,6 +1043,10 @@ fn collect_kdump(
         let mut extracted_panic = false;
         if let Ok(bytes) = sysfs.read_bytes(&dmesg_rel) {
             raw_files.push((format!("kdump/{entry}-vmcore-dmesg.txt"), bytes.clone()));
+            let lossy = String::from_utf8_lossy(&bytes).into_owned();
+            if !lossy.trim().is_empty() {
+                texts.push((format!("kdump:{entry}"), lossy));
+            }
             if let Ok(decoded) = decode_pstore_file("vmcore-dmesg.txt", &bytes) {
                 let evs = pstore_to_fault_events(&decoded);
                 if !evs.is_empty() {
@@ -890,6 +1079,7 @@ fn collect_kdump(
         status: CollectorState::Ok,
         detail: Some(format!("{} crash entries detected", entries.len())),
     });
+    texts
 }
 
 fn collect_wtmp(
@@ -2040,10 +2230,64 @@ fn record_raw_snapshot(
     }
 }
 
+fn merge_software_faults(sources: &[(&str, &str)]) -> Vec<SoftwareFaultRecord> {
+    let mut out: Vec<SoftwareFaultRecord> = Vec::new();
+    for &(src, text) in sources {
+        if text.trim().is_empty() {
+            continue;
+        }
+        for rec in parse_software_faults(src, text) {
+            if let Some(existing) = out.iter_mut().find(|e| {
+                e.kind == rec.kind
+                    && e.cpu_id == rec.cpu_id
+                    && e.task_comm == rec.task_comm
+                    && (e.culprit_module == rec.culprit_module
+                        || e.culprit_module.is_none()
+                        || rec.culprit_module.is_none())
+                    && (e.rip_symbol == rec.rip_symbol
+                        || e.rip_symbol.is_none()
+                        || rec.rip_symbol.is_none())
+            }) {
+                if existing.culprit_module.is_none() && rec.culprit_module.is_some() {
+                    existing.culprit_module = rec.culprit_module;
+                }
+                if existing.rip_symbol.is_none() && rec.rip_symbol.is_some() {
+                    existing.rip_symbol = rec.rip_symbol;
+                }
+                continue;
+            }
+            if out.len() < 16 {
+                out.push(rec);
+            }
+        }
+    }
+    out
+}
+
+fn detect_psu_redundancy_reported(
+    blackbox_frames: &[IngestFrameV1],
+    has_provider_baseline: bool,
+) -> Option<bool> {
+    let mut saw_ok_with_psu_context = false;
+    for f in blackbox_frames {
+        if f.frame_type != FRAME_TYPE_TELEMETRY || !f.has_presence(PRESENCE_THROTTLE) {
+            continue;
+        }
+        if (f.throttle_flags & THROTTLE_PSU_REDUNDANCY_LOST) != 0 {
+            return Some(false);
+        }
+        if f.has_presence(PRESENCE_PSU_INPUT) || has_provider_baseline {
+            saw_ok_with_psu_context = true;
+        }
+    }
+    saw_ok_with_psu_context.then_some(true)
+}
+
 fn collect_bounded_raw_snapshots(
     sysfs: &RealSysfs,
     blackbox_frames: &[IngestFrameV1],
     journal_prev_text: Option<&str>,
+    prev_boot_kernel_err_raw: Option<&str>,
     boot0_text: Option<&str>,
     wtmp_summary: Option<&WtmpSummary>,
     raw_files: &mut Vec<(String, Vec<u8>)>,
@@ -2089,15 +2333,8 @@ fn collect_bounded_raw_snapshots(
 
     // 3. prev_boot_kernel_err.log (last 100 warning..emerg lines, <= 64 KiB)
     let kerr_cap = remaining_budget.min(SNAPSHOT_KERNEL_ERR_BYTES);
-    let kerr_raw = if sysfs.is_custom_root() {
-        sysfs
-            .read_to_string("var/log/journal_prev_kernel_err.log")
-            .ok()
-    } else {
-        read_previous_journald_kernel_err(SNAPSHOT_KERNEL_ERR_LINES, kerr_cap, 2_000).ok()
-    };
-    let kerr_bytes = kerr_raw
-        .map(|s| take_last_lines_utf8(&s, SNAPSHOT_KERNEL_ERR_LINES, kerr_cap))
+    let kerr_bytes = prev_boot_kernel_err_raw
+        .map(|s| take_last_lines_utf8(s, SNAPSHOT_KERNEL_ERR_LINES, kerr_cap))
         .filter(|s| !s.is_empty())
         .map(String::into_bytes);
     record_raw_snapshot(
@@ -3818,5 +4055,151 @@ mod tests {
 
             let _ = fs::remove_dir_all(&base);
         }
+    }
+
+    #[test]
+    fn collect_v040_wires_mcelog_oc_sidecar_hardware_health_history_and_attribution() {
+        use crate::oc_baseline::record_boot_oc_metadata;
+        use hwbox_proto::report::{
+            AttributionClass, HealthState, LoadWaveform, McaDomain, OcPostureStatus,
+            ProviderOcMetadata,
+        };
+
+        let base = temp_dir("v040-full-wiring");
+        let sysroot = base.join("sysroot");
+        let state_dir = base.join("state");
+        let run_dir = base.join("run");
+        fs::create_dir_all(&sysroot).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let prev_boot = "a4000000-1111-2222-3333-444444444441";
+        let curr_boot = "a4000000-1111-2222-3333-444444444442";
+        write_fixture(&sysroot, "proc/sys/kernel/hostname", b"node-sim-amd\n");
+        write_fixture(
+            &sysroot,
+            "proc/sys/kernel/random/boot_id",
+            format!("{curr_boot}\n").as_bytes(),
+        );
+        write_fixture(
+            &sysroot,
+            "proc/cpuinfo",
+            b"processor\t: 0\nvendor_id\t: AuthenticAMD\n",
+        );
+        write_fixture(
+            &sysroot,
+            "sys/devices/system/cpu/cpu0/cpufreq/base_frequency",
+            b"3000000\n",
+        );
+        write_fixture(
+            &sysroot,
+            "sys/class/powercap/intel-rapl_0/constraint_0_max_power_uw",
+            b"350000000\n",
+        );
+        write_fixture(
+            &sysroot,
+            "sys/class/powercap/intel-rapl_0/constraint_0_power_limit_uw",
+            b"450000000\n",
+        );
+        write_fixture(&sysroot, "sys/firmware/acpi/tables/HEST", b"HEST");
+        write_fixture(
+            &sysroot,
+            "var/log/mcelog",
+            b"Hardware event. This is not a software error.\n\
+              MCE 0\n\
+              CPU 4 BANK 1\n\
+              STATUS be00000000800400 MCGSTATUS 0\n\
+              SOCKET 0 APIC 8\n\
+              PROCESSOR 2:00a10f11\n",
+        );
+        fs::write(state_dir.join("last_boot_id"), format!("{prev_boot}\n")).unwrap();
+
+        // Persist cross-boot OC metadata for prev_boot
+        let oc_meta = ProviderOcMetadata {
+            oc_active: Some(true),
+            vcore_offset_mv: Some(-25),
+            co_profile: Some("all-core -25".to_string()),
+            bclk_mhz: Some(100.0),
+            fclk_mhz: Some(2100),
+            ppt_limit_w: Some(460.0),
+            provider_name: Some("sim-probe".to_string()),
+            observed_wall_s: Some(1_700_000_990),
+        };
+        record_boot_oc_metadata(&state_dir, boot_id_hash(prev_boot), &oc_meta)
+            .expect("record prev boot oc meta");
+
+        // Write high-load pre-death ring frames for prev_boot with healthy PSU & cool CPU
+        let ring_path = state_dir.join("blackbox.ring");
+        let mut ring = RingBuffer::open_or_create(&ring_path, 64 * 1024).unwrap();
+        for idx in 0..4u64 {
+            let mut f = IngestFrameV1::new_telemetry(
+                idx + 1,
+                prev_boot,
+                (100 + idx) * 1_000_000_000,
+                (1_700_000_995 + idx as i64) * 1_000_000_000,
+            );
+            f.set_pkg_power_mw(Some(430_000));
+            f.set_psu_input_mw(Some(680_000));
+            f.set_cpu_temp_max_mc(Some(68_000));
+            f.set_tjmax_mc(Some(95_000));
+            f.set_core_mhz_max(Some(5_100));
+            f.set_cpu_busy_bp(Some(9_800));
+            f.set_throttle_flags(Some(0));
+            ring.write_frame(&f).unwrap();
+        }
+        drop(ring);
+
+        let cfg = HwboxConfig {
+            state_dir: state_dir.clone(),
+            run_dir,
+            providers_dirs: Vec::new(),
+            enable_turbostat: false,
+            enable_sensors: false,
+            ..HwboxConfig::default()
+        };
+        let sysfs = RealSysfs::with_root(&sysroot);
+        let clock: Arc<dyn Clock> = Arc::new(MockClock::from_secs(1_700_001_050, 30));
+
+        let CollectOutcome::Saved { report, path } =
+            run_collect_with_options(&cfg, &sysfs, clock, false, false).expect("collect v040")
+        else {
+            panic!("expected Saved");
+        };
+
+        assert!(path.join("raw/mcelog_tail.log").is_file());
+        assert!(report
+            .collectors_status
+            .iter()
+            .any(|c| c.name == "mcelog" && c.status == CollectorState::Ok));
+        assert!(!report.mca_faults.is_empty());
+        assert_eq!(
+            report.mca_faults[0].domain,
+            McaDomain::CoreCacheInterconnect
+        );
+        assert_eq!(report.mca_faults[0].cpu_id, Some(4));
+
+        let oc = report.oc_posture.as_ref().expect("oc_posture");
+        assert_eq!(oc.status, OcPostureStatus::Overclocked);
+        assert_eq!(
+            oc.provider_meta.as_ref().and_then(|m| m.vcore_offset_mv),
+            Some(-25)
+        );
+
+        let health = report.hardware_health.as_ref().expect("hardware_health");
+        assert_eq!(health.pcie_aer, HealthState::FirmwareFirst);
+        assert_eq!(health.psu, HealthState::Redundant);
+
+        let tail = report
+            .blackbox_tail_summary
+            .as_ref()
+            .expect("blackbox_tail_summary");
+        assert_eq!(tail.load_waveform, Some(LoadWaveform::SteadyHighLoad));
+
+        let hist = report.history_pattern.as_ref().expect("history_pattern");
+        assert_eq!(hist.examined_incidents, 0);
+
+        let attr = report.attribution.as_ref().expect("attribution");
+        assert_eq!(attr.primary, AttributionClass::HardwareOcSuspected);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

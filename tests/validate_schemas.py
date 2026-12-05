@@ -230,13 +230,121 @@ def make_valid_v032_report() -> dict[str, Any]:
     return report
 
 
+def make_valid_v040_report() -> dict[str, Any]:
+    report = make_valid_v032_report()
+    report["incident_id"] = "20261205T120000Z-11111111"
+    report["created_at_s"] = 1796472000
+    report["blackbox_tail_summary"]["slope_window_s"] = 4
+    report["blackbox_tail_summary"]["load_waveform"] = "transient_load_drop"
+    report["software_faults"] = [
+        {
+            "kind": "soft_lockup",
+            "culprit_module": "net_drv",
+            "rip_symbol": "net_drv_poll+0x24/0x80",
+            "cpu_id": 12,
+            "task_comm": "ksoftirqd/12",
+            "source": "prev_boot_kernel_err.log",
+            "raw_excerpt": "watchdog: BUG: soft lockup - CPU#12 stuck for 23s! [ksoftirqd/12:89]",
+        },
+        {
+            "kind": "oom_killer",
+            "source": "prev_boot_journal_tail.log",
+            "raw_excerpt": "Out of memory: Killed process 4242 (worker-sim)",
+        },
+    ]
+    report["mca_faults"] = [
+        {
+            "vendor": "amd",
+            "bank": 5,
+            "status_hex": "0xbaa0000000000150",
+            "mcacod": 336,
+            "mscod": 0,
+            "uncorrected": True,
+            "cpu_id": 12,
+            "socket_id": 0,
+            "apic_id": 24,
+            "dimm_slot": None,
+            "pcie_bdf": None,
+            "domain": "core_cache_interconnect",
+            "source": "mcelog",
+            "raw_excerpt": "mce: [Hardware Error]: CPU 12: Machine Check Exception: 5 Bank 5: baa0000000000150",
+        }
+    ]
+    report["oc_posture"] = {
+        "status": "undervolted_or_co",
+        "signals": ["provider_undervolt", "pl1_unlocked"],
+        "spec_tdp_w": 350.0,
+        "pl1_w": 450.0,
+        "pl2_w": 500.0,
+        "peak_observed_pkg_w": 438.5,
+        "mem_rated_mts": 4800,
+        "mem_configured_mts": 4800,
+        "base_freq_mhz": 3700,
+        "peak_observed_freq_mhz": 5100,
+        "provider_meta": {
+            "oc_active": False,
+            "vcore_offset_mv": -30,
+            "co_profile": "all_core_-20",
+            "bclk_mhz": 100.0,
+            "fclk_mhz": 2000,
+            "ppt_limit_w": 450.0,
+            "provider_name": "custom-json-monitor",
+            "observed_wall_s": 1796471980,
+        },
+    }
+    report["hardware_health"] = {
+        "ecc": "clean",
+        "nvme": "clean",
+        "pcie_aer": "firmware_first",
+        "psu": "redundant",
+        "thermal_margin_c": 26.0,
+        "summary_line": "ECC=clean | NVMe=clean | PCIe=firmware_first | PSU=redundant | ThermalMargin=+26.0C",
+    }
+    report["history_pattern"] = {
+        "examined_incidents": 3,
+        "same_category_count": 2,
+        "high_load_crash_count": 2,
+        "low_load_crash_count": 0,
+        "pinned_hardware_target": None,
+        "random_core_or_mixed_oc_pattern": True,
+        "recurring_software_module": None,
+        "summary": "3 historical boots examined; 2 high-load crashes across distinct cores",
+    }
+    report["attribution"] = {
+        "primary": "hardware_oc_suspected",
+        "confidence": "high",
+        "scores": {
+            "software_kernel": 0,
+            "hardware_oc_suspected": 120,
+            "hardware_stock_defect": 0,
+            "external_ops": 0,
+        },
+        "evidence": [
+            {
+                "target": "hardware_oc_suspected",
+                "delta": 35,
+                "code": "oc_posture_active",
+                "reason": "OC/undervolt posture active (undervolted_or_co)",
+            },
+            {
+                "target": "hardware_oc_suspected",
+                "delta": 25,
+                "code": "oc_load_waveform",
+                "reason": "Transient load drop waveform detected before reset",
+            },
+        ],
+        "summary": "Likely overclock/undervolt instability (high confidence).",
+    }
+    return report
+
+
 def make_valid_api_ok() -> dict[str, Any]:
     return {
         "api": 1,
         "action": "version",
         "ok": True,
         "product": "hwbox",
-        "product_version": "0.3.3",
+        "product_version": "0.4.0",
         "request_id": "req-01.abc_XYZ",
         "mode": "ro",
         "data": {
@@ -251,7 +359,7 @@ def make_valid_api_status_no_ring() -> dict[str, Any]:
         "action": "status",
         "ok": True,
         "product": "hwbox",
-        "product_version": "0.3.3",
+        "product_version": "0.4.0",
         "request_id": "status-no-ring",
         "mode": "ro",
         "data": {
@@ -274,7 +382,7 @@ def make_valid_api_status_active_turbostat() -> dict[str, Any]:
         "action": "status",
         "ok": True,
         "product": "hwbox",
-        "product_version": "0.3.3",
+        "product_version": "0.4.0",
         "request_id": "status-active-1",
         "mode": "ro",
         "data": {
@@ -297,7 +405,7 @@ def make_valid_api_status_degraded_native() -> dict[str, Any]:
         "action": "status",
         "ok": True,
         "product": "hwbox",
-        "product_version": "0.3.3",
+        "product_version": "0.4.0",
         "request_id": None,
         "mode": "ro",
         "data": {
@@ -320,7 +428,7 @@ def make_valid_api_err() -> dict[str, Any]:
         "action": "report",
         "ok": False,
         "product": "hwbox",
-        "product_version": "0.3.3",
+        "product_version": "0.4.0",
         "request_id": None,
         "mode": "ro",
         "error": {
@@ -394,7 +502,21 @@ def run_self_tests() -> int:
     expect_valid("report-v1 legacy v0.3.1 without v0.3.2 optionals", report_validator, valid_rep)
 
     v032_rep = make_valid_v032_report()
-    expect_valid("report-v1 v0.3.2 with all 6 optional fields populated", report_validator, v032_rep)
+    expect_valid("report-v1 v0.3.2/v0.3.3 with 6 optional fields populated", report_validator, v032_rep)
+
+    v040_rep = make_valid_v040_report()
+    expect_valid("report-v1 v0.4.0 with all attribution and telemetry optionals populated", report_validator, v040_rep)
+
+    v040_nullable_rep = copy.deepcopy(v032_rep)
+    v040_nullable_rep["blackbox_tail_summary"]["slope_window_s"] = None
+    v040_nullable_rep["blackbox_tail_summary"]["load_waveform"] = None
+    v040_nullable_rep["attribution"] = None
+    v040_nullable_rep["software_faults"] = []
+    v040_nullable_rep["mca_faults"] = []
+    v040_nullable_rep["oc_posture"] = None
+    v040_nullable_rep["hardware_health"] = None
+    v040_nullable_rep["history_pattern"] = None
+    expect_valid("report-v1 v0.4.0 optionals null/empty", report_validator, v040_nullable_rep)
 
     v032_nullable_rep = copy.deepcopy(valid_rep)
     v032_nullable_rep["verdict"]["recovered_via"] = None
@@ -415,7 +537,7 @@ def run_self_tests() -> int:
     runtime_rep["verdict"]["confidence"] = "medium"
     expect_valid("report-v1 runtime_fault with null optionals", report_validator, runtime_rep)
 
-    # Verify all 15 RebootCategory enum values are accepted.
+    # Verify all 16 RebootCategory enum values are accepted.
     all_categories = [
         "graceful_shutdown",
         "remote_bmc_reset",
@@ -428,6 +550,7 @@ def run_self_tests() -> int:
         "pcie_fatal",
         "sync_flood",
         "kernel_panic",
+        "kernel_software_fault",
         "watchdog_timeout",
         "silent_hard_reset",
         "runtime_hardware_fault",
@@ -437,6 +560,57 @@ def run_self_tests() -> int:
         doc = copy.deepcopy(valid_rep)
         doc["verdict"]["category"] = cat
         expect_valid(f"report-v1 category={cat}", report_validator, doc)
+
+    # Verify v0.4.0 enum enumerations are accepted.
+    for wf in ["steady_high_load", "transient_load_drop", "thermal_saturation", "low_load", "normal", None]:
+        doc = copy.deepcopy(v040_rep)
+        doc["blackbox_tail_summary"]["load_waveform"] = wf
+        expect_valid(f"report-v1 load_waveform={wf}", report_validator, doc)
+
+    for attr_cls in [
+        "software_kernel",
+        "hardware_oc_suspected",
+        "hardware_stock_defect",
+        "external_ops",
+        "indeterminate",
+    ]:
+        doc = copy.deepcopy(v040_rep)
+        doc["attribution"]["primary"] = attr_cls
+        expect_valid(f"report-v1 attribution.primary={attr_cls}", report_validator, doc)
+
+    for sw_kind in [
+        "soft_lockup",
+        "hard_lockup",
+        "rcu_stall",
+        "hung_task",
+        "kernel_oops_bug",
+        "oom_killer",
+        "sysrq_reset",
+    ]:
+        doc = copy.deepcopy(v040_rep)
+        doc["software_faults"][0]["kind"] = sw_kind
+        expect_valid(f"report-v1 software_faults.kind={sw_kind}", report_validator, doc)
+
+    for mca_dom in [
+        "core_cache_interconnect",
+        "memory_channel",
+        "pcie_io_peripheral",
+        "power_thermal",
+        "unknown",
+    ]:
+        doc = copy.deepcopy(v040_rep)
+        doc["mca_faults"][0]["domain"] = mca_dom
+        expect_valid(f"report-v1 mca_faults.domain={mca_dom}", report_validator, doc)
+
+    for oc_st in ["overclocked", "undervolted_or_co", "power_unlocked", "stock", "unknown"]:
+        doc = copy.deepcopy(v040_rep)
+        doc["oc_posture"]["status"] = oc_st
+        expect_valid(f"report-v1 oc_posture.status={oc_st}", report_validator, doc)
+
+    for h_st in ["clean", "errors", "firmware_first", "redundant", "degraded", "unavailable", "unknown"]:
+        doc = copy.deepcopy(v040_rep)
+        doc["hardware_health"]["ecc"] = h_st
+        expect_valid(f"report-v1 hardware_health.ecc={h_st}", report_validator, doc)
 
     bad_rep_prio = copy.deepcopy(valid_rep)
     bad_rep_prio["verdict"]["priority"] = "p0"
@@ -506,6 +680,42 @@ def run_self_tests() -> int:
     bad_rep_raw_bytes["raw_snapshots"][0]["bytes"] = -5
     expect_invalid("report-v1 raw_snapshots negative bytes rejected", report_validator, bad_rep_raw_bytes)
 
+    bad_rep_attr_cls = copy.deepcopy(v040_rep)
+    bad_rep_attr_cls["attribution"]["primary"] = "cosmic_ray"
+    expect_invalid("report-v1 invalid AttributionClass rejected", report_validator, bad_rep_attr_cls)
+
+    bad_rep_waveform = copy.deepcopy(v040_rep)
+    bad_rep_waveform["blackbox_tail_summary"]["load_waveform"] = "turbo_spike"
+    expect_invalid("report-v1 invalid LoadWaveform rejected", report_validator, bad_rep_waveform)
+
+    bad_rep_slope_zero = copy.deepcopy(v040_rep)
+    bad_rep_slope_zero["blackbox_tail_summary"]["slope_window_s"] = 0
+    expect_invalid("report-v1 slope_window_s=0 rejected", report_validator, bad_rep_slope_zero)
+
+    bad_rep_slope_high = copy.deepcopy(v040_rep)
+    bad_rep_slope_high["blackbox_tail_summary"]["slope_window_s"] = 61
+    expect_invalid("report-v1 slope_window_s=61 rejected", report_validator, bad_rep_slope_high)
+
+    bad_rep_sw_kind = copy.deepcopy(v040_rep)
+    bad_rep_sw_kind["software_faults"][0]["kind"] = "segfault"
+    expect_invalid("report-v1 invalid SoftwareFaultKind rejected", report_validator, bad_rep_sw_kind)
+
+    bad_rep_mca_dom = copy.deepcopy(v040_rep)
+    bad_rep_mca_dom["mca_faults"][0]["domain"] = "gpu_shader"
+    expect_invalid("report-v1 invalid McaDomain rejected", report_validator, bad_rep_mca_dom)
+
+    bad_rep_oc_status = copy.deepcopy(v040_rep)
+    bad_rep_oc_status["oc_posture"]["status"] = "ln2_extreme"
+    expect_invalid("report-v1 invalid OcPostureStatus rejected", report_validator, bad_rep_oc_status)
+
+    bad_rep_health_state = copy.deepcopy(v040_rep)
+    bad_rep_health_state["hardware_health"]["psu"] = "melted"
+    expect_invalid("report-v1 invalid HealthState rejected", report_validator, bad_rep_health_state)
+
+    bad_rep_provider_meta_extra = copy.deepcopy(v040_rep)
+    bad_rep_provider_meta_extra["oc_posture"]["provider_meta"]["secret_key"] = "nope"
+    expect_invalid("report-v1 ProviderOcMetadata extra property rejected", report_validator, bad_rep_provider_meta_extra)
+
     # --- hwbox-api-v1 positive & negative fixtures ---
     valid_ok = make_valid_api_ok()
     expect_valid("hwbox-api-v1 ok=true canonical", api_validator, valid_ok)
@@ -515,6 +725,22 @@ def run_self_tests() -> int:
 
     valid_status_turbostat = make_valid_api_status_active_turbostat()
     expect_valid("hwbox-api-v1 status active turbostat/ok", api_validator, valid_status_turbostat)
+
+    for attr_val in [
+        "software_kernel",
+        "hardware_oc_suspected",
+        "hardware_stock_defect",
+        "external_ops",
+        "indeterminate",
+        None,
+    ]:
+        valid_status_attr = copy.deepcopy(valid_status_turbostat)
+        valid_status_attr["data"]["latest_attribution"] = attr_val
+        expect_valid(
+            f"hwbox-api-v1 status with latest_attribution={attr_val}",
+            api_validator,
+            valid_status_attr,
+        )
 
     valid_status_native = make_valid_api_status_degraded_native()
     expect_valid("hwbox-api-v1 status degraded native/fallback", api_validator, valid_status_native)
@@ -526,6 +752,10 @@ def run_self_tests() -> int:
     valid_status_err["action"] = "status"
     valid_status_err["error"]["code"] = "permission_denied"
     expect_valid("hwbox-api-v1 status error envelope unaffected by ApiStatusData", api_validator, valid_status_err)
+
+    bad_status_attr = copy.deepcopy(valid_status_turbostat)
+    bad_status_attr["data"]["latest_attribution"] = "unknown_blame"
+    expect_invalid("hwbox-api-v1 status invalid latest_attribution rejected", api_validator, bad_status_attr)
 
     bad_status_missing = copy.deepcopy(valid_status_turbostat)
     del bad_status_missing["data"]["ring_valid_frames"]

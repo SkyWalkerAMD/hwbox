@@ -181,6 +181,17 @@
             "fallback",
             null
           ]
+        },
+        "latest_attribution": {
+          "type": ["string", "null"],
+          "enum": [
+            "software_kernel",
+            "hardware_oc_suspected",
+            "hardware_stock_defect",
+            "external_ops",
+            "indeterminate",
+            null
+          ]
         }
       }
     },

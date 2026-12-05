@@ -5,6 +5,11 @@ use serde_json::Value;
 
 pub const EVENT_SCHEMA_VERSION: u32 = 1;
 
+/// Canonical fault event codes introduced for v0.4.0 software/kernel fault classification.
+pub const CODE_KERNEL_SOFTWARE_FAULT: &str = "KERNEL_SOFTWARE_FAULT";
+pub const CODE_OS_SYSRQ_RESET: &str = "OS_SYSRQ_RESET";
+pub const CODE_OS_OOM_KILLER: &str = "OS_OOM_KILLER";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Subsystem {

@@ -1779,6 +1779,8 @@ mod tests {
             bank_locator: "NODE 0".to_string(),
             speed_mts: Some(4800),
             configured_speed_mts: Some(4800),
+            extended_speed_mts: None,
+            extended_configured_speed_mts: None,
             manufacturer: "SimVendor".to_string(),
             serial: "SN-SIM-0001".to_string(),
             part_number: "PN-SIM-64G".to_string(),

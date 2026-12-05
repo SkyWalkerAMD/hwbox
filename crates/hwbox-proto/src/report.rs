@@ -58,6 +58,7 @@ pub enum RebootCategory {
     PcieFatal,
     SyncFlood,
     KernelPanic,
+    KernelSoftwareFault,
     WatchdogTimeout,
     SilentHardReset,
     RuntimeHardwareFault,
@@ -78,6 +79,7 @@ impl RebootCategory {
             Self::PcieFatal => "pcie_fatal",
             Self::SyncFlood => "sync_flood",
             Self::KernelPanic => "kernel_panic",
+            Self::KernelSoftwareFault => "kernel_software_fault",
             Self::WatchdogTimeout => "watchdog_timeout",
             Self::SilentHardReset => "silent_hard_reset",
             Self::RuntimeHardwareFault => "runtime_hardware_fault",
@@ -92,6 +94,317 @@ pub enum Confidence {
     High,
     Medium,
     Low,
+}
+
+impl Confidence {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Medium => "medium",
+            Self::Low => "low",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoadWaveform {
+    SteadyHighLoad,
+    TransientLoadDrop,
+    ThermalSaturation,
+    LowLoad,
+    Normal,
+}
+
+impl LoadWaveform {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::SteadyHighLoad => "steady_high_load",
+            Self::TransientLoadDrop => "transient_load_drop",
+            Self::ThermalSaturation => "thermal_saturation",
+            Self::LowLoad => "low_load",
+            Self::Normal => "normal",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SoftwareFaultKind {
+    SoftLockup,
+    HardLockup,
+    RcuStall,
+    HungTask,
+    KernelOopsBug,
+    OomKiller,
+    SysrqReset,
+}
+
+impl SoftwareFaultKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::SoftLockup => "soft_lockup",
+            Self::HardLockup => "hard_lockup",
+            Self::RcuStall => "rcu_stall",
+            Self::HungTask => "hung_task",
+            Self::KernelOopsBug => "kernel_oops_bug",
+            Self::OomKiller => "oom_killer",
+            Self::SysrqReset => "sysrq_reset",
+        }
+    }
+
+    pub fn is_fatal_software_fault(self) -> bool {
+        matches!(
+            self,
+            Self::SoftLockup
+                | Self::HardLockup
+                | Self::RcuStall
+                | Self::HungTask
+                | Self::KernelOopsBug
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SoftwareFaultRecord {
+    pub kind: SoftwareFaultKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub culprit_module: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rip_symbol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_comm: Option<String>,
+    pub source: String,
+    pub raw_excerpt: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McaDomain {
+    CoreCacheInterconnect,
+    MemoryChannel,
+    PcieIoPeripheral,
+    PowerThermal,
+    Unknown,
+}
+
+impl McaDomain {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::CoreCacheInterconnect => "core_cache_interconnect",
+            Self::MemoryChannel => "memory_channel",
+            Self::PcieIoPeripheral => "pcie_io_peripheral",
+            Self::PowerThermal => "power_thermal",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McaFaultRecord {
+    pub vendor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bank: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcacod: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mscod: Option<u16>,
+    pub uncorrected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket_id: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apic_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimm_slot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pcie_bdf: Option<String>,
+    pub domain: McaDomain,
+    pub source: String,
+    pub raw_excerpt: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OcPostureStatus {
+    Overclocked,
+    UndervoltedOrCo,
+    PowerUnlocked,
+    Stock,
+    Unknown,
+}
+
+impl OcPostureStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Overclocked => "overclocked",
+            Self::UndervoltedOrCo => "undervolted_or_co",
+            Self::PowerUnlocked => "power_unlocked",
+            Self::Stock => "stock",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProviderOcMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oc_active: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vcore_offset_mv: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub co_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bclk_mhz: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fclk_mhz: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ppt_limit_w: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_wall_s: Option<i64>,
+}
+
+impl ProviderOcMetadata {
+    /// Returns `true` when at least one of the 6 OC metadata telemetry fields is present.
+    pub fn has_oc_fields(&self) -> bool {
+        self.oc_active.is_some()
+            || self.vcore_offset_mv.is_some()
+            || self.co_profile.is_some()
+            || self.bclk_mhz.is_some()
+            || self.fclk_mhz.is_some()
+            || self.ppt_limit_w.is_some()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OcPosture {
+    pub status: OcPostureStatus,
+    #[serde(default)]
+    pub signals: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_tdp_w: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pl1_w: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pl2_w: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_observed_pkg_w: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_rated_mts: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_configured_mts: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_freq_mhz: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_observed_freq_mhz: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_meta: Option<ProviderOcMetadata>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthState {
+    Clean,
+    Errors,
+    FirmwareFirst,
+    Redundant,
+    Degraded,
+    Unavailable,
+    Unknown,
+}
+
+impl HealthState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Clean => "clean",
+            Self::Errors => "errors",
+            Self::FirmwareFirst => "firmware_first",
+            Self::Redundant => "redundant",
+            Self::Degraded => "degraded",
+            Self::Unavailable => "unavailable",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HardwareHealthSummary {
+    pub ecc: HealthState,
+    pub nvme: HealthState,
+    pub pcie_aer: HealthState,
+    pub psu: HealthState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal_margin_c: Option<f32>,
+    pub summary_line: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryPattern {
+    pub examined_incidents: u32,
+    pub same_category_count: u32,
+    pub high_load_crash_count: u32,
+    pub low_load_crash_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_hardware_target: Option<String>,
+    pub random_core_or_mixed_oc_pattern: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recurring_software_module: Option<String>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttributionClass {
+    SoftwareKernel,
+    HardwareOcSuspected,
+    HardwareStockDefect,
+    ExternalOps,
+    Indeterminate,
+}
+
+impl AttributionClass {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::SoftwareKernel => "software_kernel",
+            Self::HardwareOcSuspected => "hardware_oc_suspected",
+            Self::HardwareStockDefect => "hardware_stock_defect",
+            Self::ExternalOps => "external_ops",
+            Self::Indeterminate => "indeterminate",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttributionScores {
+    pub software_kernel: i32,
+    pub hardware_oc_suspected: i32,
+    pub hardware_stock_defect: i32,
+    pub external_ops: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttributionEvidence {
+    pub target: String,
+    pub delta: i32,
+    pub code: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttributionAssessment {
+    pub primary: AttributionClass,
+    pub confidence: Confidence,
+    pub scores: AttributionScores,
+    #[serde(default)]
+    pub evidence: Vec<AttributionEvidence>,
+    pub summary: String,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -169,6 +482,10 @@ pub struct BlackboxTailSummary {
     pub missing_metrics: Vec<String>,
     #[serde(default)]
     pub precursor_soft_errors_5m: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slope_window_s: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_waveform: Option<LoadWaveform>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -270,4 +587,16 @@ pub struct IncidentReport {
     pub timeline: Vec<TimelineEntry>,
     pub events: Vec<FaultEvent>,
     pub collectors_status: Vec<CollectorStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<AttributionAssessment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub software_faults: Vec<SoftwareFaultRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mca_faults: Vec<McaFaultRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oc_posture: Option<OcPosture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_health: Option<HardwareHealthSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_pattern: Option<HistoryPattern>,
 }

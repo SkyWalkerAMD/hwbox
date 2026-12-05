@@ -1,3 +1,23 @@
+hwbox (0.4.0-1) unstable; urgency=medium
+
+  * Release v0.4.0:
+    - Add deterministic 4-way fault attribution engine (software_kernel,
+      hardware_oc_suspected, hardware_stock_defect, external_ops,
+      indeterminate) combining kernel software fault parsing (P3
+      kernel_software_fault), 5-domain MCA classification with bounded
+      <= 64 KiB /var/log/mcelog tail reading, OC/undervolt posture with
+      SMBIOS Type 4/17 extended speeds + cross-boot provider_oc_baseline.json
+      sidecar (256B IngestFrameV1 ABI frozen), HardwareHealthSummary, and
+      bounded cross-boot HistoryPattern scanning.
+    - Add adaptive pre-crash slope window (3..=10s) and 5-state LoadWaveform
+      fingerprinting on BlackboxTailSummary, optional latest_attribution in
+      `hwbox api status --api 1`, and updated triage/analyze/bundle output.
+    - Fix SIGTERM/SIGINT interruption during in-flight exec-json provider
+      execution so `hwbox watch` stops cleanly without emitting spurious
+      native/fallback telemetry frames.
+
+ -- hwbox Maintainers <maintainers@example.invalid>  Sat, 05 Dec 2026 21:00:00 +0900
+
 hwbox (0.3.3-1) unstable; urgency=medium
 
   * Release v0.3.3:

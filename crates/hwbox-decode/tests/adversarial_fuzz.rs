@@ -955,6 +955,8 @@ fn watchdog_kmsg_turbostat_edac_pcie_aer_and_classifier_extremes() {
         bank_locator: "NODE 0".to_string(),
         speed_mts: Some(u16::MAX),
         configured_speed_mts: Some(u16::MAX),
+        extended_speed_mts: None,
+        extended_configured_speed_mts: None,
         manufacturer: "Sim".to_string(),
         serial: "SN1".to_string(),
         part_number: "PN1".to_string(),
@@ -2096,6 +2098,8 @@ fn deterministic_2000_iterations_cper_sections_and_oem_sel_never_panic() {
         size_mb: 65_536,
         speed_mts: Some(5600),
         configured_speed_mts: Some(5600),
+        extended_speed_mts: None,
+        extended_configured_speed_mts: None,
     }];
     let clock = BmcClockInfo {
         bmc_present: true,

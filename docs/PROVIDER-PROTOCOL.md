@@ -26,7 +26,7 @@ On every `hwbox watch` sampling tick, `TelemetryManager` selects the highest-pri
 
 `hwbox` scans all `*.toml` files across `providers_dirs` (default `["/etc/hwbox/providers.d", "/usr/lib/hwbox/providers.d"]`) in lexicographic filename order, keeps entries with `enabled = true`, and orders active providers by `(priority, filename)` ascending (lower `priority` integer = higher precedence).
 
-### TOML Schema (v0.1.2+)
+### TOML Schema (v0.4.0+)
 
 Every `[map]` key accepts `StringOrList` — either a single expression string or an ordered array of fallback expressions evaluated left-to-right (stopping at the first expression that yields a non-`null` value):
 
@@ -69,6 +69,14 @@ power_limit_bool = ["any_true:/data/sockets/*/power_limited", "/metrics/cpu/powe
 psu_arrangement_kind = ["/data/psu/arrangement_kind", "/metrics/psu/redundancy_state"]
 vrm_alert_bool = ["any_true:/data/vrms/*/alert", "/metrics/vrm/alert_active"]
 fan_fault_bool = ["any_true:/data/fans/*/fault", "/metrics/fans/fault_active"]
+
+# Optional v0.4.0+ OC/undervolt posture metadata (persisted in provider_oc_baseline.json;
+# never alters the frozen 256-byte IngestFrameV1 wire layout):
+# oc_active = ["/metrics/oc/active", "/data/oc/active"]
+# vcore_offset_mv = ["/metrics/oc/vcore_offset_mv", "/data/oc/vcore_offset_mv"]
+# co_profile = ["/metrics/oc/co_profile", "/data/oc/co_profile"]
+# bclk_mhz = ["/metrics/oc/bclk_mhz", "/data/oc/bclk_mhz"]
+# fclk_mhz = ["/metrics/oc/fclk_mhz", "/data/oc/fclk_mhz"]
 ```
 
 ### Configuration Fields
@@ -143,6 +151,27 @@ Before spawning `command[0]` or `baseline_command[0]`, `hwbox` calls `verify_tru
 
 Any pointer resolving to a missing path or JSON `null` leaves the corresponding `presence_mask` bit untouched (`0`).
 
+### Optional OC / Undervolt Metadata `[map]` Keys & Cross-Boot Sidecar (`v0.4.0+`)
+
+**ABI Guarantee**: The 256-byte `IngestFrameV1` wire layout (`hwbox-ingest-v1`) and 364-byte `HwboxUdpPacketV1` packet (`hwbox-udp-v1`) are **100% FROZEN**. Cross-boot overclocking/undervolting posture metadata NEVER modifies the 256-byte frame format; instead, `hwbox` persists optional drop-in OC metadata in a lightweight sidecar file (`<state_dir>/provider_oc_baseline.json`).
+
+In `v0.4.0+`, `[map]` accepts **6 optional OC metadata keys** (including existing `ppt_limit_w`, which populates both `IngestFrameV1.ppt_limit_mw` bit 19 and the OC metadata sidecar):
+
+| `[map]` Key | Input JSON Type | Unit & Semantics | Valid Bounds (Out-of-Range -> Ignored) |
+| :--- | :--- | :--- | :--- |
+| `oc_active` | boolean (`bool` / `any_true:` / `any_eq:`) | Explicit overclock active flag | `true` / `false` |
+| `vcore_offset_mv` | finite number (rounded to `i32`) | Millivolts (`mV`); negative = undervolt | `-1000..=1000` mV |
+| `co_profile` | string | Curve Optimizer / per-core profile label | Control-char sanitized, trimmed, UTF-8 char-boundary truncated `<= 64` B |
+| `bclk_mhz` | finite number (`f32`) | Base clock frequency (`MHz`) | `80.0..=150.0` MHz |
+| `fclk_mhz` | finite number (rounded to `u32`) | Fabric / Infinity Fabric clock (`MHz`) | `400..=4000` MHz |
+| `ppt_limit_w` | finite number (`f32`) | Package Power Tracking / power limit (`W`) | `10.0..=3000.0` W |
+
+- **Non-Intrusive Parsing**: Missing, non-matching, or out-of-range OC metadata fields cleanly resolve to `None` and NEVER disrupt or invalidate regular telemetry frame ingestion.
+- **Cross-Boot Sidecar (`<state_dir>/provider_oc_baseline.json`)**:
+  - Keyed by 16-character lowercase hex `boot_id_hash` (`format!("{boot_id_hash:016x}")`), retaining at most **4 boots** (evicting oldest entries by `observed_wall_s` / LRU) within a strict **`<= 16 KiB`** file cap.
+  - Written atomically (`write_file_atomic`, mode `0644` on Unix, rejecting symlinks on both read and write) whenever `hwbox watch` observes OC metadata from `baseline_command` on startup or from live `exec-json` telemetry ticks.
+  - On the next boot, `hwbox collect` looks up the previous boot's `boot_id_hash` in `provider_oc_baseline.json` and feeds `ProviderOcMetadata` into `evaluate_oc_posture` alongside SMBIOS, RAPL, and blackbox peak telemetry.
+
 ### Live Verification Workflow (`hwbox doctor --test-providers`)
 
 Ordinary `hwbox doctor` is strictly read-only and **never spawns external provider commands**. To validate drop-in `providers.d/*.toml` files interactively after installation or edits, pass `--test-providers`:
@@ -152,12 +181,12 @@ sudo hwbox doctor --test-providers
 sudo hwbox doctor --test-providers --json
 ```
 
-`--test-providers` discovers every `*.toml` across `providers_dirs` (including disabled and malformed files), verifies `verify_trusted_executable` rules, runs each enabled trusted provider once under its configured `timeout_ms`, reports elapsed milliseconds, remaining timeout headroom (`headroom_ms`), populated `presence_mask` field count, a compact summary of extracted physical values, and `baseline_command` health (`ok` or `degraded: <reason>`, without dumping full baseline payloads).
+`--test-providers` discovers every `*.toml` across `providers_dirs` (including disabled and malformed files), verifies `verify_trusted_executable` rules, runs each enabled trusted provider once under its configured `timeout_ms`, reports elapsed milliseconds, remaining timeout headroom (`headroom_ms`), populated `presence_mask` field count, a compact summary of extracted physical values, optional extracted OC metadata (`oc_meta`, from telemetry stdout or `baseline_command` fallback in `v0.4.0+`), and `baseline_command` health (`ok` or `degraded: <reason>`, without dumping full baseline payloads).
 
 In `v0.3.2+`, `--test-providers` also emits proactive latency diagnostics (both in human output and as optional JSON fields on each `ProviderTestResult`):
 
 - **Tight Timeout Headroom Warning (`latency_warning` & `recommended_timeout_ms`)**: Triggered whenever `elapsed_ms >= 55%` of `timeout_ms` OR `timeout_ms - elapsed_ms < 1500 ms`. Recommends rounding `2.5 * elapsed_ms` up to the next `500 ms` boundary (floor `4000 ms`).
-- **Low Sampling Cadence Note (`cadence_note`)**: Triggered whenever `elapsed_ms >= 1400 ms`, noting estimated sampling density (`frames/10s`) relative to the 3-second slope 2-frame floor.
+- **Low Sampling Cadence Note (`cadence_note`)**: Triggered whenever `elapsed_ms >= 1400 ms`, noting estimated sampling density (`frames/10s`); `v0.4.0+` automatically adapts the slope window (`3..=10 s`) to the observed median sampling interval.
 
 ---
 
@@ -303,4 +332,4 @@ For surviving instant PSU/VRM power loss before local disks flush, `hwbox watch`
    - `--ring-size-mib <N>` (default `4`, valid range `1..=64`) caps per-host ring allocation size.
 4. **Offline Inspection (`v0.3.2+` Multi-Boot)**: Mirrored per-host ring files at `<data-dir>/<hostname>/blackbox.ring` can be inspected strictly read-only via `hwbox analyze --ring <data-dir>/<hostname>/blackbox.ring [--list-boots | --prev-boot | --boot-hash <HEX>] [--tail-sec <N>] [--dump-frames [N]] [--json]` or `hwbox api status --api 1 --state-dir <data-dir>/<hostname>`.
 
-*(Protocol wire layouts `hwbox-ingest-v1` [256B] and `hwbox-udp-v1` [364B] remain frozen and 100% backward-compatible in `v0.3.3`.)*
+*(Protocol wire layouts `hwbox-ingest-v1` [256B] and `hwbox-udp-v1` [364B] remain 100% frozen and backward-compatible in `v0.4.0`; optional cross-boot OC metadata is stored out-of-band in `<state_dir>/provider_oc_baseline.json`.)*

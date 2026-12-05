@@ -12,6 +12,7 @@ use hwbox_proto::ingest::{
     IngestFrameV1, THROTTLE_FAN_FAULT, THROTTLE_POWER_LIMIT, THROTTLE_PROCHOT,
     THROTTLE_PSU_REDUNDANCY_LOST, THROTTLE_THERMAL, THROTTLE_VRM_ALERT,
 };
+use hwbox_proto::report::ProviderOcMetadata;
 use hwbox_proto::udp::sanitize_remote_hostname;
 use serde::{Deserialize, Serialize};
 
@@ -20,7 +21,8 @@ use crate::config::{
     DEFAULT_DROPIN_TIMEOUT_MS, MAX_REMOTE_UDP_TARGETS,
 };
 use crate::telemetry::dropin_exec::{
-    apply_json_map_to_frame, execute_dropin, run_baseline_command_checked, DropinExecError,
+    apply_json_map_to_frame, execute_dropin, extract_provider_oc_metadata,
+    run_baseline_command_checked, DropinExecError,
 };
 use crate::telemetry::{ProviderStatusInfo, TelemetryManager};
 
@@ -95,6 +97,8 @@ pub struct ProviderTestResult {
     pub cadence_note: Option<String>,
     pub fields_populated: usize,
     pub metrics_summary: Option<ProviderMetricsSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oc_meta: Option<ProviderOcMetadata>,
     pub baseline_status: Option<String>,
     pub detail: String,
 }
@@ -772,6 +776,7 @@ fn test_single_dropin(item: DiscoveredDropin, clock: &dyn Clock) -> ProviderTest
             cadence_note: None,
             fields_populated: 0,
             metrics_summary: None,
+            oc_meta: None,
             baseline_status: None,
             detail: err_msg,
         };
@@ -807,6 +812,7 @@ fn test_single_dropin(item: DiscoveredDropin, clock: &dyn Clock) -> ProviderTest
             cadence_note: None,
             fields_populated: 0,
             metrics_summary: None,
+            oc_meta: None,
             baseline_status: None,
             detail: "provider disabled (enabled = false)".to_string(),
         };
@@ -830,6 +836,7 @@ fn test_single_dropin(item: DiscoveredDropin, clock: &dyn Clock) -> ProviderTest
             cadence_note: None,
             fields_populated: 0,
             metrics_summary: None,
+            oc_meta: None,
             baseline_status: None,
             detail: security_detail,
         };
@@ -842,8 +849,11 @@ fn test_single_dropin(item: DiscoveredDropin, clock: &dyn Clock) -> ProviderTest
     let (eff_timeout, headroom, recommended_timeout_ms, latency_warning, cadence_note) =
         evaluate_provider_latency(elapsed_val, pcfg.timeout_ms);
 
+    let mut oc_meta: Option<ProviderOcMetadata> = None;
     let (status, fields_populated, metrics_summary, detail) = match probe_res {
         Ok(val) => {
+            oc_meta =
+                extract_provider_oc_metadata(&val, &pcfg.map, &pcfg.name, clock.now_realtime_s());
             let mut frame = IngestFrameV1::default();
             let _ = apply_json_map_to_frame(&val, &pcfg.map, &mut frame);
             let populated = frame.presence_mask.count_ones() as usize;
@@ -878,7 +888,17 @@ fn test_single_dropin(item: DiscoveredDropin, clock: &dyn Clock) -> ProviderTest
         .is_some_and(|cmd| !cmd.is_empty())
     {
         match run_baseline_command_checked(&pcfg, clock) {
-            Ok(Some(_)) => Some("ok".to_string()),
+            Ok(Some(bval)) => {
+                if oc_meta.is_none() {
+                    oc_meta = extract_provider_oc_metadata(
+                        &bval,
+                        &pcfg.map,
+                        &pcfg.name,
+                        clock.now_realtime_s(),
+                    );
+                }
+                Some("ok".to_string())
+            }
             Ok(None) => None,
             Err(e) => Some(format!("degraded: {e}")),
         }
@@ -903,6 +923,7 @@ fn test_single_dropin(item: DiscoveredDropin, clock: &dyn Clock) -> ProviderTest
         cadence_note,
         fields_populated,
         metrics_summary,
+        oc_meta,
         baseline_status,
         detail,
     }
@@ -1019,6 +1040,29 @@ fn format_metrics_compact(m: &ProviderMetricsSummary) -> String {
     parts.join(" ")
 }
 
+fn format_oc_meta_compact(oc: &ProviderOcMetadata) -> String {
+    let mut parts = Vec::new();
+    if let Some(active) = oc.oc_active {
+        parts.push(format!("oc_active={active}"));
+    }
+    if let Some(mv) = oc.vcore_offset_mv {
+        parts.push(format!("vcore_offset={mv:+}mV"));
+    }
+    if let Some(ref co) = oc.co_profile {
+        parts.push(format!("co_profile={co}"));
+    }
+    if let Some(bclk) = oc.bclk_mhz {
+        parts.push(format!("bclk={bclk:.1}MHz"));
+    }
+    if let Some(fclk) = oc.fclk_mhz {
+        parts.push(format!("fclk={fclk}MHz"));
+    }
+    if let Some(ppt) = oc.ppt_limit_w {
+        parts.push(format!("ppt={ppt:.1}W"));
+    }
+    parts.join(" ")
+}
+
 fn print_human_report(report: &DoctorReport) {
     println!("hwbox doctor");
     println!("  sysfs_root: {}", report.sysfs_root);
@@ -1075,6 +1119,12 @@ fn print_human_report(report: &DoctorReport) {
                     let compact = format_metrics_compact(metrics);
                     if !compact.is_empty() {
                         println!("             metrics:  {compact}");
+                    }
+                }
+                if let Some(ref oc) = t.oc_meta {
+                    let compact = format_oc_meta_compact(oc);
+                    if !compact.is_empty() {
+                        println!("             oc_meta:  {compact}");
                     }
                 }
                 if let Some(ref baseline) = t.baseline_status {
@@ -1697,6 +1747,124 @@ mod tests {
         assert_eq!(aer_yes.status, "info");
         assert!(aer_yes.detail.contains("APEI/HEST firmware-first"));
         assert!(aer_yes.hint.is_none());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn doctor_test_providers_extracts_oc_meta_from_telemetry_and_baseline_fallback() {
+        let base = temp_dir("oc-meta-doc");
+        let sysroot = base.join("sysroot");
+        let providers_dir = base.join("providers.d");
+        fs::create_dir_all(&sysroot).expect("mkdir sysroot");
+        fs::create_dir_all(&providers_dir).expect("mkdir providers");
+
+        // 1. Telemetry payload directly carries OC metadata
+        let tel_oc_json = base.join("tel_oc.json");
+        fs::write(
+            &tel_oc_json,
+            r#"{"ok":true,"pkg_w":310.0,"oc":{"active":true,"vcore_offset_mv":-30,"co_profile":"all-core -25","bclk_mhz":102.0,"fclk_mhz":2100,"ppt_limit_w":450.0}}"#,
+        )
+        .expect("write tel_oc");
+        let tel_oc_cmd = toml_cmd_array(&print_file_command(&tel_oc_json));
+        fs::write(
+            providers_dir.join("10-tel-oc.toml"),
+            format!(
+                "name = \"sim-tel-oc\"\n\
+                 priority = 10\n\
+                 enabled = true\n\
+                 require_root_owned = false\n\
+                 ok_pointer = \"/ok\"\n\
+                 command = {tel_oc_cmd}\n\
+                 [map]\n\
+                 pkg_power_w = \"/pkg_w\"\n\
+                 oc_active = \"/oc/active\"\n\
+                 vcore_offset_mv = \"/oc/vcore_offset_mv\"\n\
+                 co_profile = \"/oc/co_profile\"\n\
+                 bclk_mhz = \"/oc/bclk_mhz\"\n\
+                 fclk_mhz = \"/oc/fclk_mhz\"\n\
+                 ppt_limit_w = \"/oc/ppt_limit_w\"\n"
+            ),
+        )
+        .expect("write 10-tel-oc");
+
+        // 2. Telemetry has NO OC metadata, but baseline_command DOES -> fallback extracts it
+        let tel_plain = base.join("tel_plain.json");
+        fs::write(&tel_plain, r#"{"ok":true,"pkg_w":240.0}"#).expect("write tel_plain");
+        let base_oc = base.join("base_oc.json");
+        fs::write(
+            &base_oc,
+            r#"{"ok":true,"oc":{"active":false,"vcore_offset_mv":-15,"co_profile":"per-core"}}"#,
+        )
+        .expect("write base_oc");
+        let tel_plain_cmd = toml_cmd_array(&print_file_command(&tel_plain));
+        let base_oc_cmd = toml_cmd_array(&print_file_command(&base_oc));
+        fs::write(
+            providers_dir.join("20-base-oc.toml"),
+            format!(
+                "name = \"sim-base-oc\"\n\
+                 priority = 20\n\
+                 enabled = true\n\
+                 require_root_owned = false\n\
+                 ok_pointer = \"/ok\"\n\
+                 command = {tel_plain_cmd}\n\
+                 baseline_command = {base_oc_cmd}\n\
+                 [map]\n\
+                 pkg_power_w = \"/pkg_w\"\n\
+                 oc_active = \"/oc/active\"\n\
+                 vcore_offset_mv = \"/oc/vcore_offset_mv\"\n\
+                 co_profile = \"/oc/co_profile\"\n"
+            ),
+        )
+        .expect("write 20-base-oc");
+
+        let cfg = HwboxConfig {
+            state_dir: base.join("state"),
+            run_dir: base.join("run"),
+            providers_dirs: vec![providers_dir],
+            enable_turbostat: false,
+            enable_sensors: false,
+            ..HwboxConfig::default()
+        };
+        let sysfs = RealSysfs::with_root(&sysroot);
+        let report = run_doctor_with_options(&cfg, &sysfs, true, &SystemClock);
+        let tests = report.provider_tests.as_ref().expect("provider_tests");
+        assert_eq!(tests.len(), 2);
+
+        let t1 = tests
+            .iter()
+            .find(|t| t.name == "sim-tel-oc")
+            .expect("sim-tel-oc");
+        let oc1 = t1.oc_meta.as_ref().expect("telemetry oc_meta");
+        assert_eq!(oc1.oc_active, Some(true));
+        assert_eq!(oc1.vcore_offset_mv, Some(-30));
+        assert_eq!(oc1.co_profile.as_deref(), Some("all-core -25"));
+        assert_eq!(oc1.bclk_mhz, Some(102.0));
+        assert_eq!(oc1.fclk_mhz, Some(2100));
+        assert_eq!(oc1.ppt_limit_w, Some(450.0));
+        let compact1 = format_oc_meta_compact(oc1);
+        for tok in [
+            "oc_active=true",
+            "vcore_offset=-30mV",
+            "co_profile=all-core -25",
+            "bclk=102.0MHz",
+            "fclk=2100MHz",
+            "ppt=450.0W",
+        ] {
+            assert!(compact1.contains(tok), "missing {tok} in {compact1}");
+        }
+
+        let t2 = tests
+            .iter()
+            .find(|t| t.name == "sim-base-oc")
+            .expect("sim-base-oc");
+        let oc2 = t2.oc_meta.as_ref().expect("baseline fallback oc_meta");
+        assert_eq!(oc2.oc_active, Some(false));
+        assert_eq!(oc2.vcore_offset_mv, Some(-15));
+        assert_eq!(oc2.co_profile.as_deref(), Some("per-core"));
+
+        // Exercise human renderer cleanly
+        print_human_report(&report);
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -1,5 +1,5 @@
-//! SMBIOS Type 17 (Memory Device) and Type 38 (IPMI Device) parser.
-//! Frozen public DTOs for cross-module use (`edac.rs`, `cper.rs`, `timeline.rs`).
+//! SMBIOS Type 4 (Processor), Type 17 (Memory Device), and Type 38 (IPMI Device) parser.
+//! Frozen public DTOs for cross-module use (`edac.rs`, `cper.rs`, `timeline.rs`, `oc_posture.rs`).
 
 use hwbox_proto::api::sanitize_control_chars;
 use serde::{Deserialize, Serialize};
@@ -9,9 +9,19 @@ use crate::cursor::{ByteCursor, DecodeError};
 /// Maximum number of SMBIOS structures allowed in a single table scan.
 pub const MAX_SMBIOS_STRUCTURES: usize = 4096;
 
+const SMBIOS_TYPE_PROCESSOR: u8 = 4;
 const SMBIOS_TYPE_MEMORY_DEVICE: u8 = 17;
 const SMBIOS_TYPE_IPMI_DEVICE: u8 = 38;
 const SMBIOS_TYPE_END_OF_TABLE: u8 = 127;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmbiosProcessor {
+    pub handle: u16,
+    pub socket_designation: String,
+    pub version: String,
+    pub max_speed_mhz: Option<u32>,
+    pub current_speed_mhz: Option<u32>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SmbiosDimm {
@@ -21,9 +31,52 @@ pub struct SmbiosDimm {
     pub bank_locator: String,
     pub speed_mts: Option<u16>,
     pub configured_speed_mts: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extended_speed_mts: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extended_configured_speed_mts: Option<u32>,
     pub manufacturer: String,
     pub serial: String,
     pub part_number: String,
+}
+
+impl SmbiosDimm {
+    /// Effective rated memory speed in MT/s, resolving SMBIOS 3.2+ extended speed when the
+    /// 16-bit field holds the `0xFFFF` sentinel.
+    pub fn effective_speed_mts(&self) -> Option<u32> {
+        if let Some(ext) = self.extended_speed_mts.filter(|&v| v > 0) {
+            return Some(ext);
+        }
+        self.speed_mts
+            .filter(|&v| v != 0 && v != 0xFFFF)
+            .map(u32::from)
+    }
+
+    /// Effective configured memory speed in MT/s, resolving SMBIOS 3.2+ extended configured speed
+    /// when the 16-bit field holds the `0xFFFF` sentinel.
+    pub fn effective_configured_speed_mts(&self) -> Option<u32> {
+        if let Some(ext) = self.extended_configured_speed_mts.filter(|&v| v > 0) {
+            return Some(ext);
+        }
+        self.configured_speed_mts
+            .filter(|&v| v != 0 && v != 0xFFFF)
+            .map(u32::from)
+    }
+}
+
+/// Summarize `(max_rated_mts, max_configured_mts)` across all populated DIMMs (`size_mb > 0`).
+pub fn summarize_dimm_speeds(dimms: &[SmbiosDimm]) -> (Option<u32>, Option<u32>) {
+    let mut max_rated: Option<u32> = None;
+    let mut max_configured: Option<u32> = None;
+    for dimm in dimms.iter().filter(|d| d.size_mb > 0) {
+        if let Some(rated) = dimm.effective_speed_mts() {
+            max_rated = Some(max_rated.map_or(rated, |cur| cur.max(rated)));
+        }
+        if let Some(cfg) = dimm.effective_configured_speed_mts() {
+            max_configured = Some(max_configured.map_or(cfg, |cur| cur.max(cfg)));
+        }
+    }
+    (max_rated, max_configured)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +90,8 @@ pub struct SmbiosIpmiDevice {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SmbiosTable {
+    #[serde(default)]
+    pub processors: Vec<SmbiosProcessor>,
     pub dimms: Vec<SmbiosDimm>,
     pub ipmi_devices: Vec<SmbiosIpmiDevice>,
 }
@@ -70,6 +125,31 @@ fn read_u64_opt(formatted: &[u8], offset: usize) -> Option<u64> {
     Some(u64::from_le_bytes([
         slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
     ]))
+}
+
+fn parse_type4(handle: u16, formatted: &[u8], strings: &[&[u8]]) -> SmbiosProcessor {
+    let socket_designation = formatted
+        .get(4)
+        .map(|&idx| get_smbios_string(strings, idx))
+        .unwrap_or_default();
+    let version = formatted
+        .get(16)
+        .map(|&idx| get_smbios_string(strings, idx))
+        .unwrap_or_default();
+    let max_speed_mhz = read_u16_opt(formatted, 20)
+        .filter(|&v| v != 0 && v != 0xFFFF)
+        .map(u32::from);
+    let current_speed_mhz = read_u16_opt(formatted, 22)
+        .filter(|&v| v != 0 && v != 0xFFFF)
+        .map(u32::from);
+
+    SmbiosProcessor {
+        handle,
+        socket_designation,
+        version,
+        max_speed_mhz,
+        current_speed_mhz,
+    }
 }
 
 fn parse_type17(handle: u16, formatted: &[u8], strings: &[&[u8]]) -> SmbiosDimm {
@@ -108,6 +188,20 @@ fn parse_type17(handle: u16, formatted: &[u8], strings: &[&[u8]]) -> SmbiosDimm 
         .map(|&idx| get_smbios_string(strings, idx))
         .unwrap_or_default();
     let configured_speed_mts = read_u16_opt(formatted, 32).filter(|&v| v != 0);
+    let extended_speed_mts = if speed_mts == Some(0xFFFF) {
+        read_u32_opt(formatted, 0x54)
+            .map(|v| v & 0x7FFF_FFFF)
+            .filter(|&v| v != 0 && v != 0x7FFF_FFFF)
+    } else {
+        None
+    };
+    let extended_configured_speed_mts = if configured_speed_mts == Some(0xFFFF) {
+        read_u32_opt(formatted, 0x58)
+            .map(|v| v & 0x7FFF_FFFF)
+            .filter(|&v| v != 0 && v != 0x7FFF_FFFF)
+    } else {
+        None
+    };
 
     SmbiosDimm {
         handle,
@@ -116,6 +210,8 @@ fn parse_type17(handle: u16, formatted: &[u8], strings: &[&[u8]]) -> SmbiosDimm 
         bank_locator,
         speed_mts,
         configured_speed_mts,
+        extended_speed_mts,
+        extended_configured_speed_mts,
         manufacturer,
         serial,
         part_number,
@@ -236,6 +332,11 @@ pub fn parse_smbios_dmi(bytes: &[u8]) -> Result<SmbiosTable, DecodeError> {
         }
 
         match struct_type {
+            SMBIOS_TYPE_PROCESSOR => {
+                table
+                    .processors
+                    .push(parse_type4(handle, formatted, &strings));
+            }
             SMBIOS_TYPE_MEMORY_DEVICE => {
                 table.dimms.push(parse_type17(handle, formatted, &strings));
             }
@@ -524,5 +625,82 @@ mod tests {
         assert_eq!(tbl.ipmi_devices.len(), 1);
         assert_eq!(tbl.ipmi_devices[0].interface_type, 0x02);
         assert_eq!(tbl.ipmi_devices[0].base_address, 0);
+    }
+
+    #[test]
+    fn parse_type4_processor_and_type17_extended_speeds_and_summary() {
+        let mut dmi = Vec::new();
+
+        // Type 4 Processor with valid max/current speeds (len 26 -> body 22 bytes).
+        let mut t4_body = vec![0u8; 22];
+        t4_body[0] = 1; // offset 4: socket_designation
+        t4_body[12] = 2; // offset 16: version
+        t4_body[16..18].copy_from_slice(&5200u16.to_le_bytes()); // offset 20: max_speed
+        t4_body[18..20].copy_from_slice(&3200u16.to_le_bytes()); // offset 22: current_speed
+        dmi.extend_from_slice(&build_structure(
+            SMBIOS_TYPE_PROCESSOR,
+            0x0004,
+            &t4_body,
+            &[b"CPU0", b"SimCPU 64-Core\x07"],
+        ));
+
+        // Type 4 with 0 and 0xFFFF sentinels -> filtered to None.
+        let mut t4_unknown = vec![0u8; 22];
+        t4_unknown[0] = 1;
+        t4_unknown[16..18].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        t4_unknown[18..20].copy_from_slice(&0u16.to_le_bytes());
+        dmi.extend_from_slice(&build_structure(
+            SMBIOS_TYPE_PROCESSOR,
+            0x0005,
+            &t4_unknown,
+            &[b"CPU1"],
+        ));
+
+        // Type 17 SMBIOS 3.2+ (92 bytes formatted) with 0xFFFF sentinel -> extended speeds at 0x54/0x58.
+        let mut t17_ext = vec![0u8; 88]; // total formatted = 92
+        t17_ext[8..10].copy_from_slice(&0x7FFFu16.to_le_bytes()); // offset 12: extended size sentinel
+        t17_ext[12] = 1; // offset 16: device_locator
+        t17_ext[17..19].copy_from_slice(&0xFFFFu16.to_le_bytes()); // offset 21: speed = 0xFFFF
+        t17_ext[24..28].copy_from_slice(&65536u32.to_le_bytes()); // offset 28: extended size = 65536 MB
+        t17_ext[28..30].copy_from_slice(&0xFFFFu16.to_le_bytes()); // offset 32: cfg_speed = 0xFFFF
+        t17_ext[80..84].copy_from_slice(&68000u32.to_le_bytes()); // offset 0x54 (84): ext speed
+        t17_ext[84..88].copy_from_slice(&72000u32.to_le_bytes()); // offset 0x58 (88): ext cfg speed
+        dmi.extend_from_slice(&build_structure(
+            SMBIOS_TYPE_MEMORY_DEVICE,
+            0x0020,
+            &t17_ext,
+            &[b"DIMM_EXT1"],
+        ));
+
+        // Unpopulated DIMM (size_mb == 0) with huge speed must be ignored by summarize_dimm_speeds!
+        dmi.extend_from_slice(&build_type17(
+            0x0021,
+            0,
+            0,
+            9600,
+            9600,
+            &[b"DIMM_EMPTY", b"", b"", b"", b""],
+        ));
+
+        let tbl = parse_smbios_dmi(&dmi).unwrap();
+        assert_eq!(tbl.processors.len(), 2);
+        assert_eq!(tbl.processors[0].handle, 0x0004);
+        assert_eq!(tbl.processors[0].socket_designation, "CPU0");
+        assert_eq!(tbl.processors[0].version, "SimCPU 64-Core\u{FFFD}");
+        assert_eq!(tbl.processors[0].max_speed_mhz, Some(5200));
+        assert_eq!(tbl.processors[0].current_speed_mhz, Some(3200));
+        assert_eq!(tbl.processors[1].max_speed_mhz, None);
+        assert_eq!(tbl.processors[1].current_speed_mhz, None);
+
+        assert_eq!(tbl.dimms.len(), 2);
+        assert_eq!(tbl.dimms[0].extended_speed_mts, Some(68000));
+        assert_eq!(tbl.dimms[0].extended_configured_speed_mts, Some(72000));
+        assert_eq!(tbl.dimms[0].effective_speed_mts(), Some(68000));
+        assert_eq!(tbl.dimms[0].effective_configured_speed_mts(), Some(72000));
+
+        assert_eq!(
+            summarize_dimm_speeds(&tbl.dimms),
+            (Some(68000), Some(72000))
+        );
     }
 }

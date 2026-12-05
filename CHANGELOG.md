@@ -3,6 +3,33 @@
 All notable changes to `hwbox` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [0.4.0] - 2026-12-05
+
+Four-way deterministic fault attribution engine (`software_kernel` vs `hardware_oc_suspected` vs `hardware_stock_defect` vs `external_ops` + `indeterminate`), kernel software fault parsing (`P3 kernel_software_fault`), 5-domain MCA classification, OC/undervolt posture with cross-boot `provider_oc_baseline.json` sidecar (leaving the 256-byte `IngestFrameV1` ABI 100% frozen), adaptive slope window & load waveform fingerprinting, clean `SIGTERM` watch interruption, and bounded cross-boot history pattern analysis.
+
+### Added
+- **Kernel Software Fault Parser & `P3 kernel_software_fault` (`hwbox-proto`, `hwbox-decode/src/software_fault.rs`, `classifier.rs`, `hwbox-cli/src/commands/collect.rs`)**:
+  - Added pure-Rust (zero regex) line-level state machine detecting 7 software fault kinds (`soft_lockup`, `hard_lockup`, `rcu_stall`, `hung_task`, `kernel_oops_bug`, `oom_killer`, `sysrq_reset`; deduplicated, max 16 records) across previous-boot kernel error logs, `journald`, `pstore`, and `kdump` (`vmcore-dmesg.txt`) with 25-line lookahead extracting `RIP:` symbols and culprit modules (`Modules linked in:` fallback).
+  - Added `RebootCategory::KernelSoftwareFault` (`P3`) and extended recovery precedence so fatal `P3` `kernel_panic` / `kernel_software_fault` beats `P0 remote_bmc_reset` when no P1/P2 hardware fault exists (recording `verdict.recovered_via = "remote_bmc_reset"`), while `sysrq_reset` maps to `P0 graceful_shutdown` and `oom_killer` emits `Warning` only.
+- **5-Domain MCA Fault Classification & Bounded `/var/log/mcelog` Reader (`hwbox-decode/src/mca.rs`, `hwbox-os/src/pstore_kdump.rs`, `collect.rs`)**:
+  - Classified MCE/MCA records from kernel logs, bounded `<= 64 KiB` non-symlink `/var/log/mcelog` tails (pure Safe Rust, `0` new `unsafe` in `hwbox-os`), and UEFI CPER events into 5 architectural domains (`memory_channel`, `pcie_io_peripheral`, `power_thermal`, `core_cache_interconnect`, `unknown`; deduplicated, max 32 records).
+- **OC / Undervolt Posture, SMBIOS Type 4/17 Extended Speeds & Cross-Boot `provider_oc_baseline.json` Sidecar (`hwbox-decode/src/{smbios,oc_posture}.rs`, `hwbox-os`, `hwbox-cli/src/{config,oc_baseline}.rs`, `telemetry/`, `doctor.rs`)**:
+  - Extended SMBIOS parsing with Type 4 processor speeds and Type 17 SMBIOS 3.2+ extended memory speeds (`0x54`/`0x58`), paired with pure Safe Rust RAPL/cpufreq baseline probing (`probe_host_power_freq_baseline`).
+  - Added 6 optional `exec-json` `[map]` OC metadata keys (`oc_active`, `vcore_offset_mv` `-1000..=1000` mV, `co_profile` `<= 64 B`, `bclk_mhz` `80.0..=150.0` MHz, `fclk_mhz` `400..=4000` MHz, plus existing `ppt_limit_w` `10.0..=3000.0` W) persisted cross-boot in `<state_dir>/provider_oc_baseline.json` (`<= 16 KiB`, max 4 boots keyed by `boot_id_hash`, `0644`, atomic non-symlink writes) while keeping the **256-byte `IngestFrameV1` ABI 100% frozen**.
+  - Surfaced extracted `oc_meta` in `hwbox doctor --test-providers` and ensured normal Turbo/PBO boost alone never marks `overclocked`.
+- **Adaptive Slope Window, Load Waveform Fingerprinting & Hardware Health Exclusion (`hwbox-decode/src/classifier.rs`, `hwbox-proto`)**:
+  - Replaced hardcoded 3-second slope slicing with adaptive `slope_window_s = clamp(ceil(2 * median_interval_ms / 1000), 3, 10)` seconds so slower `exec-json` probes (`1.5–4 s`) retain valid `delta_pkg_power_w` / `delta_cpu_busy_pct` measurements.
+  - Added deterministic 5-state `LoadWaveform` classification (`thermal_saturation`, `transient_load_drop`, `steady_high_load`, `low_load`, `normal`) on `BlackboxTailSummary` and `HardwareHealthSummary` (`ecc`, `nvme`, `pcie_aer`, `psu`, `thermal_margin_c`, `summary_line`).
+- **Bounded Cross-Boot History Pattern & 4-Way Fault Attribution Engine (`hwbox-cli/src/history.rs`, `hwbox-decode/src/attribution.rs`, `triage.rs`, `analyze.rs`, `bundle.rs`, `api.rs`)**:
+  - Added read-only `scan_history_pattern` (bounded at `<= 10` incidents, `<= 256 KiB` regular non-symlink `report.json`, deduplicated by crash boot key so same-boot `--force` never inflates counts) detecting `pinned_hardware_target`, `random_core_or_mixed_oc_pattern`, and `recurring_software_module`.
+  - Added deterministic 4-way `assess_attribution` scoring (`software_kernel`, `hardware_oc_suspected`, `hardware_stock_defect`, `external_ops`; winner gate `top >= 40 && margin >= 15`, else `indeterminate`; `High` `>= 70 / >= 30`, `Medium` `>= 50 / >= 20`, `Low` otherwise) surfaced in `report.json`, `hwbox triage`, `hwbox analyze`, `SUMMARY.txt`, and optional `latest_attribution` in `hwbox api status --api 1`.
+- **Backward-Compatible Schema, Docs & Bilingual Manual Sync (`schemas/`, `tests/validate_schemas.py`, `docs/`, `README*.md`)**:
+  - Extended `schemas/report-v1.schema.json` and `schemas/hwbox-api-v1.schema.json` exclusively with optional/nullable `v0.4.0` fields (preserving 100% legacy `v0.3.1`–`v0.3.3` compatibility), added comprehensive positive/negative schema fixtures, and documented the Fault Attribution Guide and OC metadata sidecar across `README.md`, `README.zh-CN.md`, `docs/PROVIDER-PROTOCOL.md`, `docs/ARCHITECTURE.md`, and `docs/API.md`.
+
+### Fixed
+- **Clean `SIGTERM` Watch Shutdown Without Fake Fallback Frames (`hwbox-cli/src/telemetry/{dropin_exec,mod}.rs`, `commands/watch.rs`)**:
+  - Added `execute_dropin_interruptible` and `sample_into_frame_interruptible` so receiving `SIGTERM`/`SIGINT` mid-probe immediately aborts the child process and exits the sampling loop cleanly without falling through to a spurious `native`/`fallback` telemetry frame before emitting `MARKER_SERVICE_STOP` (or `MARKER_SHUTDOWN_SIGNAL` during genuine host shutdown).
+
 ## [0.3.3] - 2026-12-03
 
 Same-boot `--force` previous-boot blackbox ring anchoring & monotonic boot continuity, O(N) 2-state deterministic DP for delayed dual-clock BMC SEL ordering, and production bilingual user manuals (`README.md` + `README.zh-CN.md`).

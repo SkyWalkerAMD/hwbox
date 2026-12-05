@@ -37,7 +37,7 @@ use hwbox_proto::ingest::{
     PROVIDER_EXEC_JSON, PROVIDER_NATIVE, PROVIDER_STATE_FALLBACK, PROVIDER_STATE_OK,
     PROVIDER_TURBOSTAT, THROTTLE_PROCHOT, THROTTLE_PSU_REDUNDANCY_LOST, THROTTLE_THERMAL,
 };
-use hwbox_proto::report::{IncidentKind, RebootCategory, VerdictPriority};
+use hwbox_proto::report::{IncidentKind, IncidentReport, RebootCategory, VerdictPriority};
 use hwbox_proto::udp::{
     compute_packet_hmac, HwboxUdpPacketV1, UDP_OFF_HMAC_SHA256, UDP_OFF_HOSTNAME,
     UDP_OFF_HOSTNAME_LEN,
@@ -7628,4 +7628,1858 @@ fn e2e_41_bmc_dual_clock_delayed_recollect_stepwise_ordering() {
             ]
         );
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_smbios_dmi_with_proc_and_dimm(
+    proc_max_mhz: u16,
+    proc_current_mhz: u16,
+    dimm_handle: u16,
+    dimm_size_mb_ext: u32,
+    dimm_rated_mts: u16,
+    dimm_cfg_mts: u16,
+    device_locator: &str,
+    serial: &str,
+) -> Vec<u8> {
+    // SMBIOS Type 4 Processor (26-byte formatted header + 2 strings)
+    let mut out = vec![0u8; 26];
+    out[0] = 4; // Type 4 Processor
+    out[1] = 26;
+    out[2..4].copy_from_slice(&0x0004u16.to_le_bytes());
+    out[4] = 1; // socket_designation
+    out[16] = 2; // version
+    out[20..22].copy_from_slice(&proc_max_mhz.to_le_bytes());
+    out[22..24].copy_from_slice(&proc_current_mhz.to_le_bytes());
+    for s in ["CPU0", "SimCPU 64-Core"] {
+        out.extend_from_slice(s.as_bytes());
+        out.push(0);
+    }
+    out.push(0);
+
+    out.extend_from_slice(&build_smbios_dmi_with_dimm(
+        dimm_handle,
+        dimm_size_mb_ext,
+        dimm_rated_mts,
+        dimm_cfg_mts,
+        device_locator,
+        "BANK_0",
+        "SimVendor",
+        serial,
+        "PN-SIM-DDR5",
+    ));
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_seeded_history_incident(
+    state_dir: &Path,
+    incident_id: &str,
+    boot_id: &str,
+    prev_boot_id: Option<&str>,
+    priority: &str,
+    category: &str,
+    waveform: Option<&str>,
+    events: Value,
+    mca_faults: Value,
+) {
+    let dir = state_dir.join("incidents").join(incident_id);
+    fs::create_dir_all(&dir).expect("create seeded incident dir");
+    let tail_summary = waveform.map(|wf| {
+        serde_json::json!({
+            "boot_id_hash": boot_id_hash(prev_boot_id.unwrap_or(boot_id)),
+            "matched_frames": 10,
+            "window_sec": 10,
+            "window_frames": 10,
+            "tail_wall_utc": "2025-01-01T01:00:00Z",
+            "tail_mono_ns": 10_000_000_000u64,
+            "provider_kind": "native",
+            "provider_state": "ok",
+            "pkg_power_w": 280.0,
+            "psu_input_w": null,
+            "cpu_temp_c": 70.0,
+            "dimm_temp_c": null,
+            "vrm_temp_c": null,
+            "core_freq_mhz": 4200,
+            "min_vcore_mv": 1150,
+            "delta_pkg_power_w": 0.0,
+            "delta_cpu_busy_pct": 0.0,
+            "throttle_flags": 0,
+            "throttle_reported": true,
+            "missing_metrics": [],
+            "precursor_soft_errors_5m": [],
+            "slope_window_s": 3,
+            "load_waveform": wf
+        })
+    });
+    let rep = serde_json::json!({
+        "schema_version": 1,
+        "incident_id": incident_id,
+        "kind": "boot_collect",
+        "created_at_s": 1_735_689_600,
+        "boot_id": boot_id,
+        "prev_boot_id": prev_boot_id,
+        "host": {
+            "hostname": "node-sim-amd",
+            "kernel": "6.8.0-sim",
+            "arch": "x86_64",
+            "lockdown": "none",
+            "secure_boot": false
+        },
+        "verdict": {
+            "priority": priority,
+            "category": category,
+            "confidence": "high",
+            "summary": format!("{priority} {category}: seeded prior boot incident"),
+            "primary_evidence_ids": [],
+            "secondary_evidence_ids": [],
+            "conflicts": []
+        },
+        "bmc_clock": {
+            "bmc_present": false,
+            "bmc_clock_valid": false,
+            "delta_s": null,
+            "host_sample_s": null,
+            "bmc_sample_s": null
+        },
+        "silent_reset_summary": null,
+        "blackbox_tail_summary": tail_summary,
+        "baseline_snapshot": null,
+        "correlations": [],
+        "timeline": [],
+        "events": events,
+        "collectors_status": [],
+        "mca_faults": mca_faults
+    });
+    let text = serde_json::to_string_pretty(&rep).expect("serialize seeded incident");
+    fs::write(dir.join("report.json"), text).expect("write seeded report.json");
+}
+
+#[test]
+fn e2e_42_kernel_soft_hard_lockup_beats_bmc_reset() {
+    let env = TestEnv::new("42-v040-hard-lockup-beats-bmc-reset");
+    let prev_boot = "b4200000-0000-0000-0000-000000000001";
+    let curr_boot = "b4200000-0000-0000-0000-000000000002";
+    env.write_base_host(curr_boot, "node-sim-01");
+    fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+        .expect("write last_boot_id");
+
+    // Previous-boot kernel error log with NMI hard LOCKUP + RIP [net_drv] + Modules linked in.
+    let kerr_log = "\
+[ 1042.100000] NMI watchdog: Watchdog detected hard LOCKUP on cpu 8
+[ 1042.100010] Modules linked in: net_drv(OE) ext4
+[ 1042.100020] CPU: 8 PID: 412 Comm: kworker/8:1 Tainted: G           OE
+[ 1042.100030] RIP: 0010:net_drv_poll+0x24/0x80 [net_drv]
+";
+    env.write_sysfs("var/log/journal_prev_kernel_err.log", kerr_log.as_bytes());
+
+    // IPMI remote BMC reset (`IPMI_RESTART_CHASSIS_CONTROL`) with zero P1/P2 hardware faults.
+    env.write_sysfs(
+        "hwbox_fixture/ipmi/device_id.bin",
+        &build_ipmi_device_id(2623),
+    );
+    env.write_sysfs("hwbox_fixture/ipmi/restart_cause.bin", &[0x00, 0x01]);
+
+    env.run_collect();
+    let (inc_dir, report) = env.load_latest_report();
+    assert_matches_draft7_schema(
+        "schemas/report-v1.schema.json",
+        &inc_dir.join("report.json"),
+    );
+
+    assert_eq!(report["verdict"]["priority"], "P3");
+    assert_eq!(report["verdict"]["category"], "kernel_software_fault");
+    assert_eq!(report["verdict"]["recovered_via"], "remote_bmc_reset");
+    assert!(
+        report["verdict"]["summary"]
+            .as_str()
+            .unwrap_or_default()
+            .ends_with("(recovered via remote_bmc_reset)"),
+        "expected recovered_via suffix in summary: {}",
+        report["verdict"]["summary"]
+    );
+
+    let sw_faults = report["software_faults"]
+        .as_array()
+        .expect("software_faults array");
+    let hard_lockup = sw_faults
+        .iter()
+        .find(|r| r["kind"] == "hard_lockup")
+        .unwrap_or_else(|| panic!("expected hard_lockup record, got: {sw_faults:?}"));
+    assert_eq!(hard_lockup["culprit_module"], "net_drv");
+    assert_eq!(hard_lockup["rip_symbol"], "net_drv_poll+0x24/0x80");
+    assert_eq!(hard_lockup["cpu_id"], 8);
+
+    assert_eq!(report["attribution"]["primary"], "software_kernel");
+    assert_eq!(report["attribution"]["confidence"], "high");
+}
+
+#[test]
+fn e2e_43_sysrq_reset_not_hardware_fault() {
+    let env = TestEnv::new("43-v040-sysrq-reset");
+    let prev_boot = "b4300000-0000-0000-0000-000000000001";
+    let curr_boot = "b4300000-0000-0000-0000-000000000002";
+    env.write_base_host(curr_boot, "node-sim-01");
+    fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+        .expect("write last_boot_id");
+
+    // Previous-boot kernel log containing SysRq reset (and abrupt blackbox cutoff with no hardware faults).
+    let journal_prev = "\
+1700430000.000000 node-sim-01 kernel: sysrq: Resetting
+";
+    env.write_sysfs("var/log/journal_prev.log", journal_prev.as_bytes());
+
+    let mut frame = IngestFrameV1::new_telemetry(
+        1,
+        prev_boot,
+        50_000_000_000,
+        1_700_429_999_i64 * 1_000_000_000,
+    );
+    frame.set_pkg_power_mw(Some(140_000));
+    frame.set_cpu_temp_max_mc(Some(54_000));
+    env.write_ring(&[frame], 16);
+
+    env.run_collect();
+    let (inc_dir, report) = env.load_latest_report();
+    assert_matches_draft7_schema(
+        "schemas/report-v1.schema.json",
+        &inc_dir.join("report.json"),
+    );
+
+    assert_eq!(report["verdict"]["priority"], "P0");
+    assert_eq!(report["verdict"]["category"], "graceful_shutdown");
+    assert_ne!(report["verdict"]["category"], "silent_hard_reset");
+
+    let sw_faults = report["software_faults"]
+        .as_array()
+        .expect("software_faults array");
+    assert!(
+        sw_faults.iter().any(|r| r["kind"] == "sysrq_reset"),
+        "expected sysrq_reset in software_faults: {sw_faults:?}"
+    );
+    assert_eq!(report["attribution"]["primary"], "external_ops");
+    assert_eq!(report["attribution"]["confidence"], "high");
+}
+
+#[test]
+fn e2e_44_mca_core_vs_memory_channel_domain_split() {
+    // Subcase A: AMD Bank 2 L2 cache MCE + Overclocked posture + steady high-load ring frames
+    // + clean ECC/NVMe/PCIe/PSU -> core_cache_interconnect + hardware_oc_suspected.
+    {
+        let env = TestEnv::new("44a-v040-mca-core-oc");
+        let prev_boot = "b4400000-0000-0000-0000-000000000001";
+        let curr_boot = "b4400000-0000-0000-0000-000000000002";
+        env.write_base_host(curr_boot, "node-sim-amd");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+
+        env.write_sysfs(
+            "proc/cpuinfo",
+            b"processor\t: 0\nvendor_id\t: AuthenticAMD\nmodel name\t: Sim EPYC\n",
+        );
+        let mcelog = "\
+Hardware event. This is not a software error.
+MCE 0
+CPU 4 BANK 2
+STATUS be00000000800136
+TIME 1700440000
+PROCESSOR 2:0x00a10f11
+SOCKET 0 APIC 8
+";
+        env.write_sysfs("var/log/mcelog", mcelog.as_bytes());
+
+        // Overclocked memory posture (6000 configured > 4800 rated)
+        let dmi = build_smbios_dmi_with_proc_and_dimm(
+            4800,
+            2600,
+            0x001A,
+            65536,
+            4800,
+            6000,
+            "DIMM_A1",
+            "SN-SIM-4401",
+        );
+        env.write_sysfs("sys/firmware/dmi/tables/DMI", &dmi);
+
+        // Clean ECC, NVMe/block, and PCIe AER peripherals
+        env.write_sysfs(
+            "sys/devices/system/edac/mc/mc0/dimm0/dimm_label",
+            b"DIMM_A1\n",
+        );
+        env.write_sysfs("sys/devices/system/edac/mc/mc0/dimm0/dimm_ce_count", b"0\n");
+        env.write_sysfs("sys/devices/system/edac/mc/mc0/dimm0/dimm_ue_count", b"0\n");
+        write_block_fixture(&env, "nvme0n1", 0, 1_000_000_000, Some(0), "0x0");
+        write_pcie_fixture(
+            &env,
+            "0000_01_00.0",
+            "0x1022",
+            "0x1483",
+            "0x010802",
+            4,
+            4,
+            None,
+            None,
+        );
+
+        // Steady high-load pre-death ring frames with redundant PSU & healthy thermal margin
+        let mut frames = Vec::new();
+        let base_wall = 1_700_440_000_i64;
+        for i in 0..8u64 {
+            let mut f = IngestFrameV1::new_telemetry(
+                1 + i,
+                prev_boot,
+                (100 + i) * 1_000_000_000,
+                (base_wall + i as i64) * 1_000_000_000,
+            );
+            f.set_pkg_power_mw(Some(320_000));
+            f.set_psu_input_mw(Some(540_000));
+            f.set_cpu_temp_max_mc(Some(76_000));
+            f.set_tjmax_mc(Some(100_000));
+            f.set_cpu_busy_bp(Some(9_600));
+            f.set_throttle_flags(Some(0));
+            frames.push(f);
+        }
+        env.write_ring(&frames, 32);
+
+        env.run_collect();
+        let (_inc_dir, report) = env.load_latest_report();
+        let mca_faults = report["mca_faults"].as_array().expect("mca_faults array");
+        assert!(
+            mca_faults
+                .iter()
+                .any(|m| m["domain"] == "core_cache_interconnect" && m["bank"] == 2),
+            "expected AMD Bank 2 core_cache_interconnect MCE: {mca_faults:?}"
+        );
+        assert_eq!(report["oc_posture"]["status"], "overclocked");
+        assert_eq!(report["hardware_health"]["ecc"], "clean");
+        assert_eq!(report["hardware_health"]["nvme"], "clean");
+        assert_eq!(report["hardware_health"]["pcie_aer"], "clean");
+        assert_eq!(report["hardware_health"]["psu"], "redundant");
+        assert_eq!(report["attribution"]["primary"], "hardware_oc_suspected");
+        assert_eq!(report["attribution"]["confidence"], "high");
+    }
+
+    // Subcase B: MemoryChannel MCACOD MCE + EDAC UE (with DIMM slot) + Stock posture ->
+    // memory_channel + hardware_stock_defect.
+    {
+        let env = TestEnv::new("44b-v040-mca-mem-stock");
+        let prev_boot = "b4400000-0000-0000-0000-000000000003";
+        let curr_boot = "b4400000-0000-0000-0000-000000000004";
+        env.write_base_host(curr_boot, "node-sim-w790");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+
+        env.write_sysfs(
+            "proc/cpuinfo",
+            b"processor\t: 0\nvendor_id\t: GenuineIntel\nmodel name\t: Sim Xeon\n",
+        );
+        let mcelog = "\
+Hardware event. This is not a software error.
+MCE 0
+CPU 2 BANK 7
+STATUS b200000000010090
+TIME 1700440100
+PROCESSOR 0:0x000806f8
+SOCKET 0 APIC 4
+Memory controller iMC0 channel 1 DIMM_B1
+";
+        env.write_sysfs("var/log/mcelog", mcelog.as_bytes());
+
+        // Stock SMBIOS Type 17 (4800 == 4800) + EDAC UE on DIMM_B1
+        let dmi = build_smbios_dmi_with_proc_and_dimm(
+            4800,
+            2400,
+            0x001B,
+            65536,
+            4800,
+            4800,
+            "DIMM_B1",
+            "SN-SIM-4402",
+        );
+        env.write_sysfs("sys/firmware/dmi/tables/DMI", &dmi);
+        env.write_sysfs(
+            "sys/devices/system/edac/mc/mc0/dimm0/dimm_label",
+            b"DIMM_B1\n",
+        );
+        env.write_sysfs("sys/devices/system/edac/mc/mc0/dimm0/dimm_ce_count", b"0\n");
+        env.write_sysfs("sys/devices/system/edac/mc/mc0/dimm0/dimm_ue_count", b"2\n");
+
+        env.run_collect();
+        let (_inc_dir, report) = env.load_latest_report();
+        let mca_faults = report["mca_faults"].as_array().expect("mca_faults array");
+        assert!(
+            mca_faults
+                .iter()
+                .any(|m| m["domain"] == "memory_channel" && m["dimm_slot"] == "DIMM_B1"),
+            "expected memory_channel MCE on DIMM_B1: {mca_faults:?}"
+        );
+        assert_eq!(report["oc_posture"]["status"], "stock");
+        assert_eq!(report["verdict"]["category"], "memory_ecc_ue");
+        assert_eq!(report["attribution"]["primary"], "hardware_stock_defect");
+        assert_eq!(report["attribution"]["confidence"], "high");
+    }
+
+    // Subcase C (M10 mutation guard): Overclocked posture + high-load ring frames (+35 + +25 = +60 OC)
+    // alongside MemoryChannel MCE + EDAC UE (+55 stock) MUST apply the -45 peripheral penalty to
+    // `hardware_oc_suspected` so `hardware_stock_defect` (55) decisively beats `hardware_oc_suspected` (15).
+    {
+        let env = TestEnv::new("44c-v040-m10-peripheral-penalty");
+        let prev_boot = "b4400000-0000-0000-0000-000000000005";
+        let curr_boot = "b4400000-0000-0000-0000-000000000006";
+        env.write_base_host(curr_boot, "node-sim-w790");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+
+        env.write_sysfs(
+            "proc/cpuinfo",
+            b"processor\t: 0\nvendor_id\t: GenuineIntel\nmodel name\t: Sim Xeon\n",
+        );
+        let mcelog = "\
+Hardware event. This is not a software error.
+MCE 0
+CPU 2 BANK 7
+STATUS b200000000010090
+TIME 1700440200
+PROCESSOR 0:0x000806f8
+SOCKET 0 APIC 4
+Memory controller iMC0 channel 1 DIMM_B1
+";
+        env.write_sysfs("var/log/mcelog", mcelog.as_bytes());
+
+        // Overclocked memory posture (6000 > 4800) + high-load frames, PLUS physical EDAC UE on DIMM_B1.
+        let dmi = build_smbios_dmi_with_proc_and_dimm(
+            4800,
+            2400,
+            0x001B,
+            65536,
+            4800,
+            6000,
+            "DIMM_B1",
+            "SN-SIM-4403",
+        );
+        env.write_sysfs("sys/firmware/dmi/tables/DMI", &dmi);
+        env.write_sysfs(
+            "sys/devices/system/edac/mc/mc0/dimm0/dimm_label",
+            b"DIMM_B1\n",
+        );
+        env.write_sysfs("sys/devices/system/edac/mc/mc0/dimm0/dimm_ce_count", b"0\n");
+        env.write_sysfs("sys/devices/system/edac/mc/mc0/dimm0/dimm_ue_count", b"2\n");
+
+        let mut frames = Vec::new();
+        let base_wall = 1_700_440_200_i64;
+        for i in 0..6u64 {
+            let mut f = IngestFrameV1::new_telemetry(
+                1 + i,
+                prev_boot,
+                (100 + i) * 1_000_000_000,
+                (base_wall + i as i64) * 1_000_000_000,
+            );
+            f.set_pkg_power_mw(Some(310_000));
+            f.set_cpu_temp_max_mc(Some(72_000));
+            f.set_tjmax_mc(Some(100_000));
+            f.set_cpu_busy_bp(Some(9_500));
+            frames.push(f);
+        }
+        env.write_ring(&frames, 32);
+
+        env.run_collect();
+        let (_inc_dir, report) = env.load_latest_report();
+        assert_eq!(report["oc_posture"]["status"], "overclocked");
+        assert_eq!(
+            report["attribution"]["primary"], "hardware_stock_defect",
+            "peripheral memory defect must beat OC hypothesis via -45 penalty: {}",
+            report["attribution"]
+        );
+        let evidence = report["attribution"]["evidence"]
+            .as_array()
+            .expect("attribution.evidence array");
+        assert!(
+            evidence
+                .iter()
+                .any(|e| e["target"] == "hardware_oc_suspected" && e["delta"] == -45),
+            "expected -45 peripheral penalty targeting hardware_oc_suspected in evidence: {evidence:?}"
+        );
+        let stock_score = report["attribution"]["scores"]["hardware_stock_defect"]
+            .as_i64()
+            .expect("hardware_stock_defect score");
+        let oc_score = report["attribution"]["scores"]["hardware_oc_suspected"]
+            .as_i64()
+            .expect("hardware_oc_suspected score");
+        assert!(
+            stock_score > oc_score,
+            "expected stock_score ({stock_score}) > oc_score ({oc_score}) after -45 penalty"
+        );
+    }
+}
+
+#[test]
+fn e2e_45_oc_posture_stock_turbo_not_false_positive() {
+    // Subcase A (Stock Turbo anti-FP): Type 4 + Type 17 rated == configured (4800 == 4800),
+    // RAPL PL1/peak within TDP (NTFS-safe intel-rapl_0), base_frequency=2400 MHz while ring
+    // frames observe normal turbo 4200 MHz -> MUST remain `stock`, NEVER `overclocked`.
+    {
+        let env = TestEnv::new("45a-v040-stock-turbo");
+        let prev_boot = "b4500000-0000-0000-0000-000000000001";
+        let curr_boot = "b4500000-0000-0000-0000-000000000002";
+        env.write_base_host(curr_boot, "node-sim-w790");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+
+        let dmi = build_smbios_dmi_with_proc_and_dimm(
+            4800,
+            2400,
+            0x001A,
+            65536,
+            4800,
+            4800,
+            "DIMM_A1",
+            "SN-SIM-4501",
+        );
+        env.write_sysfs("sys/firmware/dmi/tables/DMI", &dmi);
+        env.write_sysfs(
+            "sys/devices/system/cpu/cpu0/cpufreq/base_frequency",
+            b"2400000\n",
+        );
+        env.write_sysfs(
+            "sys/class/powercap/intel-rapl_0/constraint_0_max_power_uw",
+            b"350000000\n",
+        );
+        env.write_sysfs(
+            "sys/class/powercap/intel-rapl_0/constraint_0_power_limit_uw",
+            b"350000000\n",
+        );
+        env.write_sysfs(
+            "sys/class/powercap/intel-rapl_0/constraint_1_power_limit_uw",
+            b"420000000\n",
+        );
+
+        let mut frames = Vec::new();
+        let base_wall = 1_700_450_000_i64;
+        for i in 0..5u64 {
+            let mut f = IngestFrameV1::new_telemetry(
+                1 + i,
+                prev_boot,
+                (100 + i) * 1_000_000_000,
+                (base_wall + i as i64) * 1_000_000_000,
+            );
+            f.set_pkg_power_mw(Some(330_000));
+            f.set_core_mhz_avg(Some(3_900));
+            f.set_core_mhz_max(Some(4_200));
+            f.set_cpu_temp_max_mc(Some(72_000));
+            frames.push(f);
+        }
+        env.write_ring(&frames, 32);
+
+        env.run_collect();
+        let (_inc_dir, report) = env.load_latest_report();
+        assert_eq!(report["oc_posture"]["status"], "stock");
+        assert_eq!(report["oc_posture"]["base_freq_mhz"], 2400);
+        assert_eq!(report["oc_posture"]["peak_observed_freq_mhz"], 4200);
+        assert_eq!(report["oc_posture"]["mem_rated_mts"], 4800);
+        assert_eq!(report["oc_posture"]["mem_configured_mts"], 4800);
+        assert!(
+            report["oc_posture"]["signals"]
+                .as_array()
+                .expect("signals array")
+                .is_empty(),
+            "stock turbo must produce zero OC signals: {}",
+            report["oc_posture"]
+        );
+    }
+
+    // Subcase B (Memory OC): SMBIOS Type 17 configured 6000 > rated 4800 -> `overclocked`.
+    {
+        let env = TestEnv::new("45b-v040-mem-oc");
+        let prev_boot = "b4500000-0000-0000-0000-000000000003";
+        let curr_boot = "b4500000-0000-0000-0000-000000000004";
+        env.write_base_host(curr_boot, "node-sim-w790");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+
+        let dmi = build_smbios_dmi_with_proc_and_dimm(
+            4800,
+            2400,
+            0x001A,
+            65536,
+            4800,
+            6000,
+            "DIMM_A1",
+            "SN-SIM-4502",
+        );
+        env.write_sysfs("sys/firmware/dmi/tables/DMI", &dmi);
+
+        env.run_collect();
+        let (_inc_dir, report) = env.load_latest_report();
+        assert_eq!(report["oc_posture"]["status"], "overclocked");
+        let signals: Vec<&str> = report["oc_posture"]["signals"]
+            .as_array()
+            .expect("signals")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            signals.contains(&"mem_oc"),
+            "expected mem_oc signal: {signals:?}"
+        );
+    }
+
+    // Subcase C (Power Unlocked & Peak Power > 1.15x TDP):
+    // C1: RAPL PL1 (450W) > spec_tdp * 1.15 (402.5W) with peak (320W) within spec -> `power_unlocked`.
+    {
+        let env = TestEnv::new("45c1-v040-pl1-unlocked");
+        let prev_boot = "b4500000-0000-0000-0000-000000000005";
+        let curr_boot = "b4500000-0000-0000-0000-000000000006";
+        env.write_base_host(curr_boot, "node-sim-w790");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+
+        env.write_sysfs(
+            "sys/class/powercap/intel-rapl_0/constraint_0_max_power_uw",
+            b"350000000\n",
+        );
+        env.write_sysfs(
+            "sys/class/powercap/intel-rapl_0/constraint_0_power_limit_uw",
+            b"450000000\n",
+        );
+        let mut f = IngestFrameV1::new_telemetry(
+            1,
+            prev_boot,
+            100_000_000_000,
+            1_700_450_100_i64 * 1_000_000_000,
+        );
+        f.set_pkg_power_mw(Some(320_000));
+        env.write_ring(&[f], 16);
+
+        env.run_collect();
+        let (_inc_dir, report) = env.load_latest_report();
+        assert_eq!(report["oc_posture"]["status"], "power_unlocked");
+        let signals: Vec<&str> = report["oc_posture"]["signals"]
+            .as_array()
+            .expect("signals")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            signals.contains(&"pl1_unlocked"),
+            "expected pl1_unlocked signal: {signals:?}"
+        );
+    }
+
+    // C2: Peak observed package power (460W) > spec_tdp * 1.15 (402.5W) -> `overclocked`.
+    {
+        let env = TestEnv::new("45c2-v040-peak-above-spec");
+        let prev_boot = "b4500000-0000-0000-0000-000000000007";
+        let curr_boot = "b4500000-0000-0000-0000-000000000008";
+        env.write_base_host(curr_boot, "node-sim-w790");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+
+        env.write_sysfs(
+            "sys/class/powercap/intel-rapl_0/constraint_0_max_power_uw",
+            b"350000000\n",
+        );
+        env.write_sysfs(
+            "sys/class/powercap/intel-rapl_0/constraint_0_power_limit_uw",
+            b"500000000\n",
+        );
+        let mut f = IngestFrameV1::new_telemetry(
+            1,
+            prev_boot,
+            100_000_000_000,
+            1_700_450_200_i64 * 1_000_000_000,
+        );
+        f.set_pkg_power_mw(Some(460_000));
+        env.write_ring(&[f], 16);
+
+        env.run_collect();
+        let (_inc_dir, report) = env.load_latest_report();
+        assert_eq!(report["oc_posture"]["status"], "overclocked");
+        let signals: Vec<&str> = report["oc_posture"]["signals"]
+            .as_array()
+            .expect("signals")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            signals.contains(&"power_above_spec") && signals.contains(&"pl1_unlocked"),
+            "expected power_above_spec & pl1_unlocked signals: {signals:?}"
+        );
+    }
+}
+
+#[test]
+fn e2e_46_dropin_oc_metadata_sidecar_and_transient_co_fingerprint() {
+    // Subcase A: Drop-in provider exposing telemetry + all 6 optional OC metadata fields
+    // (Curve Optimizer / undervolt profile: oc_active=false, vcore_offset_mv=-25,
+    // co_profile="all-core -20", bclk_mhz=100.0, fclk_mhz=2133, ppt_limit_w=350.0).
+    // Verifies doctor --test-providers --json, watch --once sidecar persistence,
+    // cross-boot load by collect, undervolted_or_co posture, transient_load_drop waveform,
+    // and hardware_oc_suspected attribution.
+    {
+        let env = TestEnv::new("46a-v040-oc-sidecar-co-transient");
+        let boot_a = "b4600000-0000-0000-0000-000000000001";
+        let boot_b = "b4600000-0000-0000-0000-000000000002";
+        env.write_base_host(boot_a, "node-sim-amd");
+
+        let payload_path = env.root.join("oc_probe_co.json");
+        fs::write(
+            &payload_path,
+            r#"{
+  "ok": true,
+  "data": {
+    "pkg_w": 285.0,
+    "cpu_c": 74.0,
+    "tjmax_c": 100.0,
+    "cpu_busy_pct": 95.0,
+    "oc_active": false,
+    "vcore_offset_mv": -25,
+    "co_profile": "all-core -20",
+    "bclk_mhz": 100.0,
+    "fclk_mhz": 2133,
+    "ppt_limit_w": 350.0
+  }
+}"#,
+        )
+        .expect("write oc_probe_co.json");
+
+        let dropin_path = env.providers_dir.join("10-sim-oc-probe.toml");
+        let dropin = format!(
+            "name = \"sim-oc-probe\"\n\
+             priority = 10\n\
+             enabled = true\n\
+             command = {}\n\
+             ok_pointer = \"/ok\"\n\
+             require_root_owned = false\n\
+             \n\
+             [map]\n\
+             pkg_power_w = \"/data/pkg_w\"\n\
+             cpu_temp_max_c = \"/data/cpu_c\"\n\
+             tjmax_c = \"/data/tjmax_c\"\n\
+             cpu_busy_pct = \"/data/cpu_busy_pct\"\n\
+             oc_active = \"/data/oc_active\"\n\
+             vcore_offset_mv = \"/data/vcore_offset_mv\"\n\
+             co_profile = \"/data/co_profile\"\n\
+             bclk_mhz = \"/data/bclk_mhz\"\n\
+             fclk_mhz = \"/data/fclk_mhz\"\n\
+             ppt_limit_w = \"/data/ppt_limit_w\"\n",
+            toml_string_array(&json_print_command(&payload_path)),
+        );
+        fs::write(&dropin_path, dropin).expect("write 10-sim-oc-probe.toml");
+        env.write_config(&[&env.providers_dir], None, 50);
+
+        let cfg = env.config_path.to_string_lossy().into_owned();
+        let state = env.state_dir.to_string_lossy().into_owned();
+
+        // 1. Verify `hwbox doctor --test-providers --json` reports all 6 OC metadata fields.
+        let doc_out = env.run_hwbox(&[
+            "doctor",
+            "--test-providers",
+            "--json",
+            "--config",
+            &cfg,
+            "--state-dir",
+            &state,
+        ]);
+        assert!(
+            doc_out.status.success(),
+            "doctor --test-providers failed: {}",
+            String::from_utf8_lossy(&doc_out.stderr)
+        );
+        let doc_json: Value = serde_json::from_slice(&doc_out.stdout).expect("parse doctor json");
+        let oc_meta = &doc_json["provider_tests"][0]["oc_meta"];
+        assert_eq!(oc_meta["oc_active"], false);
+        assert_eq!(oc_meta["vcore_offset_mv"], -25);
+        assert_eq!(oc_meta["co_profile"], "all-core -20");
+        assert!((oc_meta["bclk_mhz"].as_f64().unwrap() - 100.0).abs() < 1e-3);
+        assert_eq!(oc_meta["fclk_mhz"], 2133);
+        assert!((oc_meta["ppt_limit_w"].as_f64().unwrap() - 350.0).abs() < 1e-3);
+
+        // 2. Run `hwbox watch --once` on boot A to persist `provider_oc_baseline.json`.
+        let watch_out =
+            env.run_hwbox(&["watch", "--once", "--config", &cfg, "--state-dir", &state]);
+        assert!(
+            watch_out.status.success(),
+            "watch --once failed: {}",
+            String::from_utf8_lossy(&watch_out.stderr)
+        );
+        let sidecar_path = env.state_dir.join("provider_oc_baseline.json");
+        assert!(
+            sidecar_path.is_file(),
+            "expected watch to persist {}",
+            sidecar_path.display()
+        );
+        let sidecar_json: Value =
+            serde_json::from_str(&fs::read_to_string(&sidecar_path).expect("read sidecar"))
+                .expect("parse sidecar");
+        let boot_a_key = format!("{:016x}", boot_id_hash(boot_a));
+        assert!(
+            sidecar_json["boots"].get(&boot_a_key).is_some(),
+            "expected boot_a hash key {boot_a_key} in provider_oc_baseline.json: {sidecar_json}"
+        );
+
+        // 3. Append 10s pre-death ring frames for boot A showing sharp transient load drop
+        //    (98%/290W -> 12%/65W), remove the drop-in so collect must load boot A's sidecar,
+        //    switch boot_id to boot B, and run `hwbox collect`.
+        let mut ring_frames = read_ring_frames(&env.state_dir.join("blackbox.ring"));
+        let last = ring_frames.last().expect("watch frame").clone();
+        for i in 1..=10u64 {
+            let mut f = IngestFrameV1::new_telemetry(
+                last.seq + i,
+                boot_a,
+                last.mono_ns.saturating_add(i * 1_000_000_000),
+                last.wall_ns.saturating_add((i as i64) * 1_000_000_000),
+            );
+            if i <= 8 {
+                f.set_cpu_busy_bp(Some(9_800));
+                f.set_pkg_power_mw(Some(290_000));
+                f.set_cpu_temp_max_mc(Some(76_000));
+            } else {
+                f.set_cpu_busy_bp(Some(1_200));
+                f.set_pkg_power_mw(Some(65_000));
+                f.set_cpu_temp_max_mc(Some(58_000));
+            }
+            f.set_tjmax_mc(Some(100_000));
+            f.set_psu_input_mw(Some(450_000));
+            f.set_throttle_flags(Some(0));
+            ring_frames.push(f);
+        }
+        env.write_ring(&ring_frames, 64);
+
+        // Remove drop-in before boot B collect to prove OC metadata is loaded from sidecar.
+        fs::remove_file(&dropin_path).expect("remove drop-in before boot B collect");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{boot_a}\n"))
+            .expect("write last_boot_id");
+        env.write_base_host(boot_b, "node-sim-amd");
+        env.run_collect();
+
+        let (inc_dir, report) = env.load_latest_report();
+        assert_matches_draft7_schema(
+            "schemas/report-v1.schema.json",
+            &inc_dir.join("report.json"),
+        );
+
+        assert_eq!(report["verdict"]["priority"], "P4");
+        assert_eq!(report["verdict"]["category"], "silent_hard_reset");
+        assert_eq!(report["oc_posture"]["status"], "undervolted_or_co");
+        let pmeta = &report["oc_posture"]["provider_meta"];
+        assert_eq!(pmeta["vcore_offset_mv"], -25);
+        assert_eq!(pmeta["co_profile"], "all-core -20");
+        assert_eq!(pmeta["fclk_mhz"], 2133);
+        assert!((pmeta["bclk_mhz"].as_f64().unwrap() - 100.0).abs() < 1e-3);
+        assert!((pmeta["ppt_limit_w"].as_f64().unwrap() - 350.0).abs() < 1e-3);
+        assert_eq!(
+            report["blackbox_tail_summary"]["load_waveform"],
+            "transient_load_drop"
+        );
+        assert_eq!(report["attribution"]["primary"], "hardware_oc_suspected");
+        assert_eq!(report["attribution"]["confidence"], "high");
+    }
+
+    // Subcase B: Same 6 fields with explicit `oc_active: true` elevates posture to `overclocked`
+    // while retaining all 6 fields in both `doctor --test-providers --json` and `collect`.
+    {
+        let env = TestEnv::new("46b-v040-oc-sidecar-active-true");
+        let boot_a = "b4600000-0000-0000-0000-000000000003";
+        let boot_b = "b4600000-0000-0000-0000-000000000004";
+        env.write_base_host(boot_a, "node-sim-amd");
+
+        let payload_path = env.root.join("oc_probe_active.json");
+        fs::write(
+            &payload_path,
+            r#"{
+  "ok": true,
+  "data": {
+    "pkg_w": 290.0,
+    "cpu_c": 75.0,
+    "oc_active": true,
+    "vcore_offset_mv": -25,
+    "co_profile": "all-core -20",
+    "bclk_mhz": 100.0,
+    "fclk_mhz": 2133,
+    "ppt_limit_w": 350.0
+  }
+}"#,
+        )
+        .expect("write oc_probe_active.json");
+        let dropin = format!(
+            "name = \"sim-oc-probe\"\n\
+             priority = 10\n\
+             enabled = true\n\
+             command = {}\n\
+             ok_pointer = \"/ok\"\n\
+             require_root_owned = false\n\
+             \n\
+             [map]\n\
+             pkg_power_w = \"/data/pkg_w\"\n\
+             cpu_temp_max_c = \"/data/cpu_c\"\n\
+             oc_active = \"/data/oc_active\"\n\
+             vcore_offset_mv = \"/data/vcore_offset_mv\"\n\
+             co_profile = \"/data/co_profile\"\n\
+             bclk_mhz = \"/data/bclk_mhz\"\n\
+             fclk_mhz = \"/data/fclk_mhz\"\n\
+             ppt_limit_w = \"/data/ppt_limit_w\"\n",
+            toml_string_array(&json_print_command(&payload_path)),
+        );
+        fs::write(env.providers_dir.join("10-sim-oc-active.toml"), dropin)
+            .expect("write 10-sim-oc-active.toml");
+        env.write_config(&[&env.providers_dir], None, 50);
+
+        let cfg = env.config_path.to_string_lossy().into_owned();
+        let state = env.state_dir.to_string_lossy().into_owned();
+        let doc_out = env.run_hwbox(&[
+            "doctor",
+            "--test-providers",
+            "--json",
+            "--config",
+            &cfg,
+            "--state-dir",
+            &state,
+        ]);
+        assert!(doc_out.status.success());
+        let doc_json: Value = serde_json::from_slice(&doc_out.stdout).expect("parse doctor json");
+        assert_eq!(doc_json["provider_tests"][0]["oc_meta"]["oc_active"], true);
+
+        let w_out = env.run_hwbox(&["watch", "--once", "--config", &cfg, "--state-dir", &state]);
+        assert!(w_out.status.success());
+
+        fs::write(env.state_dir.join("last_boot_id"), format!("{boot_a}\n"))
+            .expect("write last_boot_id");
+        env.write_base_host(boot_b, "node-sim-amd");
+        env.run_collect();
+
+        let (_inc_dir, report) = env.load_latest_report();
+        assert_eq!(report["oc_posture"]["status"], "overclocked");
+        assert_eq!(report["oc_posture"]["provider_meta"]["oc_active"], true);
+        let signals: Vec<&str> = report["oc_posture"]["signals"]
+            .as_array()
+            .expect("signals")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            signals.contains(&"provider_oc_active") && signals.contains(&"provider_undervolt"),
+            "expected provider_oc_active and provider_undervolt signals: {signals:?}"
+        );
+    }
+}
+
+#[test]
+fn e2e_47_adaptive_slope_window_for_slow_probe() {
+    // Case A: 2.2s slow-probe cadence with rising power/temp/busy -> slope_window_s >= 5
+    // and non-null delta_pkg_power_w / delta_cpu_busy_pct across both `collect` and `analyze --ring`.
+    {
+        let env = TestEnv::new("47a-v040-slow-probe-2p2s");
+        let prev_boot = "b4700000-0000-0000-0000-000000000001";
+        let curr_boot = "b4700000-0000-0000-0000-000000000002";
+        env.write_base_host(curr_boot, "node-sim-w790");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+
+        let base_wall_ns = 1_700_470_000_i64 * 1_000_000_000;
+        let step_ns: u64 = 2_200_000_000;
+        let mut frames = Vec::new();
+        for i in 0..6u64 {
+            let mut f = IngestFrameV1::new_telemetry(
+                1 + i,
+                prev_boot,
+                100_000_000_000 + i * step_ns,
+                base_wall_ns + (i as i64) * (step_ns as i64),
+            );
+            f.set_pkg_power_mw(Some(150_000 + (i as u32) * 30_000));
+            f.set_cpu_temp_max_mc(Some(55_000 + (i as i32) * 5_000));
+            f.set_tjmax_mc(Some(100_000));
+            f.set_cpu_busy_bp(Some(4_000 + (i as u16) * 1_000));
+            frames.push(f);
+        }
+        env.write_ring(&frames, 32);
+
+        env.run_collect();
+        let (_inc_dir, report) = env.load_latest_report();
+        let tail = &report["blackbox_tail_summary"];
+        let slope_s = tail["slope_window_s"]
+            .as_u64()
+            .expect("collect slope_window_s");
+        assert!(
+            slope_s >= 5,
+            "expected adaptive slope_window_s >= 5 for 2.2s cadence, got {slope_s}"
+        );
+        let d_pkg = tail["delta_pkg_power_w"]
+            .as_f64()
+            .expect("expected non-null delta_pkg_power_w for 2.2s cadence");
+        let d_busy = tail["delta_cpu_busy_pct"]
+            .as_f64()
+            .expect("expected non-null delta_cpu_busy_pct for 2.2s cadence");
+        assert!(d_pkg > 0.0, "expected positive rising dPkg Power: {d_pkg}");
+        assert!(d_busy > 0.0, "expected positive rising dCPU Busy: {d_busy}");
+
+        let ring_path = env.state_dir.join("blackbox.ring");
+        let ring_str = ring_path.to_string_lossy().into_owned();
+        let an_out = env.run_hwbox(&["analyze", "--ring", &ring_str, "--json"]);
+        assert!(
+            an_out.status.success(),
+            "analyze --ring --json failed: {}",
+            String::from_utf8_lossy(&an_out.stderr)
+        );
+        let an_json: Value = serde_json::from_slice(&an_out.stdout).expect("parse ring json");
+        let an_tail = &an_json["blackbox_tail_summary"];
+        assert!(an_tail["slope_window_s"].as_u64().unwrap_or(0) >= 5);
+        assert!(an_tail["delta_pkg_power_w"].is_number());
+        assert!(an_tail["delta_cpu_busy_pct"].is_number());
+    }
+
+    // Case B: 1.0s cadence -> slope_window_s == 3 and non-null slope fields.
+    {
+        let env = TestEnv::new("47b-v040-fast-probe-1p0s");
+        let prev_boot = "b4700000-0000-0000-0000-000000000003";
+        let curr_boot = "b4700000-0000-0000-0000-000000000004";
+        env.write_base_host(curr_boot, "node-sim-w790");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+
+        let base_wall_ns = 1_700_471_000_i64 * 1_000_000_000;
+        let step_ns: u64 = 1_000_000_000;
+        let mut frames = Vec::new();
+        for i in 0..6u64 {
+            let mut f = IngestFrameV1::new_telemetry(
+                1 + i,
+                prev_boot,
+                100_000_000_000 + i * step_ns,
+                base_wall_ns + (i as i64) * (step_ns as i64),
+            );
+            f.set_pkg_power_mw(Some(200_000 + (i as u32) * 15_000));
+            f.set_cpu_temp_max_mc(Some(60_000 + (i as i32) * 2_000));
+            f.set_tjmax_mc(Some(100_000));
+            f.set_cpu_busy_bp(Some(5_000 + (i as u16) * 500));
+            frames.push(f);
+        }
+        env.write_ring(&frames, 32);
+
+        env.run_collect();
+        let (_inc_dir, report) = env.load_latest_report();
+        let tail = &report["blackbox_tail_summary"];
+        assert_eq!(tail["slope_window_s"], 3);
+        assert!(tail["delta_pkg_power_w"].as_f64().is_some());
+        assert!(tail["delta_cpu_busy_pct"].as_f64().is_some());
+
+        let ring_path = env.state_dir.join("blackbox.ring");
+        let ring_str = ring_path.to_string_lossy().into_owned();
+        let an_out = env.run_hwbox(&["analyze", "--ring", &ring_str, "--json"]);
+        assert!(an_out.status.success());
+        let an_json: Value = serde_json::from_slice(&an_out.stdout).expect("parse ring json");
+        assert_eq!(an_json["blackbox_tail_summary"]["slope_window_s"], 3);
+        assert!(an_json["blackbox_tail_summary"]["delta_pkg_power_w"].is_number());
+        assert!(an_json["blackbox_tail_summary"]["delta_cpu_busy_pct"].is_number());
+    }
+}
+
+#[test]
+fn e2e_48_watch_sigterm_no_fallback_pollution() {
+    // Note: Cross-platform interruptible stop-flag behavior (killing a mid-flight slow drop-in
+    // without writing PROVIDER_STATE_FALLBACK) is additionally mutation-verified via unit test
+    // `watch_interrupt_during_slow_dropin_writes_no_fallback_frame_and_emits_service_stop`.
+
+    // Linux: real SIGTERM (`kill -TERM`) sent to live `hwbox watch` during slow `sleep 5` drop-in.
+    #[cfg(target_os = "linux")]
+    {
+        let env = TestEnv::new("48a-v040-watch-sigterm-linux");
+        env.write_base_host("b4800000-0000-0000-0000-000000000001", "node-sim-01");
+
+        let sleep_bin = fs::canonicalize("/bin/sleep")
+            .or_else(|_| fs::canonicalize("/usr/bin/sleep"))
+            .expect("locate canonical sleep binary");
+        let slow_cmd = vec![sleep_bin.to_string_lossy().into_owned(), "5".to_string()];
+        let dropin = format!(
+            "name = \"slow-sigterm-probe\"\n\
+             priority = 10\n\
+             enabled = true\n\
+             command = {}\n\
+             timeout_ms = 4000\n\
+             require_root_owned = false\n\
+             \n\
+             [map]\n\
+             pkg_power_w = \"/pkg_w\"\n",
+            toml_string_array(&slow_cmd),
+        );
+        fs::write(env.providers_dir.join("10-slow-sigterm.toml"), dropin)
+            .expect("write 10-slow-sigterm.toml");
+        env.write_config(&[&env.providers_dir], None, 1000);
+
+        let cfg = env.config_path.to_string_lossy().into_owned();
+        let state = env.state_dir.to_string_lossy().into_owned();
+        let child = Command::new(hwbox_bin())
+            .args(["watch", "--config", &cfg, "--state-dir", &state])
+            .env("HWBOX_SYSFS_ROOT", &env.sysroot)
+            .env("HWBOX_HOST_SHUTTING_DOWN", "0")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn hwbox watch");
+        let pid = child.id();
+        let mut watch = ChildGuard::new(child);
+
+        let ring_path = env.state_dir.join("blackbox.ring");
+        let start_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if ring_path.is_file() {
+                let frames = read_ring_frames(&ring_path);
+                if frames.iter().any(|f| {
+                    f.frame_type == FRAME_TYPE_MARKER && f.marker_code == MARKER_WATCH_START
+                }) {
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < start_deadline,
+                "timed out waiting for MARKER_WATCH_START before SIGTERM"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // Allow watch to enter the slow `sleep 5` drop-in, then deliver real SIGTERM.
+        thread::sleep(Duration::from_millis(250));
+        let kill_status = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .expect("send SIGTERM via kill");
+        assert!(kill_status.success(), "kill -TERM {pid} failed");
+
+        let exit_status = watch.wait_with_timeout(Duration::from_secs(3));
+        assert!(
+            exit_status.success(),
+            "hwbox watch did not exit 0 on SIGTERM: {exit_status:?}"
+        );
+
+        let frames = read_ring_frames(&ring_path);
+        assert!(
+            frames.len() >= 2,
+            "expected at least start + stop markers in blackbox.ring: {frames:?}"
+        );
+        let tail = frames.last().expect("tail frame");
+        assert_eq!(tail.frame_type, FRAME_TYPE_MARKER);
+        assert!(
+            tail.marker_code == MARKER_SERVICE_STOP || tail.marker_code == MARKER_SHUTDOWN_SIGNAL,
+            "expected tail MARKER_SERVICE_STOP or MARKER_SHUTDOWN_SIGNAL, got {}",
+            tail.marker_code
+        );
+        assert!(
+            !frames
+                .iter()
+                .any(|f| f.provider_state == PROVIDER_STATE_FALLBACK),
+            "SIGTERM during slow drop-in must NEVER write a PROVIDER_STATE_FALLBACK frame: {frames:?}"
+        );
+    }
+
+    // All platforms (Windows + Linux): valid exec-json drop-in under `hwbox watch --once`
+    // writes clean EXEC_JSON telemetry with zero PROVIDER_STATE_FALLBACK pollution.
+    {
+        let env = TestEnv::new("48b-v040-watch-once-clean-exec");
+        env.write_base_host("b4800000-0000-0000-0000-000000000002", "node-sim-01");
+
+        let payload_path = env.root.join("clean_exec.json");
+        fs::write(
+            &payload_path,
+            r#"{"ok": true, "pkg_w": 245.5, "cpu_c": 68.0, "cpu_busy_pct": 72.0}"#,
+        )
+        .expect("write clean_exec.json");
+        let dropin = format!(
+            "name = \"clean-exec-probe\"\n\
+             priority = 10\n\
+             enabled = true\n\
+             command = {}\n\
+             ok_pointer = \"/ok\"\n\
+             require_root_owned = false\n\
+             \n\
+             [map]\n\
+             pkg_power_w = \"/pkg_w\"\n\
+             cpu_temp_max_c = \"/cpu_c\"\n\
+             cpu_busy_pct = \"/cpu_busy_pct\"\n",
+            toml_string_array(&json_print_command(&payload_path)),
+        );
+        fs::write(env.providers_dir.join("10-clean-exec.toml"), dropin)
+            .expect("write 10-clean-exec.toml");
+        env.write_config(&[&env.providers_dir], None, 50);
+
+        let cfg = env.config_path.to_string_lossy().into_owned();
+        let state = env.state_dir.to_string_lossy().into_owned();
+        let out = env.run_hwbox(&["watch", "--once", "--config", &cfg, "--state-dir", &state]);
+        assert!(
+            out.status.success(),
+            "hwbox watch --once failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let frames = read_ring_frames(&env.state_dir.join("blackbox.ring"));
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].frame_type, FRAME_TYPE_MARKER);
+        assert_eq!(frames[0].marker_code, MARKER_WATCH_START);
+        assert_eq!(frames[1].frame_type, FRAME_TYPE_TELEMETRY);
+        assert_eq!(frames[1].provider_kind, PROVIDER_EXEC_JSON);
+        assert_eq!(frames[1].provider_state, PROVIDER_STATE_OK);
+        assert!(
+            !frames
+                .iter()
+                .any(|f| f.provider_state == PROVIDER_STATE_FALLBACK),
+            "clean exec-json watch --once must produce zero fallback frames: {frames:?}"
+        );
+    }
+}
+
+#[test]
+fn e2e_49_cross_boot_history_pinned_vs_random_oc() {
+    // Case A: Pinned hardware target (`dimm:DIMM_B1`) across 3 distinct prior boots + 1 duplicate
+    // same-boot `--force` incident -> deduplicated (`examined_incidents == 3`),
+    // `pinned_hardware_target == "dimm:DIMM_B1"`, `hardware_stock_defect`, `high`.
+    {
+        let env = TestEnv::new("49a-v040-history-pinned-dimm-dedup");
+        let prev_boot = "b4900000-0000-0000-0000-000000000014";
+        let curr_boot = "b4900000-0000-0000-0000-000000000024";
+        env.write_base_host(curr_boot, "node-sim-w790");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+
+        let dimm_events = serde_json::json!([{
+            "schema_version": 1,
+            "event_id": "edac-ue-b1",
+            "timestamp_ns": null,
+            "aligned_ts_s": null,
+            "clock_delta_s": null,
+            "subsystem": "memory_edac",
+            "severity": "fatal",
+            "code": "EDAC_MEM_UE",
+            "summary": "Uncorrected ECC error on DIMM_B1",
+            "correlation_keys": [{"kind": "dimm_locator", "value": "DIMM_B1"}],
+            "details": {"dimm_locator": "DIMM_B1"},
+            "raw_hex": null
+        }]);
+
+        // Seed 3 distinct prior boots hitting DIMM_B1 under low-load hardware defect...
+        for i in 1..=3u32 {
+            write_seeded_history_incident(
+                &env.state_dir,
+                &format!("20250101T01000{i}Z-000{i}-dimm{i}"),
+                &format!("b4900000-0000-0000-0000-00000000002{i}"),
+                Some(&format!("b4900000-0000-0000-0000-00000000001{i}")),
+                "P2",
+                "memory_ecc_ue",
+                Some("low_load"),
+                dimm_events.clone(),
+                serde_json::json!([]),
+            );
+        }
+        // ...PLUS a 4th duplicate incident sharing boot #3's boot_id/prev_boot_id (simulating --force).
+        write_seeded_history_incident(
+            &env.state_dir,
+            "20250101T010004Z-0004-dimm3dup",
+            "b4900000-0000-0000-0000-000000000023",
+            Some("b4900000-0000-0000-0000-000000000013"),
+            "P2",
+            "memory_ecc_ue",
+            Some("low_load"),
+            dimm_events,
+            serde_json::json!([]),
+        );
+
+        // Current boot also hits DIMM_B1 EDAC UE under Stock posture & LowLoad.
+        let dmi = build_smbios_dmi_with_proc_and_dimm(
+            4800,
+            2400,
+            0x001B,
+            65536,
+            4800,
+            4800,
+            "DIMM_B1",
+            "SN-SIM-4901",
+        );
+        env.write_sysfs("sys/firmware/dmi/tables/DMI", &dmi);
+        env.write_sysfs(
+            "sys/devices/system/edac/mc/mc0/dimm0/dimm_label",
+            b"DIMM_B1\n",
+        );
+        env.write_sysfs("sys/devices/system/edac/mc/mc0/dimm0/dimm_ce_count", b"0\n");
+        env.write_sysfs("sys/devices/system/edac/mc/mc0/dimm0/dimm_ue_count", b"1\n");
+
+        let mut frames = Vec::new();
+        let base_wall = 1_700_490_000_i64;
+        for i in 0..5u64 {
+            let mut f = IngestFrameV1::new_telemetry(
+                1 + i,
+                prev_boot,
+                (100 + i) * 1_000_000_000,
+                (base_wall + i as i64) * 1_000_000_000,
+            );
+            f.set_pkg_power_mw(Some(85_000));
+            f.set_cpu_temp_max_mc(Some(46_000));
+            f.set_tjmax_mc(Some(100_000));
+            f.set_cpu_busy_bp(Some(800));
+            frames.push(f);
+        }
+        env.write_ring(&frames, 32);
+
+        env.run_collect();
+        let (_inc_dir, report) = env.load_latest_report();
+        let hp = &report["history_pattern"];
+        assert_eq!(
+            hp["examined_incidents"], 3,
+            "same-boot --force duplicate must be deduplicated (expected 3, not 4): {hp}"
+        );
+        assert_eq!(hp["pinned_hardware_target"], "dimm:DIMM_B1");
+        assert_eq!(hp["random_core_or_mixed_oc_pattern"], false);
+        assert_eq!(report["attribution"]["primary"], "hardware_stock_defect");
+        assert_eq!(report["attribution"]["confidence"], "high");
+        let evidence = report["attribution"]["evidence"]
+            .as_array()
+            .expect("evidence");
+        assert!(
+            evidence
+                .iter()
+                .any(|e| e["code"] == "stock_pinned_target" && e["delta"] == 25),
+            "expected stock_pinned_target (+25) in evidence: {evidence:?}"
+        );
+    }
+
+    // Case B: Random core / mixed OC pattern across 3 distinct prior boots hitting 3 different cores
+    // under high-load CATERR/silent reset with OC, then 4th boot hitting another core ->
+    // `random_core_or_mixed_oc_pattern == true`, `hardware_oc_suspected`, `high`.
+    {
+        let env = TestEnv::new("49b-v040-history-random-core-oc");
+        let prev_boot = "b4900000-0000-0000-0000-000000000034";
+        let curr_boot = "b4900000-0000-0000-0000-000000000044";
+        env.write_base_host(curr_boot, "node-sim-amd");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+
+        let prior_specs: [(u32, &str, &str, &str, u32); 3] = [
+            (1, "P2", "hw_mce_fatal", "steady_high_load", 2),
+            (2, "P2", "hw_mce_fatal", "steady_high_load", 11),
+            (3, "P4", "silent_hard_reset", "transient_load_drop", 19),
+        ];
+        for (i, prio, cat, wf, core_id) in prior_specs {
+            let mca = serde_json::json!([{
+                "vendor": "amd",
+                "bank": 2,
+                "status_hex": "0xbe00000000800136",
+                "mcacod": 310,
+                "mscod": 128,
+                "uncorrected": true,
+                "cpu_id": core_id,
+                "socket_id": 0,
+                "apic_id": core_id * 2,
+                "domain": "core_cache_interconnect",
+                "source": "mcelog",
+                "raw_excerpt": format!("CPU {core_id} BANK 2 STATUS be00000000800136")
+            }]);
+            write_seeded_history_incident(
+                &env.state_dir,
+                &format!("20250101T02000{i}Z-000{i}-occore{i}"),
+                &format!("b4900000-0000-0000-0000-00000000004{i}"),
+                Some(&format!("b4900000-0000-0000-0000-00000000003{i}")),
+                prio,
+                cat,
+                Some(wf),
+                serde_json::json!([]),
+                mca,
+            );
+        }
+
+        // Current 4th boot hits yet another core (CPU 27) with active OC + steady high load + clean peripherals.
+        env.write_sysfs(
+            "proc/cpuinfo",
+            b"processor\t: 0\nvendor_id\t: AuthenticAMD\nmodel name\t: Sim EPYC\n",
+        );
+        let mcelog = "\
+Hardware event. This is not a software error.
+MCE 0
+CPU 27 BANK 2
+STATUS be00000000800136
+TIME 1700491000
+PROCESSOR 2:0x00a10f11
+SOCKET 0 APIC 54
+";
+        env.write_sysfs("var/log/mcelog", mcelog.as_bytes());
+
+        let dmi = build_smbios_dmi_with_proc_and_dimm(
+            4800,
+            2600,
+            0x001A,
+            65536,
+            4800,
+            6000,
+            "DIMM_A1",
+            "SN-SIM-4902",
+        );
+        env.write_sysfs("sys/firmware/dmi/tables/DMI", &dmi);
+        env.write_sysfs(
+            "sys/devices/system/edac/mc/mc0/dimm0/dimm_label",
+            b"DIMM_A1\n",
+        );
+        env.write_sysfs("sys/devices/system/edac/mc/mc0/dimm0/dimm_ce_count", b"0\n");
+        env.write_sysfs("sys/devices/system/edac/mc/mc0/dimm0/dimm_ue_count", b"0\n");
+        write_block_fixture(&env, "nvme0n1", 0, 1_000_000_000, Some(0), "0x0");
+        write_pcie_fixture(
+            &env,
+            "0000_01_00.0",
+            "0x1022",
+            "0x1483",
+            "0x010802",
+            4,
+            4,
+            None,
+            None,
+        );
+
+        let mut frames = Vec::new();
+        let base_wall = 1_700_491_000_i64;
+        for i in 0..6u64 {
+            let mut f = IngestFrameV1::new_telemetry(
+                1 + i,
+                prev_boot,
+                (100 + i) * 1_000_000_000,
+                (base_wall + i as i64) * 1_000_000_000,
+            );
+            f.set_pkg_power_mw(Some(325_000));
+            f.set_psu_input_mw(Some(530_000));
+            f.set_cpu_temp_max_mc(Some(78_000));
+            f.set_tjmax_mc(Some(100_000));
+            f.set_cpu_busy_bp(Some(9_600));
+            f.set_throttle_flags(Some(0));
+            frames.push(f);
+        }
+        env.write_ring(&frames, 32);
+
+        env.run_collect();
+        let (_inc_dir, report) = env.load_latest_report();
+        let hp = &report["history_pattern"];
+        assert_eq!(hp["examined_incidents"], 3);
+        assert_eq!(hp["random_core_or_mixed_oc_pattern"], true);
+        assert!(
+            hp.get("pinned_hardware_target").is_none() || hp["pinned_hardware_target"].is_null(),
+            "random multi-core OC crashes must not pin a single target: {hp}"
+        );
+        assert_eq!(report["attribution"]["primary"], "hardware_oc_suspected");
+        assert_eq!(report["attribution"]["confidence"], "high");
+        let evidence = report["attribution"]["evidence"]
+            .as_array()
+            .expect("evidence");
+        assert!(
+            evidence
+                .iter()
+                .any(|e| e["code"] == "oc_history_pattern" && e["delta"] == 20),
+            "expected oc_history_pattern (+20) in evidence: {evidence:?}"
+        );
+    }
+}
+
+#[test]
+fn e2e_50_attribution_indeterminate_when_insufficient_or_tied() {
+    let env = TestEnv::new("50-v040-indeterminate");
+    let prev_boot = "b5000000-0000-0000-0000-000000000001";
+    let curr_boot = "b5000000-0000-0000-0000-000000000002";
+    env.write_base_host(curr_boot, "node-sim-01");
+    fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+        .expect("write last_boot_id");
+
+    // Isolated silent_hard_reset with NO blackbox frames, NO MCE, NO software fault log, NO OC baseline.
+    env.run_collect();
+    let (inc_dir, report) = env.load_latest_report();
+    assert_matches_draft7_schema(
+        "schemas/report-v1.schema.json",
+        &inc_dir.join("report.json"),
+    );
+
+    assert_eq!(report["verdict"]["priority"], "P4");
+    assert_eq!(report["verdict"]["category"], "silent_hard_reset");
+    assert_eq!(report["oc_posture"]["status"], "unknown");
+    assert_eq!(
+        report["attribution"]["primary"], "indeterminate",
+        "isolated silent_hard_reset without differentiating evidence must be indeterminate: {}",
+        report["attribution"]
+    );
+    assert_eq!(report["attribution"]["confidence"], "low");
+}
+
+#[test]
+fn e2e_51_triage_bundle_api_render_and_v033_schema_compat() {
+    let env = TestEnv::new("51-v040-triage-bundle-api-v033-compat");
+    let prev_boot = "b5100000-0000-0000-0000-000000000001";
+    let curr_boot = "b5100000-0000-0000-0000-000000000002";
+    env.write_base_host(curr_boot, "node-sim-w790");
+    fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+        .expect("write last_boot_id");
+
+    // Seed 1 prior boot incident so history_pattern is populated with examined_incidents == 1.
+    let prior_mca = serde_json::json!([{
+        "vendor": "amd",
+        "bank": 2,
+        "status_hex": "0xbe00000000800136",
+        "mcacod": 310,
+        "mscod": 128,
+        "uncorrected": true,
+        "cpu_id": 3,
+        "socket_id": 0,
+        "apic_id": 6,
+        "domain": "core_cache_interconnect",
+        "source": "mcelog",
+        "raw_excerpt": "CPU 3 BANK 2 STATUS be00000000800136"
+    }]);
+    write_seeded_history_incident(
+        &env.state_dir,
+        "20250101T030001Z-0001-prior1",
+        "b5100000-0000-0000-0000-000000000099",
+        Some("b5100000-0000-0000-0000-000000000098"),
+        "P2",
+        "hw_mce_fatal",
+        Some("steady_high_load"),
+        serde_json::json!([]),
+        prior_mca,
+    );
+
+    // Populate current incident with AMD L2 MCE, OC SMBIOS (with serial SN-SIM-0051),
+    // clean hardware health, and steady high-load ring frames.
+    env.write_sysfs(
+        "proc/cpuinfo",
+        b"processor\t: 0\nvendor_id\t: AuthenticAMD\nmodel name\t: Sim EPYC\n",
+    );
+    let mcelog = "\
+Hardware event. This is not a software error.
+MCE 0
+CPU 7 BANK 2
+STATUS be00000000800136
+TIME 1700510000
+PROCESSOR 2:0x00a10f11
+SOCKET 0 APIC 14
+";
+    env.write_sysfs("var/log/mcelog", mcelog.as_bytes());
+    let dmi = build_smbios_dmi_with_proc_and_dimm(
+        4800,
+        2600,
+        0x001A,
+        65536,
+        4800,
+        6000,
+        "DIMM_A1",
+        "SN-SIM-0051",
+    );
+    env.write_sysfs("sys/firmware/dmi/tables/DMI", &dmi);
+    env.write_sysfs(
+        "sys/devices/system/edac/mc/mc0/dimm0/dimm_label",
+        b"DIMM_A1\n",
+    );
+    env.write_sysfs("sys/devices/system/edac/mc/mc0/dimm0/dimm_ce_count", b"0\n");
+    env.write_sysfs("sys/devices/system/edac/mc/mc0/dimm0/dimm_ue_count", b"0\n");
+    write_block_fixture(&env, "nvme0n1", 0, 1_000_000_000, Some(0), "0x0");
+    write_pcie_fixture(
+        &env,
+        "0000_01_00.0",
+        "0x1022",
+        "0x1483",
+        "0x010802",
+        4,
+        4,
+        None,
+        None,
+    );
+
+    let mut frames = Vec::new();
+    let base_wall = 1_700_510_000_i64;
+    for i in 0..6u64 {
+        let mut f = IngestFrameV1::new_telemetry(
+            1 + i,
+            prev_boot,
+            (100 + i) * 1_000_000_000,
+            (base_wall + i as i64) * 1_000_000_000,
+        );
+        f.set_pkg_power_mw(Some(320_000));
+        f.set_psu_input_mw(Some(520_000));
+        f.set_cpu_temp_max_mc(Some(76_000));
+        f.set_tjmax_mc(Some(100_000));
+        f.set_cpu_busy_bp(Some(9_500));
+        f.set_throttle_flags(Some(0));
+        frames.push(f);
+    }
+    env.write_ring(&frames, 32);
+
+    // Configure [remote_udp] with a 0600 PSK file containing a unique sentinel secret.
+    const SENTINEL_PSK: &str = "HWBOX-V040-SENTINEL-PSK-NEVER-LEAK-A1B2C3D4";
+    let psk_path = env.root.join("remote_udp.psk");
+    write_test_psk_file(&psk_path, SENTINEL_PSK.as_bytes());
+    let mut cfg_text = fs::read_to_string(&env.config_path).expect("read hwbox.toml");
+    cfg_text.push_str(&format!(
+        "\n[remote_udp]\n\
+         enabled = true\n\
+         targets = [\"192.0.2.10:51400\"]\n\
+         psk_file = {}\n\
+         hostname_override = \"node-sim-w790\"\n\
+         send_every_n_frames = 1\n",
+        toml_quote(&psk_path),
+    ));
+    fs::write(&env.config_path, cfg_text).expect("write remote_udp hwbox.toml");
+
+    env.run_collect();
+    let (inc_dir, report) = env.load_latest_report();
+    assert_matches_draft7_schema(
+        "schemas/report-v1.schema.json",
+        &inc_dir.join("report.json"),
+    );
+    assert_eq!(report["attribution"]["primary"], "hardware_oc_suspected");
+
+    let cfg = env.config_path.to_string_lossy().into_owned();
+    let state = env.state_dir.to_string_lossy().into_owned();
+
+    // 1. `hwbox triage` (human) & `hwbox triage --json`
+    let triage_human = env.run_hwbox(&["triage", "--config", &cfg, "--state-dir", &state]);
+    assert!(
+        triage_human.status.success(),
+        "hwbox triage failed: {}",
+        String::from_utf8_lossy(&triage_human.stderr)
+    );
+    let human_txt = String::from_utf8_lossy(&triage_human.stdout);
+    for expected in [
+        "=== [1/6] VERDICT & CONFLICTS ===",
+        "Attribution: hardware_oc_suspected",
+        "=== [2/6] BOOT CONTINUITY ===",
+        "History Pattern:",
+        "=== [3/6] HARDWARE RESET & BMC ===",
+        "OC Posture:      overclocked",
+        "Hardware Health: ECC=clean",
+        "MCA Faults:",
+        "=== [4/6] PRE-DEATH BLACKBOX (LAST 10s) ===",
+        "Load Waveform:   steady_high_load",
+    ] {
+        assert!(
+            human_txt.contains(expected),
+            "missing '{expected}' in hwbox triage output:\n{human_txt}"
+        );
+    }
+    assert!(!human_txt.contains(SENTINEL_PSK));
+
+    let triage_json = env.run_hwbox(&["triage", "--json", "--config", &cfg, "--state-dir", &state]);
+    assert!(triage_json.status.success());
+    let tj: Value = serde_json::from_slice(&triage_json.stdout).expect("parse triage --json");
+    assert_eq!(tj["attribution"]["primary"], "hardware_oc_suspected");
+    assert_eq!(tj["oc_posture"]["status"], "overclocked");
+    assert_eq!(tj["hardware_health"]["ecc"], "clean");
+    assert_eq!(tj["history_pattern"]["examined_incidents"], 1);
+    assert_eq!(
+        tj["blackbox_tail_summary"]["load_waveform"],
+        "steady_high_load"
+    );
+
+    // 2. `hwbox bundle --redact` (in-memory tar.gz inspection: v0.4.0 sections + redaction + zero PSK)
+    let out_tar = env.root.join("v040_bundle_redact.tar.gz");
+    let out_tar_str = out_tar.to_string_lossy().into_owned();
+    let bundle_out = env.run_hwbox(&[
+        "bundle",
+        "--redact",
+        "-o",
+        &out_tar_str,
+        "--config",
+        &cfg,
+        "--state-dir",
+        &state,
+    ]);
+    assert!(
+        bundle_out.status.success(),
+        "hwbox bundle --redact failed: {}",
+        String::from_utf8_lossy(&bundle_out.stderr)
+    );
+
+    let raw_gz = fs::read(&out_tar).expect("read bundle tar.gz");
+    assert!(
+        !raw_gz
+            .windows(SENTINEL_PSK.len())
+            .any(|w| w == SENTINEL_PSK.as_bytes()),
+        "raw bundle bytes leaked sentinel PSK"
+    );
+    let gz = GzDecoder::new(raw_gz.as_slice());
+    let mut archive = tar::Archive::new(gz);
+    let mut saw_summary = false;
+    let mut saw_report = false;
+    for entry_res in archive.entries().expect("tar entries") {
+        let mut entry = entry_res.expect("tar entry");
+        let path_str = entry
+            .path()
+            .expect("entry path")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let mut content = Vec::new();
+        entry.read_to_end(&mut content).expect("read entry bytes");
+
+        assert!(
+            !content
+                .windows(SENTINEL_PSK.len())
+                .any(|w| w == SENTINEL_PSK.as_bytes()),
+            "bundle entry {path_str} leaked sentinel PSK"
+        );
+        assert!(
+            !content
+                .windows(b"SN-SIM-0051".len())
+                .any(|w| w == b"SN-SIM-0051"),
+            "bundle entry {path_str} leaked SMBIOS serial SN-SIM-0051"
+        );
+
+        if path_str.ends_with("/SUMMARY.txt") {
+            saw_summary = true;
+            let summary = String::from_utf8_lossy(&content);
+            assert!(summary.contains("Attribution: hardware_oc_suspected"));
+            assert!(summary.contains("History Pattern:"));
+            assert!(summary.contains("OC Posture:      overclocked"));
+            assert!(summary.contains("Hardware Health: ECC=clean"));
+            assert!(
+                !summary.contains("node-sim-w790"),
+                "SUMMARY.txt leaked hostname under --redact:\n{summary}"
+            );
+            assert!(
+                !summary.contains("SN-SIM-0051"),
+                "SUMMARY.txt leaked serial under --redact:\n{summary}"
+            );
+        } else if path_str.ends_with("/report.json") {
+            saw_report = true;
+            let rep_txt = String::from_utf8_lossy(&content);
+            assert!(
+                !rep_txt.contains("node-sim-w790"),
+                "redacted report.json leaked hostname"
+            );
+            let rep_val: Value = serde_json::from_str(&rep_txt).expect("parse redacted report");
+            assert_eq!(rep_val["host"]["hostname"], "REDACTED-HOST");
+        }
+    }
+    assert!(saw_summary, "bundle missing SUMMARY.txt");
+    assert!(saw_report, "bundle missing report.json");
+
+    // 3. `hwbox api status --api 1` (single-line JSON, 0 bytes stderr, latest_attribution populated)
+    let api_out = env.run_hwbox(&[
+        "api",
+        "status",
+        "--api",
+        "1",
+        "--request-id",
+        "e2e51-status",
+        "--config",
+        &cfg,
+        "--state-dir",
+        &state,
+    ]);
+    assert!(
+        api_out.stderr.is_empty(),
+        "hwbox api status MUST emit 0 bytes stderr, got: {:?}",
+        String::from_utf8_lossy(&api_out.stderr)
+    );
+    assert_eq!(api_out.status.code(), Some(0));
+    let api_stdout = String::from_utf8(api_out.stdout).expect("utf8 api stdout");
+    assert!(api_stdout.ends_with('\n'));
+    let api_line = api_stdout.strip_suffix('\n').unwrap_or(&api_stdout);
+    assert!(
+        !api_line.contains('\n') && !api_line.contains('\r'),
+        "api status output must be single-line JSON: {api_line:?}"
+    );
+    assert_json_stdin_matches_draft7_schema("schemas/hwbox-api-v1.schema.json", api_line);
+    let api_val: Value = serde_json::from_str(api_line).expect("parse api status json");
+    assert_eq!(api_val["ok"], true);
+    assert_eq!(
+        api_val["data"]["latest_attribution"],
+        "hardware_oc_suspected"
+    );
+
+    // 4. Backward compatibility: deserialize a realistic v0.3.3 IncidentReport JSON (omitting ALL
+    //    v0.4.0 fields) into `hwbox_proto::report::IncidentReport` and verify lossless serde round-trip.
+    let v033_json = r#"{
+  "schema_version": 1,
+  "incident_id": "20261115T080000Z-0001-a1b2c3d4",
+  "kind": "boot_collect",
+  "created_at_s": 1763193600,
+  "boot_id": "a1b2c3d4-0000-0000-0000-000000000002",
+  "prev_boot_id": "a1b2c3d4-0000-0000-0000-000000000001",
+  "host": {
+    "hostname": "node-sim-01",
+    "kernel": "6.8.0-sim",
+    "arch": "x86_64",
+    "lockdown": "none",
+    "secure_boot": false
+  },
+  "verdict": {
+    "priority": "P4",
+    "category": "silent_hard_reset",
+    "confidence": "low",
+    "summary": "P4 silent_hard_reset: legacy v0.3.3 report without v0.4.0 fields",
+    "primary_evidence_ids": [],
+    "secondary_evidence_ids": [],
+    "conflicts": []
+  },
+  "bmc_clock": {
+    "bmc_present": true,
+    "bmc_clock_valid": true,
+    "delta_s": 0,
+    "host_sample_s": 1763193600,
+    "bmc_sample_s": 1763193600
+  },
+  "silent_reset_summary": {
+    "window_frames_10s": 5,
+    "peak_pkg_power_w": 280.0,
+    "peak_psu_input_w": 460.0,
+    "peak_cpu_temp_c": 74.0,
+    "peak_dimm_temp_c": null,
+    "peak_vrm_temp_c": null,
+    "peak_core_mhz": 4400,
+    "min_vcore_mv": 1180,
+    "throttle_flags_seen": 0,
+    "delta_pkg_power_w": 12.5,
+    "delta_cpu_busy_pct": 4.0,
+    "precursor_soft_errors_5m": []
+  },
+  "blackbox_tail_summary": {
+    "boot_id_hash": 1234567890,
+    "matched_frames": 5,
+    "window_sec": 10,
+    "window_frames": 5,
+    "tail_wall_utc": "2026-11-15T07:59:50Z",
+    "tail_mono_ns": 50000000000,
+    "provider_kind": "native",
+    "provider_state": "ok",
+    "pkg_power_w": 280.0,
+    "psu_input_w": 460.0,
+    "cpu_temp_c": 74.0,
+    "dimm_temp_c": null,
+    "vrm_temp_c": null,
+    "core_freq_mhz": 4400,
+    "min_vcore_mv": 1180,
+    "delta_pkg_power_w": 12.5,
+    "delta_cpu_busy_pct": 4.0,
+    "throttle_flags": 0,
+    "throttle_reported": true,
+    "missing_metrics": ["dimm_temp_c", "vrm_temp_c"],
+    "precursor_soft_errors_5m": []
+  },
+  "baseline_snapshot": null,
+  "correlations": [],
+  "timeline": [],
+  "events": [],
+  "collectors_status": [
+    {
+      "name": "blackbox_ring",
+      "status": "ok",
+      "detail": "5 valid frames (5 matched boot)"
+    }
+  ]
+}"#;
+
+    assert_json_stdin_matches_draft7_schema("schemas/report-v1.schema.json", v033_json);
+    let parsed: IncidentReport =
+        serde_json::from_str(v033_json).expect("deserialize legacy v0.3.3 IncidentReport");
+    assert!(parsed.attribution.is_none());
+    assert!(parsed.software_faults.is_empty());
+    assert!(parsed.mca_faults.is_empty());
+    assert!(parsed.oc_posture.is_none());
+    assert!(parsed.hardware_health.is_none());
+    assert!(parsed.history_pattern.is_none());
+    let bts = parsed
+        .blackbox_tail_summary
+        .as_ref()
+        .expect("v0.3.3 blackbox_tail_summary");
+    assert!(bts.slope_window_s.is_none());
+    assert!(bts.load_waveform.is_none());
+
+    let reserialized = serde_json::to_string(&parsed).expect("reserialize v0.3.3 report");
+    let roundtrip: IncidentReport =
+        serde_json::from_str(&reserialized).expect("deserialize roundtrip v0.3.3 report");
+    assert_eq!(roundtrip, parsed);
+    assert_json_stdin_matches_draft7_schema("schemas/report-v1.schema.json", &reserialized);
 }

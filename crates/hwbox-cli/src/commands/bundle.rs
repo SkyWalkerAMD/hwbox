@@ -1018,6 +1018,12 @@ mod tests {
             }],
             events: vec![ev],
             collectors_status: Vec::new(),
+            attribution: None,
+            software_faults: Vec::new(),
+            mca_faults: Vec::new(),
+            oc_posture: None,
+            hardware_health: None,
+            history_pattern: None,
         };
 
         // Include raw text with invalid UTF-8 byte (0xFF), compressed .enc.z, and binary serial artifacts
@@ -1296,6 +1302,258 @@ mod tests {
             default_bundle_filename("node-sim-w790", "inc-01", false),
             "hwbox-bundle-node-sim-w790-inc-01.tar.gz"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundle_renders_v040_summary_and_redacts_host_and_serial_across_all_new_fields() {
+        use hwbox_proto::report::{
+            AttributionAssessment, AttributionClass, AttributionEvidence, AttributionScores,
+            BlackboxTailSummary, HardwareHealthSummary, HealthState, HistoryPattern, LoadWaveform,
+            McaDomain, McaFaultRecord, OcPosture, OcPostureStatus, ProviderOcMetadata,
+            SoftwareFaultKind, SoftwareFaultRecord,
+        };
+
+        let dir = temp_dir("v040-redact");
+        let sysroot = dir.join("sysroot");
+        let state_dir = dir.join("state");
+        fs::create_dir_all(&sysroot).expect("mkdir sysroot");
+        let store = IncidentStore::new(state_dir.clone(), 10);
+        let inc_id = store.allocate_incident_id(1_796_472_000, "44445555");
+
+        let mut ev = FaultEvent::new(
+            "ev-1",
+            Subsystem::MemoryEdac,
+            Severity::Fatal,
+            "EDAC_MEM_UE",
+            "UE on node-sim-09.corp.example SN-SIM-4455",
+        );
+        ev.details = json!({ "serial": "SN-SIM-4455" });
+
+        let report = IncidentReport {
+            schema_version: REPORT_SCHEMA_VERSION,
+            incident_id: inc_id.clone(),
+            kind: IncidentKind::BootCollect,
+            created_at_s: 1_796_472_000,
+            boot_id: "44445555".to_string(),
+            prev_boot_id: Some("33332222".to_string()),
+            host: HostSummary {
+                hostname: "node-sim-09.corp.example".to_string(),
+                kernel: "6.8.0-sim".to_string(),
+                arch: "x86_64".to_string(),
+                lockdown: "none".to_string(),
+                secure_boot: Some(false),
+            },
+            verdict: Verdict {
+                priority: VerdictPriority::P2,
+                category: RebootCategory::MemoryEccUe,
+                confidence: Confidence::High,
+                summary: "DIMM UE on node-sim-09 (SN-SIM-4455)".to_string(),
+                primary_evidence_ids: vec!["ev-1".to_string()],
+                secondary_evidence_ids: Vec::new(),
+                conflicts: Vec::new(),
+                recovered_via: None,
+            },
+            bmc_clock: BmcClockInfo::default(),
+            silent_reset_summary: None,
+            blackbox_tail_summary: Some(BlackboxTailSummary {
+                boot_id_hash: 0x4455,
+                matched_frames: 4,
+                window_sec: 10,
+                window_frames: 4,
+                pkg_power_w: Some(210.0),
+                delta_pkg_power_w: Some(-4.0),
+                delta_cpu_busy_pct: Some(-2.0),
+                slope_window_s: Some(6),
+                load_waveform: Some(LoadWaveform::LowLoad),
+                throttle_flags: 0,
+                throttle_reported: true,
+                ..BlackboxTailSummary::default()
+            }),
+            same_boot_force: false,
+            boot_continuity: None,
+            raw_snapshots: Vec::new(),
+            baseline_snapshot: None,
+            correlations: Vec::new(),
+            timeline: Vec::new(),
+            events: vec![ev],
+            collectors_status: Vec::new(),
+            attribution: Some(AttributionAssessment {
+                primary: AttributionClass::HardwareStockDefect,
+                confidence: Confidence::High,
+                scores: AttributionScores {
+                    software_kernel: 0,
+                    hardware_oc_suspected: 0,
+                    hardware_stock_defect: 105,
+                    external_ops: 0,
+                },
+                evidence: vec![AttributionEvidence {
+                    target: "hardware_stock_defect".to_string(),
+                    delta: 55,
+                    code: "stock_peripheral_or_thermal_defect".to_string(),
+                    reason: "DIMM UE on node-sim-09 SN-SIM-4455".to_string(),
+                }],
+                summary: "Stock DIMM fault on node-sim-09.corp.example SN-SIM-4455".to_string(),
+            }),
+            software_faults: vec![SoftwareFaultRecord {
+                kind: SoftwareFaultKind::OomKiller,
+                culprit_module: None,
+                rip_symbol: None,
+                cpu_id: Some(1),
+                task_comm: Some("worker".to_string()),
+                source: "prev_boot_journal".to_string(),
+                raw_excerpt: "node-sim-09 kernel: Out of memory SN-SIM-4455".to_string(),
+            }],
+            mca_faults: vec![McaFaultRecord {
+                vendor: "intel".to_string(),
+                bank: Some(13),
+                status_hex: Some("0xfe00000000010090".to_string()),
+                mcacod: Some(0x0090),
+                mscod: Some(0x0001),
+                uncorrected: true,
+                cpu_id: Some(2),
+                socket_id: Some(0),
+                apic_id: None,
+                dimm_slot: Some("DIMM_A1".to_string()),
+                pcie_bdf: None,
+                domain: McaDomain::MemoryChannel,
+                source: "mcelog".to_string(),
+                raw_excerpt: "node-sim-09 mcelog DIMM_A1 SN-SIM-4455".to_string(),
+            }],
+            oc_posture: Some(OcPosture {
+                status: OcPostureStatus::Stock,
+                signals: vec!["within_stock_envelope".to_string()],
+                spec_tdp_w: Some(350.0),
+                pl1_w: Some(350.0),
+                pl2_w: Some(385.0),
+                peak_observed_pkg_w: Some(210.0),
+                mem_rated_mts: Some(4800),
+                mem_configured_mts: Some(4800),
+                base_freq_mhz: Some(2400),
+                peak_observed_freq_mhz: Some(3400),
+                provider_meta: Some(ProviderOcMetadata {
+                    oc_active: Some(false),
+                    co_profile: Some("node-sim-09-stock-SN-SIM-4455".to_string()),
+                    provider_name: Some("sim-mon".to_string()),
+                    observed_wall_s: Some(1_796_472_000),
+                    ..ProviderOcMetadata::default()
+                }),
+            }),
+            hardware_health: Some(HardwareHealthSummary {
+                ecc: HealthState::Errors,
+                nvme: HealthState::Clean,
+                pcie_aer: HealthState::Clean,
+                psu: HealthState::Redundant,
+                thermal_margin_c: Some(30.0),
+                summary_line: "ECC=errors (node-sim-09 SN-SIM-4455) | NVMe=clean".to_string(),
+            }),
+            history_pattern: Some(HistoryPattern {
+                examined_incidents: 2,
+                same_category_count: 2,
+                high_load_crash_count: 0,
+                low_load_crash_count: 2,
+                pinned_hardware_target: Some("dimm:DIMM_A1".to_string()),
+                random_core_or_mixed_oc_pattern: false,
+                recurring_software_module: None,
+                summary: "2 prior low-load DIMM_A1 faults on node-sim-09 SN-SIM-4455".to_string(),
+            }),
+        };
+        store.save_incident(&report, &[]).expect("save v040 report");
+
+        let psk_secret = "CANARY_PSK_ZERO_READ_V040_99999999";
+        let psk_path = dir.join("remote.psk");
+        fs::write(&psk_path, format!("{psk_secret}\n")).expect("write psk");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&psk_path, fs::Permissions::from_mode(0o600)).expect("chmod 600");
+        }
+
+        let cfg = HwboxConfig {
+            state_dir,
+            providers_dirs: Vec::new(),
+            enable_turbostat: false,
+            enable_sensors: false,
+            remote_udp: RemoteUdpConfig {
+                enabled: true,
+                targets: vec!["192.0.2.10:51400".to_string()],
+                psk_file: Some(psk_path),
+                hostname_override: None,
+                send_every_n_frames: 1,
+            },
+            ..HwboxConfig::default()
+        };
+        let sysfs = RealSysfs::with_root(&sysroot);
+        let clock: Arc<dyn Clock> = Arc::new(MockClock::from_secs(1_796_472_000, 100));
+        let out_path = dir.join("v040-bundle.tar.gz");
+        create_bundle_with_options(
+            &cfg,
+            &sysfs,
+            clock,
+            &BundleOptions {
+                incident_id: inc_id,
+                out_path: Some(out_path.clone()),
+                redact: true,
+                auto_collect: false,
+            },
+        )
+        .expect("create v040 bundle");
+
+        let raw_gz = fs::read(&out_path).expect("read archive");
+        let mut archive = tar::Archive::new(GzDecoder::new(raw_gz.as_slice()));
+        let mut saw_summary = false;
+        let mut saw_report = false;
+        let mut saw_api = false;
+
+        for entry in archive.entries().expect("entries") {
+            let mut entry = entry.expect("entry");
+            let path = entry.path().expect("path").to_string_lossy().to_string();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).expect("read bytes");
+            let text = String::from_utf8_lossy(&data);
+
+            assert!(!text.contains(psk_secret), "PSK leaked into {path}");
+            for leak in ["node-sim-09.corp.example", "node-sim-09", "SN-SIM-4455"] {
+                assert!(
+                    !text.contains(leak),
+                    "sensitive value '{leak}' leaked into {path}:\n{text}"
+                );
+            }
+
+            if path.ends_with("/SUMMARY.txt") {
+                saw_summary = true;
+                for expected in [
+                    "Attribution: hardware_stock_defect (confidence=high",
+                    "[+55] stock_peripheral_or_thermal_defect",
+                    "History Pattern:",
+                    "OC Posture:      stock",
+                    "Hardware Health:",
+                    "MCA Faults:      1 record(s)",
+                    "Software Faults: 1 record(s)",
+                    "6s dPkg Power:",
+                    "Load Waveform:   low_load",
+                ] {
+                    assert!(
+                        text.contains(expected),
+                        "SUMMARY.txt missing '{expected}':\n{text}"
+                    );
+                }
+            } else if path.ends_with("/report.json") {
+                saw_report = true;
+                let v: Value = serde_json::from_str(&text).expect("parse report.json");
+                assert_eq!(v["attribution"]["primary"], "hardware_stock_defect");
+                assert!(v["oc_posture"]["provider_meta"]["co_profile"]
+                    .as_str()
+                    .unwrap()
+                    .contains("REDACTED-HOST"));
+            } else if path.ends_with("/api_status.json") {
+                saw_api = true;
+                let v: Value = serde_json::from_str(&text).expect("parse api_status.json");
+                assert_eq!(v["data"]["latest_attribution"], "hardware_stock_defect");
+            }
+        }
+        assert!(saw_summary && saw_report && saw_api);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -5,7 +5,7 @@
 [English](README.md) | 简体中文
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Version: 0.3.3](https://img.shields.io/badge/Version-0.3.3-brightgreen.svg)](CHANGELOG.md)
+[![Version: 0.4.0](https://img.shields.io/badge/Version-0.4.0-brightgreen.svg)](CHANGELOG.md)
 
 `hwbox` 是面向 Linux 服务器与工作站的单文件静态 Rust 二进制工具。它以极低开销常驻运行，将宕机前的功耗、温度、频率、电压与降频告警遥测持续写入固定大小的本地环形缓冲区（并支持加密认证的远程 UDP 实时镜像）；在机器异常重启后的下次启动早期自动汇聚固件、内核与 BMC 多源证据，按确定性的 **P0–P4** 优先级体系裁决重启根因，并提供一键故障诊断报告与默认脱敏的支持诊断包。
 
@@ -88,14 +88,38 @@
 | **P2** | `pcie_fatal` | PCIe AER 致命错误（`dev_fatal` / `root_fatal`）、UEFI CPER PCIe 错误（BDF 与完整 96 字节 AER 寄存器解析）或 BMC PCIe 致命 SEL。 |
 | **P2** | `sync_flood` | AMD FCH `SYNC_FLOOD`（`S5_RESET_STATUS` bit 27）或 Sync Flood / Fatal Link Error SEL 与内核记录。 |
 | **P2** | `runtime_hardware_fault` | `hwbox watch` 运行时实时捕获的严重硬件故障脉冲（如 EDAC CE 风暴、PCIe AER Fatal/Non-Fatal、NVMe 严重告警）且主机未立即重启。 |
-| **P3** | `kernel_panic` | `pstore`（`dmesg-*`/`console-*`/`*.enc.z`）崩溃日志、`kdump`（`/var/crash`）转储，或上次启动内核 `panic` / `BUG` / `Oops` 记录。 |
+| **P3** | `kernel_panic` | `pstore`（`dmesg-*`/`console-*`/`*.enc.z`）崩溃日志、`kdump`（`/var/crash`）转储，或上次启动内核 `panic` 记录。 |
+| **P3** | `kernel_software_fault` | 上次启动内核发生 `soft_lockup`、`hard_lockup`、`rcu_stall`、`hung_task` 或 `kernel_oops_bug`（自动提取 `RIP:` 符号与肇事内核模块），且不存在先发的 P1/P2 硬件故障。 |
 | **P3** | `watchdog_timeout` | `/sys/class/watchdog/*/bootstatus` 的 `WDIOF_CARDRESET`、BMC Watchdog 2 硬复位 SEL 或 AMD FCH `WATCHDOG_RST`。 |
 | **P4** | `silent_hard_reset` | 黑匣子遥测突然中断且无任何关机标记，同时未记录到明确的 P0–P3 固件或内核故障（附带 `SilentResetSummary` 与 BIOS/RAS 检查建议）。 |
 | **P4** | `unknown` | 证据不足以分类（例如首次安装后尚未经历跨启动周期且无故障记录）。 |
 
-### 核心取证精度保证（v0.3.3）
+### 故障归因指南（软件故障 vs 超频不稳 vs 常规硬件故障）
 
-- **致命硬件故障优先于人工 BMC 复位恢复（`verdict.recovered_via`）**：当主机因确认的 P1/P2 硬件故障（如 `CATERR`、致命 `MCE`、`CPER`、`EDAC UE`、过热跳闸或电源故障）死机，随后运维人员通过 BMC 下发硬复位/断电重启将其拉起时，`hwbox` 会将主根因裁决为 **P1/P2 硬件故障**，写入 `verdict.recovered_via = "remote_bmc_reset"`，并将 BMC 复位记录归入 `secondary_evidence_ids`。同样地，当存在带时间戳的 P2 硬件故障时，无时间戳的锁存标志 `IPMI_CHASSIS_AC_FAILED` 会被自动降级，避免掩盖真实硬件故障。
+在 `P0`–`P4` `Verdict` 回答"发生了什么复位"的基础上，`hwbox v0.4.0+` 新增了确定性的 **4 路故障归因引擎**（`report.attribution`），进一步回答"根因归属哪一类"——精准区分内核/驱动软件故障、超频/降压不稳、默频物理硬件缺陷与外部运维操作：
+
+| 归因类别（Attribution Class） | 含义与典型特征 |
+| :--- | :--- |
+| `software_kernel` | 存在致命内核 `soft_lockup`、`hard_lockup`、`rcu_stall`、`hung_task`、`kernel_oops_bug` 或 `kernel_panic`（常伴随跨启动复现的 `culprit_module`），且**不存在**确认的 P1/P2 硬件故障。 |
+| `hardware_oc_suspected` | 处于超频 / 降压 / Curve Optimizer / 解锁功耗姿态（`overclocked`、`undervolted_or_co`、`power_unlocked`），伴随核心/缓存/互联域 MCA（`CATERR`/`IERR`/`SYNC_FLOOD`/`TRIPLE_FAULT`）或 `silent_hard_reset`、临终呈现 `steady_high_load` 或 `transient_load_drop` 负载波形、外设健康排除清单干净（`ECC`/`NVMe`/`PCIe`/`PSU` 正常），或历史呈现多核心随机/混合高负载崩溃模式。 |
+| `hardware_stock_defect` | 存在明确的外设/内存通道/电源/散热物理缺陷（`memory_channel` / `pcie_io_peripheral` / `power_thermal` 域 MCA、`EDAC UE`、NVMe 介质/致命告警、PCIe AER 致命错、PSU 降级，或 `thermal_trip` + `thermal_saturation`）、默频（`stock`）或 `low_load` 低负载下爆发硬件故障，或跨启动反复钉死在同一物理目标 `pinned_hardware_target`（同一根 DIMM、PCIe BDF、NVMe 设备或单一核心复现 `>= 2` 次）。 |
+| `external_ops` | 纯净 `P0 graceful_shutdown`、`SysRq` 复位、无前置故障的纯净 `P0 remote_bmc_reset`，或无伴随硬件/软件故障的纯 `P1 power_loss` 断电。 |
+| `indeterminate` | 证据不足或两类归因分差过小；恒定标记为 `low` 置信度，绝不强行猜测误导排障。 |
+
+- **确定性整数评分与置信度阈值**：引擎对上述 4 类归因累加正负整数证据分（`delta`，最终分截断至 `>= 0`），取最高分 `top` 与次高分差值 `margin = top - second`：
+  - **主归因门槛**：仅当 **`top >= 40 && margin >= 15`** 时输出对应主归因，否则输出 `indeterminate`（`confidence = "low"`）。
+  - **置信度分级**：`top >= 70 && margin >= 30` 为 **`high`**；`top >= 50 && margin >= 20` 为 **`medium`**；其余为 **`low`**。
+- **自适应斜率窗口与负载波形指纹**：`BlackboxTailSummary` 按实际有效采样间隔的中位数自动计算斜率窗口（`slope_window_s = clamp(ceil(2 * median_interval_ms / 1000), 3, 10)` 秒），避免较慢的 `exec-json` 探针因采样周期 `1.5–4 s` 而导致功率/负载变化率（delta）落空为 `null`；同时将临终波形确定性地归类为 5 种 `load_waveform`（按优先级：`thermal_saturation` > `transient_load_drop` > `steady_high_load` > `low_load` > `normal`）。
+- **如何阅读 `hwbox triage` 归因输出**：
+  - **`[1/6] VERDICT & CONFLICTS`** 会输出 `Attribution: <类别> (confidence=<级别>, scores: sw=.. oc=.. stock=.. ops=..)`、`Attr Reason:` 以及按权重绝对值排序的前 5 条带符号 `Attr Evidence`（如 `+35 oc_posture_active`、`+25 oc_load_waveform`、`-45 oc_contradicted_by_peripheral`）。
+  - **`[2/6] BOOT CONTINUITY`** 在存在历史事件时追加跨启动 `History Pattern:`（有界扫描最多 `10` 条历史事件并按崩溃启动周期去重）。
+  - **`[3/6] HARDWARE RESET & BMC`** 追加 `OC Posture:`（姿态与触发信号；正常 Turbo/PBO 睿频绝不单独误判为 `overclocked`）、`Hardware Health:`（`ECC | NVMe | PCIe | PSU | ThermalMargin` 排除清单），以及非空时的 `MCA Faults:` 与 `Software Faults:` 摘要。
+  - **`[4/6] PRE-DEATH BLACKBOX`** 自动按实际自适应窗口展示 `{slope_window_s}s dPkg Power` / `dCPU Busy` 以及 `Load Waveform:`。
+
+### 核心取证精度保证（v0.4.0）
+
+- **致命硬件与内核软件故障优先于人工 BMC 复位恢复（`verdict.recovered_via`）**：当主机因确认的 P1/P2 硬件故障（如 `CATERR`、致命 `MCE`、`CPER`、`EDAC UE`、过热跳闸或电源故障）或 P3 致命内核软件死锁/崩溃（`kernel_software_fault` / `kernel_panic`）僵死，随后运维人员通过 BMC 下发硬复位/断电重启将其拉起时，`hwbox` 会将主根因裁决为底层真实故障，写入 `verdict.recovered_via = "remote_bmc_reset"`，并将 BMC 复位记录归入 `secondary_evidence_ids`。同样地，当存在带时间戳的 P2 硬件故障时，无时间戳的锁存标志 `IPMI_CHASSIS_AC_FAILED` 会被自动降级，避免掩盖真实硬件故障。
+- **`SIGTERM` 干净中断保护（零伪造降级帧）**：当 `hwbox-watch.service` 在 `exec-json` 探针执行中途收到 `SIGTERM`/`SIGINT` 时，立即中断子进程并退出采样循环，绝不滑落到 `native`/`fallback` 写入伪造的降级遥测帧，直接干净落盘 `MARKER_SERVICE_STOP`（或真实关机时的 `MARKER_SHUTDOWN_SIGNAL`）。
 - **杜绝用户会话退出导致的 P0 误判**：仅 PID-1（`systemd[1]:`）发出且时间落在上一次启动末尾窗口内的系统关机序列才会判定为 `graceful_shutdown`。非 PID-1 的 `user@<uid>.service`（`systemd[<pid!=1>]:`）会话停止日志以及陈旧关机日志（落后上次活动时间 `> 60 s` 或早于后续持续遥测 `> 15 s`）均会被自动过滤。
 - **AMD FCH `S5_RESET_STATUS` 精准解码（当前启动 `/dev/kmsg` 并回退 `journalctl -b 0 -k`，零 `/dev/mem`）**：严格对齐 Linux 内核 `arch/x86/kernel/cpu/amd.c` 位定义：
 
@@ -119,9 +143,9 @@
 ## 3. 安装部署
 
 每个发布版本均提供 `x86_64` Linux 预编译包及 `SHA256SUMS` 校验清单：
-- RPM 包：`hwbox-0.3.3-1.x86_64.rpm`（CentOS 7.9、Rocky Linux 8/9/10、RHEL 7–10、AlmaLinux）
-- DEB 包：`hwbox_0.3.3-1_amd64.deb`（Debian 12+、Ubuntu 22.04 / 24.04 / 26.04）
-- 静态二进制压缩包：`hwbox-0.3.3-x86_64-unknown-linux-musl.tar.gz`（任意 Linux `x86_64` 内核，零 `glibc` 依赖）
+- RPM 包：`hwbox-0.4.0-1.x86_64.rpm`（CentOS 7.9、Rocky Linux 8/9/10、RHEL 7–10、AlmaLinux）
+- DEB 包：`hwbox_0.4.0-1_amd64.deb`（Debian 12+、Ubuntu 22.04 / 24.04 / 26.04）
+- 静态二进制压缩包：`hwbox-0.4.0-x86_64-unknown-linux-musl.tar.gz`（任意 Linux `x86_64` 内核，零 `glibc` 依赖）
 
 安装前建议先校验 SHA-256：
 
@@ -133,25 +157,25 @@ sha256sum -c SHA256SUMS --ignore-missing
 
 ```bash
 # Rocky Linux 8/9/10 或 RHEL 8+
-sudo dnf install ./hwbox-0.3.3-1.x86_64.rpm
+sudo dnf install ./hwbox-0.4.0-1.x86_64.rpm
 
 # CentOS 7.9
-sudo yum localinstall ./hwbox-0.3.3-1.x86_64.rpm
+sudo yum localinstall ./hwbox-0.4.0-1.x86_64.rpm
 ```
 
 ### 方式 B：DEB 安装（Debian 12 / Ubuntu 22.04–26.04）
 
 ```bash
-sudo apt install ./hwbox_0.3.3-1_amd64.deb
+sudo apt install ./hwbox_0.4.0-1_amd64.deb
 # 或直接使用 dpkg（零外部运行时依赖）：
-sudo dpkg -i ./hwbox_0.3.3-1_amd64.deb
+sudo dpkg -i ./hwbox_0.4.0-1_amd64.deb
 ```
 
 ### 方式 C：静态 musl 压缩包（`install.sh` / `uninstall.sh`）
 
 ```bash
-tar -xzf hwbox-0.3.3-x86_64-unknown-linux-musl.tar.gz
-cd hwbox-0.3.3-x86_64-unknown-linux-musl
+tar -xzf hwbox-0.4.0-x86_64-unknown-linux-musl.tar.gz
+cd hwbox-0.4.0-x86_64-unknown-linux-musl
 
 # 安装 /usr/bin/hwbox、/etc/hwbox 示例配置、状态目录及 systemd 单元
 # 加上 --enable 可立即启用 hwbox-collect.service 并启动 hwbox-watch.service
@@ -267,10 +291,10 @@ sudo hwbox triage [OPTIONS]
 **运行行为与 6 大输出模块**：
 - 当本机当前启动尚未采集过事件（且未指定 `--incident` 或 `--refresh`）时，`triage` 自动执行一次幂等 `collect`；同一开机周期内的后续调用均为**零写入纯只读**。
 - 固定按顺序输出 6 个结构化模块：
-  1. **Verdict & Conflicts**：裁决优先级（`P0`–`P4`）、根因类别、置信度、`recovered_via`（当致命硬件故障由 BMC 复位拉起时）及证据冲突说明。
-  2. **Boot Continuity**：上一次启动 ID、当前启动 ID、上次启动最后活跃时间、本次启动起始时间及估算宕机间隔。
-  3. **Hardware Reset & BMC**：芯片组复位寄存器（AMD FCH `S5_RESET_STATUS` / Intel PCH / watchdog）、BMC SEL 摘要（若检测到双时钟对齐则会显式标注），以及当 `/dev/ipmi0`（`ipmi_si`）不可用时的带外排查提示。
-  4. **Pre-Death Blackbox (Last 10s)**：临终前 10 秒的功耗、CPU/DIMM/VRM 温度、频率、电压、利用率、降频告警标志（显式区分 `(none)` 与 `(not reported by provider)`）、缺失指标清单，以及启用 `--frames [N]` 时的逐帧表格。
+  1. **Verdict & Conflicts**：裁决优先级（`P0`–`P4`）、根因类别、置信度、`recovered_via`、证据冲突说明，以及 `v0.4.0+` **Attribution**（主归因、置信度、4 路评分、`Attr Reason` 与前 5 条带符号 `Attr Evidence`）。
+  2. **Boot Continuity**：上一次启动 ID、当前启动 ID、上次启动最后活跃时间、本次启动起始时间、估算宕机间隔，以及存在历史事件时的跨启动 **History Pattern**。
+  3. **Hardware Reset & BMC**：芯片组复位寄存器（AMD FCH `S5_RESET_STATUS` / Intel PCH / watchdog）、BMC SEL 摘要（含双时钟标注）、`/dev/ipmi0` 缺失时的带外提示，以及 **OC Posture**、**Hardware Health**、**MCA Faults** 与 **Software Faults** 摘要。
+  4. **Pre-Death Blackbox (Last 10s)**：临终前 10 秒功耗、CPU/DIMM/VRM 温度、频率、电压、利用率、自适应 `{slope_window_s}s` 功率/CPU 变化率、**Load Waveform**、降频告警标志（显式区分 `(none)` 与 `(not reported by provider)`）、缺失指标清单，以及启用 `--frames [N]` 时的逐帧表格。
   5. **Prev Boot Last Words**：经过重复刷屏行折叠处理后的上次启动内核/系统日志遗言。
   6. **Doctor Warnings**：零子进程方式检测出的宿主机取证能力告警。
 
@@ -427,7 +451,7 @@ sudo hwbox api <version|status|latest|list|report> --api <V> [OPTIONS]
 | Action | 必需/可选参数 | 返回内容 |
 | :--- | :--- | :--- |
 | `version` | `--api <V>`（接受任意正整数） | 支持的 API 版本列表（`{"api_versions":[1]}`）。 |
-| `status` | `--api 1` | `state_dir`、`incident_count`、`latest_incident_id`、`ring_exists`、`ring_valid_frames`、`last_seq`、`last_frame_age_s`、`active_provider_kind`、`provider_state`。 |
+| `status` | `--api 1` | `state_dir`、`incident_count`、`latest_incident_id`、`ring_exists`、`ring_valid_frames`、`last_seq`、`last_frame_age_s`、`active_provider_kind`、`provider_state`，以及可选 `latest_attribution`（`v0.4.0+`，无值时省略）。 |
 | `latest` | `--api 1` | 最新一条事件的摘要与根因裁决。 |
 | `list` | `--api 1 [--limit N]` | 按时间倒序（最新在前）的事件 ID 列表。 |
 | `report` | `--api 1 --incident <ID\|latest>` | 完整的已落盘 `IncidentReport` JSON。 |
@@ -542,6 +566,14 @@ power_limit_bool = ["any_true:/data/sockets/*/power_limited", "/metrics/cpu/powe
 psu_arrangement_kind = ["/data/psu/arrangement_kind", "/metrics/psu/redundancy_state"]
 vrm_alert_bool = ["any_true:/data/vrms/*/alert", "/metrics/vrm/alert_active"]
 fan_fault_bool = ["any_true:/data/fans/*/fault", "/metrics/fans/fault_active"]
+
+# 可选超频/降压姿态元数据（v0.4.0+；持久化至 provider_oc_baseline.json 旁路文件，
+# 绝不修改已冻结的 256 字节 IngestFrameV1 线格式；上方 ppt_limit_w 亦自动复用）
+# oc_active = ["/metrics/oc/active", "/data/oc/active"]                         # bool
+# vcore_offset_mv = ["/metrics/oc/vcore_offset_mv", "/data/oc/vcore_offset_mv"] # mV（-1000..=1000，负值表示降压）
+# co_profile = ["/metrics/oc/co_profile", "/data/oc/co_profile"]                # 字符串（<= 64 字节 UTF-8）
+# bclk_mhz = ["/metrics/oc/bclk_mhz", "/data/oc/bclk_mhz"]                      # MHz（80.0..=150.0）
+# fclk_mhz = ["/metrics/oc/fclk_mhz", "/data/oc/fclk_mhz"]                      # MHz（400..=4000）
 ```
 
 ### 可执行文件安全信任规则（`require_root_owned = true`）
@@ -575,6 +607,9 @@ sudo chmod 0755 /usr/local/bin/hw-probe
 | **电压** | `vcore_v`、`vcore_mv` | 伏（V）-> `mV`（或直接 `mV` 回退） |
 | **利用率** | `cpu_busy_pct`、`mem_used_pct` | `0..100 %` -> `0..10000 bp` |
 | **降频与告警** | `prochot_bool`、`throttle_text`、`throttle_bool`、`power_limit_bool`、`psu_arrangement_kind`、`vrm_alert_bool`、`fan_fault_bool` | 写入 `throttle_flags` 位掩码并置位 `PRESENCE_THROTTLE` |
+| **超频元数据 *(可选，v0.4.0+)*** | `oc_active`、`vcore_offset_mv`（`-1000..=1000` mV）、`co_profile`（`<= 64 B`）、`bclk_mhz`（`80.0..=150.0` MHz）、`fclk_mhz`（`400..=4000` MHz）、`ppt_limit_w`（`10.0..=3000.0` W） | 跨启动落盘至 `<state_dir>/provider_oc_baseline.json`（`<= 16 KiB`、最多保留 4 次启动、权限 `0644`）；**256 字节 `IngestFrameV1` ABI 保持 100% 冻结不变** |
+
+- **跨启动超频姿态旁路文件（`provider_oc_baseline.json`）**：每当 `hwbox watch` 从启动期 `baseline_command` 或实时 `exec-json` 采样中提取到上述 6 项可选超频元数据之一时，会以当前 `boot_id_hash` 为键原子写入 `<state_dir>/provider_oc_baseline.json`（上限 `<= 16 KiB`，最多保留 4 次启动，读写均拒绝符号链接）。下次开机 `hwbox collect` 会按上一次启动的 `boot_id_hash` 读取该记录，送入 `oc_posture` 与故障归因引擎。缺失或越界字段会干净返回 `None` 而绝不影响正常遥测采集；运行 `hwbox doctor --test-providers` 亦可直接查看提取出的 `oc_meta` 字段。
 
 ### 在线实测验证与超时调优
 

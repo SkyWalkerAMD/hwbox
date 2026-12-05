@@ -118,6 +118,58 @@
       "items": {
         "$ref": "#/definitions/CollectorStatus"
       }
+    },
+    "attribution": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/definitions/AttributionAssessment"
+        }
+      ]
+    },
+    "software_faults": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/SoftwareFaultRecord"
+      }
+    },
+    "mca_faults": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/McaFaultRecord"
+      }
+    },
+    "oc_posture": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/definitions/OcPosture"
+        }
+      ]
+    },
+    "hardware_health": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/definitions/HardwareHealthSummary"
+        }
+      ]
+    },
+    "history_pattern": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/definitions/HistoryPattern"
+        }
+      ]
     }
   },
   "definitions": {
@@ -180,6 +232,7 @@
         "pcie_fatal",
         "sync_flood",
         "kernel_panic",
+        "kernel_software_fault",
         "watchdog_timeout",
         "silent_hard_reset",
         "runtime_hardware_fault",
@@ -379,6 +432,23 @@
         "precursor_soft_errors_5m": {
           "type": "array",
           "items": { "type": "string" }
+        },
+        "slope_window_s": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "integer", "minimum": 1, "maximum": 60 }
+          ]
+        },
+        "load_waveform": {
+          "type": ["string", "null"],
+          "enum": [
+            "steady_high_load",
+            "transient_load_drop",
+            "thermal_saturation",
+            "low_load",
+            "normal",
+            null
+          ]
         }
       }
     },
@@ -768,6 +838,420 @@
         },
         "detail": {
           "type": ["string", "null"]
+        }
+      }
+    },
+    "SoftwareFaultKind": {
+      "type": "string",
+      "enum": [
+        "soft_lockup",
+        "hard_lockup",
+        "rcu_stall",
+        "hung_task",
+        "kernel_oops_bug",
+        "oom_killer",
+        "sysrq_reset"
+      ]
+    },
+    "SoftwareFaultRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "source",
+        "raw_excerpt"
+      ],
+      "properties": {
+        "kind": {
+          "$ref": "#/definitions/SoftwareFaultKind"
+        },
+        "culprit_module": {
+          "type": ["string", "null"]
+        },
+        "rip_symbol": {
+          "type": ["string", "null"]
+        },
+        "cpu_id": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+          ]
+        },
+        "task_comm": {
+          "type": ["string", "null"]
+        },
+        "source": {
+          "type": "string"
+        },
+        "raw_excerpt": {
+          "type": "string"
+        }
+      }
+    },
+    "McaDomain": {
+      "type": "string",
+      "enum": [
+        "core_cache_interconnect",
+        "memory_channel",
+        "pcie_io_peripheral",
+        "power_thermal",
+        "unknown"
+      ]
+    },
+    "McaFaultRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "vendor",
+        "uncorrected",
+        "domain",
+        "source",
+        "raw_excerpt"
+      ],
+      "properties": {
+        "vendor": {
+          "type": "string"
+        },
+        "bank": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "integer", "minimum": 0, "maximum": 255 }
+          ]
+        },
+        "status_hex": {
+          "type": ["string", "null"]
+        },
+        "mcacod": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "integer", "minimum": 0, "maximum": 65535 }
+          ]
+        },
+        "mscod": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "integer", "minimum": 0, "maximum": 65535 }
+          ]
+        },
+        "uncorrected": {
+          "type": "boolean"
+        },
+        "cpu_id": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+          ]
+        },
+        "socket_id": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "integer", "minimum": 0, "maximum": 255 }
+          ]
+        },
+        "apic_id": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+          ]
+        },
+        "dimm_slot": {
+          "type": ["string", "null"]
+        },
+        "pcie_bdf": {
+          "type": ["string", "null"]
+        },
+        "domain": {
+          "$ref": "#/definitions/McaDomain"
+        },
+        "source": {
+          "type": "string"
+        },
+        "raw_excerpt": {
+          "type": "string"
+        }
+      }
+    },
+    "OcPostureStatus": {
+      "type": "string",
+      "enum": [
+        "overclocked",
+        "undervolted_or_co",
+        "power_unlocked",
+        "stock",
+        "unknown"
+      ]
+    },
+    "ProviderOcMetadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "oc_active": {
+          "type": ["boolean", "null"]
+        },
+        "vcore_offset_mv": {
+          "type": ["integer", "null"]
+        },
+        "co_profile": {
+          "type": ["string", "null"]
+        },
+        "bclk_mhz": {
+          "type": ["number", "null"]
+        },
+        "fclk_mhz": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+          ]
+        },
+        "ppt_limit_w": {
+          "type": ["number", "null"]
+        },
+        "provider_name": {
+          "type": ["string", "null"]
+        },
+        "observed_wall_s": {
+          "type": ["integer", "null"]
+        }
+      }
+    },
+    "OcPosture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "signals"
+      ],
+      "properties": {
+        "status": {
+          "$ref": "#/definitions/OcPostureStatus"
+        },
+        "signals": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "spec_tdp_w": {
+          "type": ["number", "null"]
+        },
+        "pl1_w": {
+          "type": ["number", "null"]
+        },
+        "pl2_w": {
+          "type": ["number", "null"]
+        },
+        "peak_observed_pkg_w": {
+          "type": ["number", "null"]
+        },
+        "mem_rated_mts": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+          ]
+        },
+        "mem_configured_mts": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+          ]
+        },
+        "base_freq_mhz": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+          ]
+        },
+        "peak_observed_freq_mhz": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+          ]
+        },
+        "provider_meta": {
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/definitions/ProviderOcMetadata" }
+          ]
+        }
+      }
+    },
+    "HealthState": {
+      "type": "string",
+      "enum": [
+        "clean",
+        "errors",
+        "firmware_first",
+        "redundant",
+        "degraded",
+        "unavailable",
+        "unknown"
+      ]
+    },
+    "HardwareHealthSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ecc",
+        "nvme",
+        "pcie_aer",
+        "psu",
+        "summary_line"
+      ],
+      "properties": {
+        "ecc": {
+          "$ref": "#/definitions/HealthState"
+        },
+        "nvme": {
+          "$ref": "#/definitions/HealthState"
+        },
+        "pcie_aer": {
+          "$ref": "#/definitions/HealthState"
+        },
+        "psu": {
+          "$ref": "#/definitions/HealthState"
+        },
+        "thermal_margin_c": {
+          "type": ["number", "null"]
+        },
+        "summary_line": {
+          "type": "string"
+        }
+      }
+    },
+    "HistoryPattern": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "examined_incidents",
+        "same_category_count",
+        "high_load_crash_count",
+        "low_load_crash_count",
+        "random_core_or_mixed_oc_pattern",
+        "summary"
+      ],
+      "properties": {
+        "examined_incidents": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "same_category_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "high_load_crash_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "low_load_crash_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "pinned_hardware_target": {
+          "type": ["string", "null"]
+        },
+        "random_core_or_mixed_oc_pattern": {
+          "type": "boolean"
+        },
+        "recurring_software_module": {
+          "type": ["string", "null"]
+        },
+        "summary": {
+          "type": "string"
+        }
+      }
+    },
+    "AttributionClass": {
+      "type": "string",
+      "enum": [
+        "software_kernel",
+        "hardware_oc_suspected",
+        "hardware_stock_defect",
+        "external_ops",
+        "indeterminate"
+      ]
+    },
+    "AttributionScores": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "software_kernel",
+        "hardware_oc_suspected",
+        "hardware_stock_defect",
+        "external_ops"
+      ],
+      "properties": {
+        "software_kernel": {
+          "type": "integer"
+        },
+        "hardware_oc_suspected": {
+          "type": "integer"
+        },
+        "hardware_stock_defect": {
+          "type": "integer"
+        },
+        "external_ops": {
+          "type": "integer"
+        }
+      }
+    },
+    "AttributionEvidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "target",
+        "delta",
+        "code",
+        "reason"
+      ],
+      "properties": {
+        "target": {
+          "type": "string",
+          "minLength": 1
+        },
+        "delta": {
+          "type": "integer"
+        },
+        "code": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reason": {
+          "type": "string"
+        }
+      }
+    },
+    "AttributionAssessment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "primary",
+        "confidence",
+        "scores",
+        "evidence",
+        "summary"
+      ],
+      "properties": {
+        "primary": {
+          "$ref": "#/definitions/AttributionClass"
+        },
+        "confidence": {
+          "$ref": "#/definitions/Confidence"
+        },
+        "scores": {
+          "$ref": "#/definitions/AttributionScores"
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/AttributionEvidence"
+          }
+        },
+        "summary": {
+          "type": "string"
         }
       }
     }

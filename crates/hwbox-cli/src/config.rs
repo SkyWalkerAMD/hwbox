@@ -240,8 +240,10 @@ impl From<Vec<String>> for StringOrList {
 /// JSON Pointer / wildcard aggregation mapping for `exec-json` drop-in providers.
 ///
 /// Covers all 18 physical quantities in `IngestFrameV1` (power, thermal, clocks,
-/// voltage, utilization, and all 6 throttle/fault flag bits). Each key accepts either
-/// a single expression or a fallback list evaluated left-to-right.
+/// voltage, utilization, and all 6 throttle/fault flag bits) plus 6 optional OC
+/// metadata keys (`ppt_limit_w`, `oc_active`, `vcore_offset_mv`, `co_profile`,
+/// `bclk_mhz`, `fclk_mhz`). Each key accepts either a single expression or a
+/// fallback list evaluated left-to-right.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DropinFieldMap {
@@ -268,6 +270,11 @@ pub struct DropinFieldMap {
     pub psu_arrangement_kind: Option<StringOrList>,
     pub vrm_alert_bool: Option<StringOrList>,
     pub fan_fault_bool: Option<StringOrList>,
+    pub oc_active: Option<StringOrList>,
+    pub vcore_offset_mv: Option<StringOrList>,
+    pub co_profile: Option<StringOrList>,
+    pub bclk_mhz: Option<StringOrList>,
+    pub fclk_mhz: Option<StringOrList>,
 }
 
 /// Metadata for a discovered `providers.d/*.toml` file (including disabled or parse-error files).
@@ -794,5 +801,60 @@ send_every_n_frames = 3
                 "mode {bad:o} error missing chmod 600 hint: {err}"
             );
         }
+    }
+
+    #[test]
+    fn dropin_field_map_parses_all_6_oc_metadata_keys_and_defaults_to_none() {
+        let minimal: DropinProviderConfig =
+            toml::from_str("name = \"minimal\"\nenabled = true\n").expect("parse minimal");
+        assert!(minimal.map.ppt_limit_w.is_none());
+        assert!(minimal.map.oc_active.is_none());
+        assert!(minimal.map.vcore_offset_mv.is_none());
+        assert!(minimal.map.co_profile.is_none());
+        assert!(minimal.map.bclk_mhz.is_none());
+        assert!(minimal.map.fclk_mhz.is_none());
+
+        let raw = r#"
+name = "oc-probe"
+priority = 15
+enabled = true
+command = ["/usr/local/bin/hw-probe", "--json"]
+
+[map]
+ppt_limit_w = ["sum:/data/sockets/*/ppt_limit_w", "/data/oc/ppt_limit_w"]
+oc_active = ["any_true:/data/sockets/*/oc_active", "/data/oc/active"]
+vcore_offset_mv = ["/data/oc/vcore_offset_mv", "min:/data/sockets/*/vcore_offset_mv"]
+co_profile = ["/data/oc/co_profile", "/data/oc/curve_optimizer"]
+bclk_mhz = "/data/oc/bclk_mhz"
+fclk_mhz = ["max:/data/sockets/*/fclk_mhz", "/data/oc/fclk_mhz"]
+"#;
+        let cfg: DropinProviderConfig = toml::from_str(raw).expect("parse 6 OC metadata keys");
+        assert_eq!(
+            cfg.map.ppt_limit_w.as_ref().unwrap().iter_non_empty(),
+            vec!["sum:/data/sockets/*/ppt_limit_w", "/data/oc/ppt_limit_w"]
+        );
+        assert_eq!(
+            cfg.map.oc_active.as_ref().unwrap().iter_non_empty(),
+            vec!["any_true:/data/sockets/*/oc_active", "/data/oc/active"]
+        );
+        assert_eq!(
+            cfg.map.vcore_offset_mv.as_ref().unwrap().iter_non_empty(),
+            vec![
+                "/data/oc/vcore_offset_mv",
+                "min:/data/sockets/*/vcore_offset_mv",
+            ]
+        );
+        assert_eq!(
+            cfg.map.co_profile.as_ref().unwrap().iter_non_empty(),
+            vec!["/data/oc/co_profile", "/data/oc/curve_optimizer"]
+        );
+        assert_eq!(
+            cfg.map.bclk_mhz.as_ref().unwrap().iter_non_empty(),
+            vec!["/data/oc/bclk_mhz"]
+        );
+        assert_eq!(
+            cfg.map.fclk_mhz.as_ref().unwrap().iter_non_empty(),
+            vec!["max:/data/sockets/*/fclk_mhz", "/data/oc/fclk_mhz"]
+        );
     }
 }

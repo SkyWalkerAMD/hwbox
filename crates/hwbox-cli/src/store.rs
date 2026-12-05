@@ -493,6 +493,12 @@ mod tests {
             timeline: Vec::new(),
             events: Vec::new(),
             collectors_status: Vec::new(),
+            attribution: None,
+            software_faults: Vec::new(),
+            mca_faults: Vec::new(),
+            oc_posture: None,
+            hardware_health: None,
+            history_pattern: None,
         }
     }
 

@@ -10,8 +10,9 @@ use hwbox_os::{Clock, SystemClock};
 use hwbox_proto::hash::boot_id_hash;
 use hwbox_proto::ingest::IngestFrameV1;
 use hwbox_proto::report::{
-    BlackboxTailSummary, BmcClockInfo, BootContinuity, CollectorState, Confidence, IncidentKind,
-    IncidentReport, SilentResetSummary, Verdict,
+    AttributionAssessment, BlackboxTailSummary, BmcClockInfo, BootContinuity, CollectorState,
+    Confidence, HardwareHealthSummary, HistoryPattern, IncidentKind, IncidentReport,
+    McaFaultRecord, OcPosture, SilentResetSummary, SoftwareFaultRecord, Verdict,
 };
 use serde::{Deserialize, Serialize};
 
@@ -64,8 +65,20 @@ pub struct TriageReport {
     pub boot_id: String,
     pub prev_boot_id: Option<String>,
     pub verdict: Verdict,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<AttributionAssessment>,
     pub boot_continuity: Option<BootContinuity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_pattern: Option<HistoryPattern>,
     pub hardware_reset_bmc: TriageHardwareResetBmc,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oc_posture: Option<OcPosture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_health: Option<HardwareHealthSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub software_faults: Vec<SoftwareFaultRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mca_faults: Vec<McaFaultRecord>,
     pub blackbox_tail_summary: Option<BlackboxTailSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub silent_reset_summary: Option<SilentResetSummary>,
@@ -354,8 +367,14 @@ pub fn build_triage_report(ctx: &TriageContext<'_>) -> TriageReport {
         boot_id: ctx.report.boot_id.clone(),
         prev_boot_id: ctx.report.prev_boot_id.clone(),
         verdict: ctx.report.verdict.clone(),
+        attribution: ctx.report.attribution.clone(),
         boot_continuity: ctx.report.boot_continuity.clone(),
+        history_pattern: ctx.report.history_pattern.clone(),
         hardware_reset_bmc,
+        oc_posture: ctx.report.oc_posture.clone(),
+        hardware_health: ctx.report.hardware_health.clone(),
+        software_faults: ctx.report.software_faults.clone(),
+        mca_faults: ctx.report.mca_faults.clone(),
         blackbox_tail_summary: ctx.report.blackbox_tail_summary.clone(),
         silent_reset_summary: ctx.report.silent_reset_summary.clone(),
         prev_boot_last_words,
@@ -417,6 +436,27 @@ pub fn render_triage_report(ctx: &TriageContext<'_>) -> String {
             out.push_str(&format!("  [CONFLICT] {c}\n"));
         }
     }
+    if let Some(ref attr) = view.attribution {
+        out.push_str(&format!(
+            "Attribution: {} (confidence={}, scores: sw={} oc={} stock={} ops={})\n",
+            attr.primary.as_str(),
+            attr.confidence.as_str(),
+            attr.scores.software_kernel,
+            attr.scores.hardware_oc_suspected,
+            attr.scores.hardware_stock_defect,
+            attr.scores.external_ops,
+        ));
+        out.push_str(&format!("Attr Reason: {}\n", attr.summary));
+        if !attr.evidence.is_empty() {
+            out.push_str("Attr Evidence:\n");
+            for ev in attr.evidence.iter().take(5) {
+                out.push_str(&format!(
+                    "  [{:+}] {} ({}): {}\n",
+                    ev.delta, ev.code, ev.target, ev.reason
+                ));
+            }
+        }
+    }
 
     // Block 2: Boot Continuity
     out.push_str("\n=== [2/6] BOOT CONTINUITY ===\n");
@@ -447,6 +487,11 @@ pub fn render_triage_report(ctx: &TriageContext<'_>) -> String {
         let _ = render_boot_continuity;
     } else {
         out.push_str("unavailable (no wtmp or blackbox continuity data)\n");
+    }
+    if let Some(ref hp) = view.history_pattern {
+        if hp.examined_incidents > 0 {
+            out.push_str(&format!("History Pattern: {}\n", hp.summary));
+        }
     }
 
     // Block 3: Hardware Reset & BMC
@@ -488,6 +533,89 @@ pub fn render_triage_report(ctx: &TriageContext<'_>) -> String {
     }
     if let Some(ref hint) = hw.oob_bmc_hint {
         out.push_str(&format!("OOB BMC Hint:    {hint}\n"));
+    }
+    if let Some(ref oc) = view.oc_posture {
+        let signals_str = if oc.signals.is_empty() {
+            "none".to_string()
+        } else {
+            oc.signals.join(", ")
+        };
+        out.push_str(&format!(
+            "OC Posture:      {} (signals={signals_str})\n",
+            oc.status.as_str()
+        ));
+    }
+    if let Some(ref hh) = view.hardware_health {
+        out.push_str(&format!("Hardware Health: {}\n", hh.summary_line));
+    }
+    if !view.mca_faults.is_empty() {
+        out.push_str(&format!(
+            "MCA Faults:      {} record(s)\n",
+            view.mca_faults.len()
+        ));
+        for mca in view.mca_faults.iter().take(5) {
+            let mut meta = Vec::new();
+            meta.push(mca.vendor.clone());
+            if let Some(bank) = mca.bank {
+                meta.push(format!("bank={bank}"));
+            }
+            if let Some(ref st) = mca.status_hex {
+                meta.push(format!("status={st}"));
+            }
+            if let Some(cpu) = mca.cpu_id {
+                meta.push(format!("cpu={cpu}"));
+            }
+            if let Some(ref dimm) = mca.dimm_slot {
+                meta.push(format!("dimm={dimm}"));
+            }
+            if let Some(ref bdf) = mca.pcie_bdf {
+                meta.push(format!("bdf={bdf}"));
+            }
+            let sev = if mca.uncorrected { "UE" } else { "CE" };
+            out.push_str(&format!(
+                "  - [{}|{}] {} ({})\n",
+                mca.domain.as_str(),
+                sev,
+                meta.join(" "),
+                mca.source
+            ));
+        }
+    }
+    if !view.software_faults.is_empty() {
+        out.push_str(&format!(
+            "Software Faults: {} record(s)\n",
+            view.software_faults.len()
+        ));
+        for sw in view.software_faults.iter().take(5) {
+            let mut meta = Vec::new();
+            if let Some(ref m) = sw.culprit_module {
+                meta.push(format!("module={m}"));
+            }
+            if let Some(ref rip) = sw.rip_symbol {
+                meta.push(format!("rip={rip}"));
+            }
+            if let Some(cpu) = sw.cpu_id {
+                meta.push(format!("cpu={cpu}"));
+            }
+            if let Some(ref comm) = sw.task_comm {
+                meta.push(format!("task={comm}"));
+            }
+            if meta.is_empty() {
+                out.push_str(&format!(
+                    "  - [{}] ({}): {}\n",
+                    sw.kind.as_str(),
+                    sw.source,
+                    sw.raw_excerpt
+                ));
+            } else {
+                out.push_str(&format!(
+                    "  - [{}] {} ({})\n",
+                    sw.kind.as_str(),
+                    meta.join(" "),
+                    sw.source
+                ));
+            }
+        }
     }
 
     // Block 4: Pre-Death Blackbox (Last 10s)
@@ -1197,6 +1325,12 @@ mod tests {
                     detail: Some("/dev/ipmi0 not found".to_string()),
                 },
             ],
+            attribution: None,
+            software_faults: Vec::new(),
+            mca_faults: Vec::new(),
+            oc_posture: None,
+            hardware_health: None,
+            history_pattern: None,
         };
 
         // Build raw blackbox_prev_tail.ring + curr_boot_kernel_head.log (ipmi_si error) + prev_boot_journal_tail.log
@@ -1349,6 +1483,251 @@ mod tests {
         assert!(
             text.contains("ipmi_si init failure"),
             "fresh-boot triage must read raw/curr_boot_kernel_head.log for OOB BMC hint:\n{text}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn triage_renders_v040_attribution_oc_posture_health_history_faults_and_json_fields() {
+        use hwbox_proto::report::{
+            AttributionClass, AttributionEvidence, AttributionScores, HealthState, LoadWaveform,
+            McaDomain, OcPostureStatus, SoftwareFaultKind,
+        };
+
+        let base = temp_dir("v040-triage");
+        let sysroot = base.join("sysroot");
+        let state_dir = base.join("state");
+        fs::create_dir_all(&sysroot).expect("mkdir sysroot");
+        fs::create_dir_all(&state_dir).expect("mkdir state");
+
+        let report = IncidentReport {
+            schema_version: REPORT_SCHEMA_VERSION,
+            incident_id: "20261205T120000Z-0000-77778888".to_string(),
+            kind: IncidentKind::BootCollect,
+            created_at_s: 1_796_472_000,
+            boot_id: "77778888".to_string(),
+            prev_boot_id: Some("66665555".to_string()),
+            host: HostSummary {
+                hostname: "node-sim-amd".to_string(),
+                kernel: "6.8.0-sim".to_string(),
+                arch: "x86_64".to_string(),
+                lockdown: "none".to_string(),
+                secure_boot: Some(false),
+            },
+            verdict: Verdict {
+                priority: VerdictPriority::P2,
+                category: RebootCategory::HwMceFatal,
+                confidence: Confidence::High,
+                summary: "Uncorrected core MCA during steady high load".to_string(),
+                primary_evidence_ids: vec!["mca-1".to_string()],
+                secondary_evidence_ids: Vec::new(),
+                conflicts: Vec::new(),
+                recovered_via: None,
+            },
+            bmc_clock: BmcClockInfo::default(),
+            silent_reset_summary: None,
+            blackbox_tail_summary: Some(BlackboxTailSummary {
+                boot_id_hash: boot_id_hash("66665555"),
+                matched_frames: 8,
+                window_sec: 10,
+                window_frames: 5,
+                pkg_power_w: Some(425.0),
+                delta_pkg_power_w: Some(12.5),
+                delta_cpu_busy_pct: Some(1.0),
+                slope_window_s: Some(8),
+                load_waveform: Some(LoadWaveform::SteadyHighLoad),
+                throttle_flags: 0,
+                throttle_reported: true,
+                ..BlackboxTailSummary::default()
+            }),
+            same_boot_force: false,
+            boot_continuity: None,
+            raw_snapshots: Vec::new(),
+            baseline_snapshot: None,
+            correlations: Vec::new(),
+            timeline: Vec::new(),
+            events: Vec::new(),
+            collectors_status: Vec::new(),
+            attribution: Some(AttributionAssessment {
+                primary: AttributionClass::HardwareOcSuspected,
+                confidence: Confidence::High,
+                scores: AttributionScores {
+                    software_kernel: 0,
+                    hardware_oc_suspected: 95,
+                    hardware_stock_defect: 0,
+                    external_ops: 0,
+                },
+                evidence: vec![
+                    AttributionEvidence {
+                        target: "hardware_oc_suspected".to_string(),
+                        delta: 35,
+                        code: "oc_posture_active".to_string(),
+                        reason: "CO active".to_string(),
+                    },
+                    AttributionEvidence {
+                        target: "hardware_oc_suspected".to_string(),
+                        delta: 25,
+                        code: "oc_load_waveform".to_string(),
+                        reason: "Steady high load".to_string(),
+                    },
+                    AttributionEvidence {
+                        target: "hardware_oc_suspected".to_string(),
+                        delta: 25,
+                        code: "oc_domain_signature".to_string(),
+                        reason: "Core/cache MCA".to_string(),
+                    },
+                    AttributionEvidence {
+                        target: "hardware_stock_defect".to_string(),
+                        delta: -25,
+                        code: "stock_contradicted_by_oc_core".to_string(),
+                        reason: "Clean peripherals under OC".to_string(),
+                    },
+                    AttributionEvidence {
+                        target: "hardware_oc_suspected".to_string(),
+                        delta: 15,
+                        code: "oc_clean_peripherals".to_string(),
+                        reason: "Peripherals clean".to_string(),
+                    },
+                    AttributionEvidence {
+                        target: "hardware_oc_suspected".to_string(),
+                        delta: 5,
+                        code: "sixth_evidence_omitted".to_string(),
+                        reason: "Trimmed from top 5".to_string(),
+                    },
+                ],
+                summary: "Core/cache MCA under OC posture with clean peripherals".to_string(),
+            }),
+            software_faults: vec![SoftwareFaultRecord {
+                kind: SoftwareFaultKind::SoftLockup,
+                culprit_module: Some("net_drv".to_string()),
+                rip_symbol: Some("net_poll+0x10/0x40".to_string()),
+                cpu_id: Some(7),
+                task_comm: Some("kworker/7:1".to_string()),
+                source: "prev_boot_journal".to_string(),
+                raw_excerpt: "BUG: soft lockup - CPU#7 stuck".to_string(),
+            }],
+            mca_faults: vec![McaFaultRecord {
+                vendor: "amd".to_string(),
+                bank: Some(1),
+                status_hex: Some("0xbe00000000800400".to_string()),
+                mcacod: Some(0x0400),
+                mscod: Some(0x0080),
+                uncorrected: true,
+                cpu_id: Some(12),
+                socket_id: Some(0),
+                apic_id: Some(24),
+                dimm_slot: None,
+                pcie_bdf: None,
+                domain: McaDomain::CoreCacheInterconnect,
+                source: "mcelog".to_string(),
+                raw_excerpt: "mce: [Hardware Error]: CPU 12: Machine Check".to_string(),
+            }],
+            oc_posture: Some(OcPosture {
+                status: OcPostureStatus::Overclocked,
+                signals: vec![
+                    "provider_oc_active=true".to_string(),
+                    "pkg_w_above_tdp".to_string(),
+                ],
+                spec_tdp_w: Some(350.0),
+                pl1_w: None,
+                pl2_w: None,
+                peak_observed_pkg_w: Some(425.0),
+                mem_rated_mts: None,
+                mem_configured_mts: None,
+                base_freq_mhz: None,
+                peak_observed_freq_mhz: None,
+                provider_meta: None,
+            }),
+            hardware_health: Some(HardwareHealthSummary {
+                ecc: HealthState::Clean,
+                nvme: HealthState::Clean,
+                pcie_aer: HealthState::Clean,
+                psu: HealthState::Redundant,
+                thermal_margin_c: Some(18.5),
+                summary_line:
+                    "ECC=clean | NVMe=clean | PCIe=clean | PSU=redundant | ThermalMargin=+18.5C"
+                        .to_string(),
+            }),
+            history_pattern: Some(HistoryPattern {
+                examined_incidents: 4,
+                same_category_count: 3,
+                high_load_crash_count: 3,
+                low_load_crash_count: 0,
+                pinned_hardware_target: None,
+                random_core_or_mixed_oc_pattern: true,
+                recurring_software_module: None,
+                summary: "4 prior boots: 3 high-load core MCA across mixed CPUs".to_string(),
+            }),
+        };
+
+        let cfg = HwboxConfig {
+            state_dir: state_dir.clone(),
+            providers_dirs: Vec::new(),
+            enable_turbostat: false,
+            enable_sensors: false,
+            ..HwboxConfig::default()
+        };
+        let sysfs = RealSysfs::with_root(&sysroot);
+        let doc = run_doctor(&cfg, &sysfs);
+        let ctx = TriageContext {
+            report: &report,
+            inc_dir: None,
+            state_dir: &state_dir,
+            doctor_report: &doc,
+            show_frames: None,
+        };
+
+        let view = build_triage_report(&ctx);
+        let json_val = serde_json::to_value(&view).expect("serialize triage json");
+        assert_eq!(json_val["attribution"]["primary"], "hardware_oc_suspected");
+        assert_eq!(json_val["oc_posture"]["status"], "overclocked");
+        assert_eq!(json_val["hardware_health"]["ecc"], "clean");
+        assert_eq!(json_val["history_pattern"]["examined_incidents"], 4);
+        assert_eq!(json_val["mca_faults"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            json_val["software_faults"].as_array().map(Vec::len),
+            Some(1)
+        );
+
+        let text = render_triage_report(&ctx);
+        for expected in [
+            "Attribution: hardware_oc_suspected (confidence=high, scores: sw=0 oc=95 stock=0 ops=0)",
+            "Attr Reason: Core/cache MCA under OC posture with clean peripherals",
+            "[+35] oc_posture_active",
+            "[-25] stock_contradicted_by_oc_core",
+            "History Pattern: 4 prior boots: 3 high-load core MCA across mixed CPUs",
+            "OC Posture:      overclocked (signals=provider_oc_active=true, pkg_w_above_tdp)",
+            "Hardware Health: ECC=clean | NVMe=clean | PCIe=clean | PSU=redundant | ThermalMargin=+18.5C",
+            "MCA Faults:      1 record(s)",
+            "[core_cache_interconnect|UE] amd bank=1 status=0xbe00000000800400 cpu=12 (mcelog)",
+            "Software Faults: 1 record(s)",
+            "[soft_lockup] module=net_drv rip=net_poll+0x10/0x40 cpu=7 task=kworker/7:1 (prev_boot_journal)",
+            "8s dPkg Power:   +12.50 W",
+            "8s dCPU Busy:    +1.00 %",
+            "Load Waveform:   steady_high_load",
+        ] {
+            assert!(text.contains(expected), "missing '{expected}' in:\n{text}");
+        }
+        assert!(!text.contains("sixth_evidence_omitted"));
+
+        // History Pattern must NOT appear when examined_incidents == 0
+        let mut zero_hist = report;
+        zero_hist.history_pattern = Some(HistoryPattern {
+            examined_incidents: 0,
+            summary: "no prior incidents".to_string(),
+            ..HistoryPattern::default()
+        });
+        let text_zero = render_triage_report(&TriageContext {
+            report: &zero_hist,
+            inc_dir: None,
+            state_dir: &state_dir,
+            doctor_report: &doc,
+            show_frames: None,
+        });
+        assert!(
+            !text_zero.contains("History Pattern:"),
+            "examined_incidents == 0 must suppress History Pattern line:\n{text_zero}"
         );
 
         let _ = fs::remove_dir_all(&base);

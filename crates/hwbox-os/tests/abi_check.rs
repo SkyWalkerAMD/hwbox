@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! ABI layout, ioctl encoding, security policy, and lockdown regression checks for `hwbox-os`.
 
 use std::collections::BTreeMap;

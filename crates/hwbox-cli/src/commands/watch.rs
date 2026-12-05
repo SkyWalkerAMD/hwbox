@@ -26,12 +26,12 @@ use hwbox_os::sysfs::RealSysfs;
 use hwbox_os::{Clock, IpmiTransport, ReadOnlyIpmiCmd, SysfsAccess, SystemClock};
 use hwbox_proto::fault::{CorrelationKey, FaultEvent, Severity, Subsystem};
 use hwbox_proto::ingest::{
-    IngestFrameV1, FRAME_TYPE_FAULT_PULSE, MARKER_RUNTIME_FAULT, MARKER_SERVICE_STOP,
+    boot_id_hash, IngestFrameV1, FRAME_TYPE_FAULT_PULSE, MARKER_RUNTIME_FAULT, MARKER_SERVICE_STOP,
     MARKER_SHUTDOWN_SIGNAL, MARKER_WATCH_START,
 };
 use hwbox_proto::report::{
     BmcClockInfo, CollectorState, CollectorStatus, HostSummary, IncidentKind, IncidentReport,
-    REPORT_SCHEMA_VERSION,
+    ProviderOcMetadata, REPORT_SCHEMA_VERSION,
 };
 use serde_json::json;
 
@@ -42,6 +42,7 @@ use crate::commands::collect::{
     read_boot_id, read_host_summary, read_smbios_dimms,
 };
 use crate::config::HwboxConfig;
+use crate::oc_baseline::record_boot_oc_metadata;
 use crate::store::IncidentStore;
 use crate::telemetry::TelemetryManager;
 
@@ -119,13 +120,30 @@ pub fn run(args: &[String]) -> i32 {
     }
 }
 
+enum TickOutcome {
+    Completed(#[cfg_attr(not(test), allow(dead_code))] Vec<FaultEvent>),
+    Stopped,
+}
+
+fn oc_meta_semantically_equal(a: &ProviderOcMetadata, b: &ProviderOcMetadata) -> bool {
+    a.oc_active == b.oc_active
+        && a.vcore_offset_mv == b.vcore_offset_mv
+        && a.co_profile == b.co_profile
+        && a.bclk_mhz.map(f32::to_bits) == b.bclk_mhz.map(f32::to_bits)
+        && a.fclk_mhz == b.fclk_mhz
+        && a.ppt_limit_w.map(f32::to_bits) == b.ppt_limit_w.map(f32::to_bits)
+        && a.provider_name == b.provider_name
+}
+
 struct WatchSession {
+    state_dir: PathBuf,
     ring_path: PathBuf,
     ring: RingBuffer,
     mirror: Option<UdpMirror>,
     remote_udp: Option<RemoteUdpForwarder>,
     store: IncidentStore,
     tm: TelemetryManager,
+    last_saved_oc_meta: Option<ProviderOcMetadata>,
     edac_state: EdacMonitorState,
     aer_state: PcieAerMonitorState,
     block_state: BlockIoErrMonitorState,
@@ -141,7 +159,18 @@ struct WatchSession {
 }
 
 impl WatchSession {
+    #[cfg(test)]
     fn start(cfg: &HwboxConfig, sysfs: &RealSysfs, clock: Arc<dyn Clock>) -> Result<Self, String> {
+        let tm = TelemetryManager::new(cfg, clock.clone());
+        Self::start_with_manager(cfg, sysfs, clock, tm)
+    }
+
+    fn start_with_manager(
+        cfg: &HwboxConfig,
+        sysfs: &RealSysfs,
+        clock: Arc<dyn Clock>,
+        tm: TelemetryManager,
+    ) -> Result<Self, String> {
         let ring_path = cfg.state_dir.join("blackbox.ring");
         let mut ring = RingBuffer::open_or_create(&ring_path, cfg.ring_size_bytes)?;
         let mirror = cfg
@@ -156,9 +185,20 @@ impl WatchSession {
             });
 
         let store = IncidentStore::new(cfg.state_dir.clone(), cfg.retention_max_incidents);
-        let tm = TelemetryManager::new(cfg, clock.clone());
         let boot_id = read_boot_id(sysfs, clock.as_ref());
         let host = read_host_summary(sysfs);
+        let mut last_saved_oc_meta = None;
+        if let Some(meta) = tm.collect_baseline_oc_metadata() {
+            if meta.has_oc_fields() {
+                if let Err(e) =
+                    record_boot_oc_metadata(&cfg.state_dir, boot_id_hash(&boot_id), &meta)
+                {
+                    eprintln!("warning: failed to persist baseline provider_oc_baseline.json: {e}");
+                } else {
+                    last_saved_oc_meta = Some(meta);
+                }
+            }
+        }
         let mut remote_udp = if cfg.remote_udp.enabled {
             match RemoteUdpForwarder::new(&cfg.remote_udp, &host.hostname) {
                 Ok(fwd) => Some(fwd),
@@ -199,12 +239,14 @@ impl WatchSession {
         )?;
 
         Ok(Self {
+            state_dir: cfg.state_dir.clone(),
             ring_path,
             ring,
             mirror,
             remote_udp,
             store,
             tm,
+            last_saved_oc_meta,
             edac_state: EdacMonitorState::default(),
             aer_state: PcieAerMonitorState::default(),
             block_state: BlockIoErrMonitorState::default(),
@@ -224,15 +266,46 @@ impl WatchSession {
         &mut self,
         sysfs: &RealSysfs,
         clock: &dyn Clock,
+        stop_flag: &AtomicBool,
         once: bool,
-    ) -> Result<Vec<FaultEvent>, String> {
+    ) -> Result<TickOutcome, String> {
+        if is_stopped(stop_flag) {
+            return Ok(TickOutcome::Stopped);
+        }
+
         let mono_ns = clock.now_monotonic_ns();
         let wall_ns = clock.now_realtime_ns();
         let wall_s = clock.now_realtime_s();
 
         let mut frame =
             IngestFrameV1::new_telemetry(self.ring.next_seq(), &self.boot_id, mono_ns, wall_ns);
-        let _provider = self.tm.sample_into_frame(&mut frame, sysfs);
+        let Some(_provider) =
+            self.tm
+                .sample_into_frame_interruptible(&mut frame, sysfs, Some(stop_flag))
+        else {
+            return Ok(TickOutcome::Stopped);
+        };
+
+        if is_stopped(stop_flag) {
+            return Ok(TickOutcome::Stopped);
+        }
+
+        if let Some(meta) = self.tm.last_provider_oc_metadata() {
+            if meta.has_oc_fields()
+                && !self
+                    .last_saved_oc_meta
+                    .as_ref()
+                    .is_some_and(|prev| oc_meta_semantically_equal(prev, meta))
+            {
+                if let Err(e) =
+                    record_boot_oc_metadata(&self.state_dir, boot_id_hash(&self.boot_id), meta)
+                {
+                    eprintln!("warning: failed to persist provider_oc_baseline.json: {e}");
+                } else {
+                    self.last_saved_oc_meta = Some(meta.clone());
+                }
+            }
+        }
 
         let mut tick_events: Vec<FaultEvent> = Vec::new();
         let mut nvme_trigger = false;
@@ -347,6 +420,10 @@ impl WatchSession {
             self.last_nvme_check_ns = Some(mono_ns);
         }
 
+        if is_stopped(stop_flag) {
+            return Ok(TickOutcome::Stopped);
+        }
+
         // Write sampled telemetry frame to blackbox ring + optional UDP mirror / remote_udp.
         emit_frame(
             &mut self.ring,
@@ -415,6 +492,12 @@ impl WatchSession {
                     status: CollectorState::Ok,
                     detail: Some(format!("triggered by {trigger_code}")),
                 }],
+                attribution: None,
+                software_faults: Vec::new(),
+                mca_faults: Vec::new(),
+                oc_posture: None,
+                hardware_health: None,
+                history_pattern: None,
             };
 
             if let Err(e) = self.store.save_incident(&report, &[]) {
@@ -422,7 +505,7 @@ impl WatchSession {
             }
         }
 
-        Ok(tick_events)
+        Ok(TickOutcome::Completed(tick_events))
     }
 
     fn emit_stop_marker(
@@ -459,14 +542,29 @@ pub fn run_watch_with(
     stop_flag: Arc<AtomicBool>,
     once: bool,
 ) -> Result<(), String> {
-    let mut session = WatchSession::start(cfg, sysfs, clock.clone())?;
+    let tm = TelemetryManager::new(cfg, clock.clone());
+    run_watch_with_manager(cfg, sysfs, clock, tm, stop_flag, once)
+}
+
+pub(crate) fn run_watch_with_manager(
+    cfg: &HwboxConfig,
+    sysfs: &RealSysfs,
+    clock: Arc<dyn Clock>,
+    tm: TelemetryManager,
+    stop_flag: Arc<AtomicBool>,
+    once: bool,
+) -> Result<(), String> {
+    let mut session = WatchSession::start_with_manager(cfg, sysfs, clock.clone(), tm)?;
 
     loop {
         if is_stopped(&stop_flag) {
             break;
         }
 
-        let _events = session.step_tick(sysfs, clock.as_ref(), once)?;
+        match session.step_tick(sysfs, clock.as_ref(), &stop_flag, once)? {
+            TickOutcome::Completed(_) => {}
+            TickOutcome::Stopped => break,
+        }
 
         if once {
             break;
@@ -793,12 +891,16 @@ mod tests {
         };
         let sysfs = RealSysfs::with_root(&sysroot);
         let mock_clock = Arc::new(MockClock::from_secs(1_700_000_000, 10));
+        let stop_flag = AtomicBool::new(false);
         let mut session = WatchSession::start(&cfg, &sysfs, mock_clock.clone()).expect("start");
 
         // Tick 1 establishes baseline; static ioerr_cnt must NOT emit runtime fault or freeze incident
-        let ev1 = session
-            .step_tick(&sysfs, mock_clock.as_ref(), false)
-            .expect("tick 1");
+        let TickOutcome::Completed(ev1) = session
+            .step_tick(&sysfs, mock_clock.as_ref(), &stop_flag, false)
+            .expect("tick 1")
+        else {
+            panic!("expected tick 1 completion");
+        };
         assert!(
             ev1.is_empty(),
             "baseline tick should emit no block delta: {ev1:?}"
@@ -810,9 +912,12 @@ mod tests {
         mock_clock.advance_secs(1);
         write_fixture(&sysroot, "sys/block/sdb/device/ioerr_cnt", b"0x3ff\n");
         write_fixture(&sysroot, "sys/block/sr0/device/ioerr_cnt", b"0x20\n");
-        let ev2 = session
-            .step_tick(&sysfs, mock_clock.as_ref(), false)
-            .expect("tick 2");
+        let TickOutcome::Completed(ev2) = session
+            .step_tick(&sysfs, mock_clock.as_ref(), &stop_flag, false)
+            .expect("tick 2")
+        else {
+            panic!("expected tick 2 completion");
+        };
         assert!(
             ev2.is_empty(),
             "removable/virtual deltas must be ignored: {ev2:?}"
@@ -822,9 +927,12 @@ mod tests {
         // Tick 3: increment real disk sda ioerr_cnt (0x6 -> 0x9, delta=+3) -> BLOCK_IOERR_INCREMENT + FAULT_PULSE + RuntimeFault freeze!
         mock_clock.advance_secs(1);
         write_fixture(&sysroot, "sys/block/sda/device/ioerr_cnt", b"0x9\n");
-        let ev3 = session
-            .step_tick(&sysfs, mock_clock.as_ref(), false)
-            .expect("tick 3");
+        let TickOutcome::Completed(ev3) = session
+            .step_tick(&sysfs, mock_clock.as_ref(), &stop_flag, false)
+            .expect("tick 3")
+        else {
+            panic!("expected tick 3 completion");
+        };
         assert_eq!(ev3.len(), 1);
         assert_eq!(ev3[0].code, "BLOCK_IOERR_INCREMENT");
         assert_eq!(ev3[0].severity, Severity::Error);
@@ -901,31 +1009,32 @@ mod tests {
 
         let sysfs = RealSysfs::with_root(&sysroot);
         let mock_clock = Arc::new(MockClock::from_secs(1_700_000_000, 10));
+        let stop_flag = AtomicBool::new(false);
         // Start emits MARKER_WATCH_START -> sent immediately (#1)
         let mut session = WatchSession::start(&cfg, &sysfs, mock_clock.clone()).expect("start");
 
         // Tick 1: telemetry idx=0 -> sent (#2)
         session
-            .step_tick(&sysfs, mock_clock.as_ref(), false)
+            .step_tick(&sysfs, mock_clock.as_ref(), &stop_flag, false)
             .expect("tick 1");
 
         // Tick 2: telemetry idx=1 -> skipped, BUT sda ioerr_cnt increments -> FAULT_PULSE sent immediately (#3)
         mock_clock.advance_secs(1);
         write_fixture(&sysroot, "sys/block/sda/device/ioerr_cnt", b"0x5\n");
         session
-            .step_tick(&sysfs, mock_clock.as_ref(), false)
+            .step_tick(&sysfs, mock_clock.as_ref(), &stop_flag, false)
             .expect("tick 2");
 
         // Tick 3: telemetry idx=2 -> skipped
         mock_clock.advance_secs(1);
         session
-            .step_tick(&sysfs, mock_clock.as_ref(), false)
+            .step_tick(&sysfs, mock_clock.as_ref(), &stop_flag, false)
             .expect("tick 3");
 
         // Tick 4: telemetry idx=3 -> sent (#4)
         mock_clock.advance_secs(1);
         session
-            .step_tick(&sysfs, mock_clock.as_ref(), false)
+            .step_tick(&sysfs, mock_clock.as_ref(), &stop_flag, false)
             .expect("tick 4");
 
         // Stop marker -> sent immediately (#5)
@@ -1049,6 +1158,211 @@ mod tests {
             rx.recv_from(&mut buf).is_err(),
             "watch must never downgrade to unsigned packets when psk_file fails to load"
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn watch_interrupt_during_slow_dropin_writes_no_fallback_frame_and_emits_service_stop() {
+        use crate::config::{DropinFieldMap, DropinProviderConfig};
+        use hwbox_proto::ingest::PROVIDER_STATE_FALLBACK;
+        use std::time::Instant;
+
+        let base = temp_dir("sigterm-no-fallback");
+        let sysroot = base.join("sysroot");
+        let state_dir = base.join("state");
+        let run_dir = base.join("run");
+        write_fixture(
+            &sysroot,
+            "proc/sys/kernel/random/boot_id",
+            b"eeeeeeee-1111-2222-3333-444444444444\n",
+        );
+        write_fixture(&sysroot, "proc/sys/kernel/hostname", b"node-sim-01\n");
+
+        #[cfg(windows)]
+        let slow_cmd = {
+            let sys_root =
+                std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+            let ping = PathBuf::from(sys_root).join("System32").join("PING.EXE");
+            vec![
+                ping.to_string_lossy().into_owned(),
+                "-n".to_string(),
+                "6".to_string(),
+                "::1".to_string(),
+            ]
+        };
+        #[cfg(not(windows))]
+        let slow_cmd = {
+            let sleep_bin = fs::canonicalize("/bin/sleep")
+                .or_else(|_| fs::canonicalize("/usr/bin/sleep"))
+                .expect("locate sleep");
+            vec![sleep_bin.to_string_lossy().into_owned(), "5".to_string()]
+        };
+
+        let dropin = DropinProviderConfig {
+            name: "slow-probe".into(),
+            priority: 10,
+            enabled: true,
+            command: slow_cmd,
+            timeout_ms: 4_000,
+            require_root_owned: false,
+            map: DropinFieldMap {
+                pkg_power_w: Some("/pkg_w".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let cfg = HwboxConfig {
+            state_dir: state_dir.clone(),
+            run_dir,
+            providers_dirs: Vec::new(),
+            ring_size_bytes: 4096,
+            enable_turbostat: false,
+            enable_sensors: false,
+            ..HwboxConfig::default()
+        };
+        let sysfs = RealSysfs::with_root(&sysroot);
+        let clock: Arc<dyn Clock> = Arc::new(MockClock::from_secs(1_700_000_000, 10));
+        let tm = TelemetryManager::with_dropins(&cfg, vec![dropin], clock.clone());
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_trigger = stop_flag.clone();
+
+        let stopper = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(120));
+            stop_trigger.store(true, Ordering::Release);
+        });
+
+        let start = Instant::now();
+        run_watch_with_manager(&cfg, &sysfs, clock, tm, stop_flag, false)
+            .expect("interrupted watch must exit cleanly");
+        stopper.join().expect("join stopper");
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "watch interrupt took too long: {:?}",
+            start.elapsed()
+        );
+
+        let frames = RingBuffer::read_valid_frames(&state_dir.join("blackbox.ring"))
+            .expect("read ring frames");
+        assert_eq!(
+            frames.len(),
+            2,
+            "expected only start + stop markers: {frames:?}"
+        );
+        assert_eq!(frames[0].frame_type, FRAME_TYPE_MARKER);
+        assert_eq!(frames[0].marker_code, MARKER_WATCH_START);
+        assert_eq!(frames[1].frame_type, FRAME_TYPE_MARKER);
+        assert_eq!(frames[1].marker_code, MARKER_SERVICE_STOP);
+        assert!(
+            !frames
+                .iter()
+                .any(|f| f.provider_state == PROVIDER_STATE_FALLBACK),
+            "interrupted watch must NEVER write a fake fallback frame"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn watch_persists_provider_oc_metadata_sidecar_for_boot() {
+        use crate::config::{DropinFieldMap, DropinProviderConfig};
+        use crate::oc_baseline::lookup_boot_oc_metadata;
+
+        let base = temp_dir("oc-meta-sidecar");
+        let sysroot = base.join("sysroot");
+        let state_dir = base.join("state");
+        let run_dir = base.join("run");
+        let boot_id = "ffffffff-1111-2222-3333-444444444444";
+        write_fixture(
+            &sysroot,
+            "proc/sys/kernel/random/boot_id",
+            format!("{boot_id}\n").as_bytes(),
+        );
+        write_fixture(&sysroot, "proc/sys/kernel/hostname", b"node-sim-01\n");
+
+        let json_path = base.join("sample.json");
+        fs::write(
+            &json_path,
+            r#"{"ok":true,"pkg_w":310.0,"oc_active":true,"vcore_offset_mv":-30,"co_profile":"all-core -30","bclk_mhz":100.0,"fclk_mhz":2100,"ppt_limit_w":450.0}"#,
+        )
+        .expect("write sample json");
+
+        #[cfg(windows)]
+        let print_cmd = {
+            let sys_root =
+                std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+            let cmd = PathBuf::from(sys_root).join("System32").join("cmd.exe");
+            vec![
+                cmd.to_string_lossy().into_owned(),
+                "/C".to_string(),
+                "type".to_string(),
+                json_path.to_string_lossy().into_owned(),
+            ]
+        };
+        #[cfg(not(windows))]
+        let print_cmd = {
+            let cat = fs::canonicalize("/bin/cat")
+                .or_else(|_| fs::canonicalize("/usr/bin/cat"))
+                .expect("locate cat");
+            vec![
+                cat.to_string_lossy().into_owned(),
+                json_path.to_string_lossy().into_owned(),
+            ]
+        };
+
+        let dropin = DropinProviderConfig {
+            name: "oc-probe".into(),
+            priority: 10,
+            enabled: true,
+            command: print_cmd,
+            require_root_owned: false,
+            ok_pointer: Some("/ok".into()),
+            map: DropinFieldMap {
+                pkg_power_w: Some("/pkg_w".into()),
+                ppt_limit_w: Some("/ppt_limit_w".into()),
+                oc_active: Some("/oc_active".into()),
+                vcore_offset_mv: Some("/vcore_offset_mv".into()),
+                co_profile: Some("/co_profile".into()),
+                bclk_mhz: Some("/bclk_mhz".into()),
+                fclk_mhz: Some("/fclk_mhz".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let cfg = HwboxConfig {
+            state_dir: state_dir.clone(),
+            run_dir,
+            providers_dirs: Vec::new(),
+            ring_size_bytes: 4096,
+            enable_turbostat: false,
+            enable_sensors: false,
+            ..HwboxConfig::default()
+        };
+        let sysfs = RealSysfs::with_root(&sysroot);
+        let clock: Arc<dyn Clock> = Arc::new(MockClock::from_secs(1_700_000_500, 10));
+        let tm = TelemetryManager::with_dropins(&cfg, vec![dropin], clock.clone());
+
+        run_watch_with_manager(
+            &cfg,
+            &sysfs,
+            clock,
+            tm,
+            Arc::new(AtomicBool::new(false)),
+            true,
+        )
+        .expect("watch --once with oc metadata");
+
+        let saved = lookup_boot_oc_metadata(&state_dir, boot_id_hash(boot_id))
+            .expect("expected persisted provider_oc_baseline.json entry");
+        assert_eq!(saved.oc_active, Some(true));
+        assert_eq!(saved.vcore_offset_mv, Some(-30));
+        assert_eq!(saved.co_profile.as_deref(), Some("all-core -30"));
+        assert_eq!(saved.bclk_mhz, Some(100.0));
+        assert_eq!(saved.fclk_mhz, Some(2100));
+        assert_eq!(saved.ppt_limit_w, Some(450.0));
+        assert_eq!(saved.provider_name.as_deref(), Some("oc-probe"));
 
         let _ = fs::remove_dir_all(&base);
     }

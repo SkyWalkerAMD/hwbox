@@ -1,4 +1,4 @@
-# Example drop-in exec-json telemetry provider for hwbox (v0.3.2+).
+# Example drop-in exec-json telemetry provider for hwbox (v0.4.0+).
 # Copy to /etc/hwbox/providers.d/90-custom-json.toml and set enabled = true.
 #
 # Live verification:
@@ -74,3 +74,15 @@ power_limit_bool = ["any_true:/data/sockets/*/power_limited", "/metrics/cpu/powe
 psu_arrangement_kind = ["/data/psu/arrangement_kind", "/metrics/psu/redundancy_state"]
 vrm_alert_bool = ["any_true:/data/vrms/*/alert", "/metrics/vrm/alert_active"]
 fan_fault_bool = ["any_true:/data/fans/*/fault", "/metrics/fans/fault_active"]
+
+# --- Optional OC / Undervolt Posture Metadata (v0.4.0+) ---
+# Persisted cross-boot in <state_dir>/provider_oc_baseline.json (<= 16 KiB, max 4 boots,
+# mode 0644); never alters the frozen 256-byte IngestFrameV1 wire format.
+# Out-of-range or missing fields cleanly yield None without affecting regular telemetry.
+# Note: `ppt_limit_w` (defined in Power above, valid 10.0..=3000.0 W) is also recorded here.
+#
+# oc_active = ["/metrics/oc/active", "/data/oc/active"]                         # bool
+# vcore_offset_mv = ["/metrics/oc/vcore_offset_mv", "/data/oc/vcore_offset_mv"] # mV (-1000..=1000, negative = undervolt)
+# co_profile = ["/metrics/oc/co_profile", "/data/oc/co_profile"]                # string (<= 64 B UTF-8)
+# bclk_mhz = ["/metrics/oc/bclk_mhz", "/data/oc/bclk_mhz"]                      # MHz (80.0..=150.0)
+# fclk_mhz = ["/metrics/oc/fclk_mhz", "/data/oc/fclk_mhz"]                      # MHz (400..=4000)

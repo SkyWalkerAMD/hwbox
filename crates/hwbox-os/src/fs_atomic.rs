@@ -13,6 +13,17 @@ static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Atomically write `data` to `path` by writing to a unique sibling temporary file, flushing with
 /// `sync_all()`, and renaming into place.
 pub fn write_file_atomic(path: &Path, data: &[u8]) -> Result<(), OsError> {
+    write_file_atomic_mode(path, data, None)
+}
+
+/// Atomically write `data` to `path`, applying an explicit Unix permission mode (e.g. `0o644`)
+/// on the temporary file **before** renaming it into place so the destination never exposes an
+/// intermediate umask-dependent mode window.
+pub fn write_file_atomic_mode(
+    path: &Path,
+    data: &[u8],
+    unix_mode: Option<u32>,
+) -> Result<(), OsError> {
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -34,6 +45,13 @@ pub fn write_file_atomic(path: &Path, data: &[u8]) -> Result<(), OsError> {
 
     let write_res = (|| -> std::io::Result<()> {
         tmp_file.write_all(data)?;
+        #[cfg(unix)]
+        if let Some(mode) = unix_mode {
+            use std::os::unix::fs::PermissionsExt;
+            tmp_file.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        #[cfg(not(unix))]
+        let _ = unix_mode;
         tmp_file.sync_all()?;
         Ok(())
     })();

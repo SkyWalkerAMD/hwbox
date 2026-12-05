@@ -5,16 +5,18 @@ use std::fmt;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
 use hwbox_os::fs_atomic::verify_trusted_executable;
-use hwbox_os::Clock;
-use hwbox_proto::api::sanitize_json_value;
+use hwbox_os::{truncate_utf8_bytes, Clock};
+use hwbox_proto::api::{sanitize_control_chars, sanitize_json_value};
 use hwbox_proto::ingest::{
     IngestFrameV1, THROTTLE_FAN_FAULT, THROTTLE_POWER_LIMIT, THROTTLE_PROCHOT,
     THROTTLE_PSU_REDUNDANCY_LOST, THROTTLE_THERMAL, THROTTLE_VRM_ALERT,
 };
+use hwbox_proto::report::ProviderOcMetadata;
 use serde_json::Value;
 
 use crate::config::{
@@ -24,6 +26,7 @@ use crate::config::{
 
 const MAX_PROVIDER_STDOUT_BYTES: usize = 1024 * 1024;
 const POLL_SLEEP_MS: u64 = 5;
+const MAX_CO_PROFILE_BYTES: usize = 64;
 
 /// Hard upper bound on total nodes expanded across wildcard (`*`) segments in a single
 /// JSON Pointer expression, preventing DoS/OOM on hostile or pathological payloads.
@@ -36,6 +39,7 @@ pub enum DropinExecError {
     SecurityRejected(String),
     SpawnFailed(String),
     Timeout { timeout_ms: u64 },
+    Interrupted,
     NonZeroExit(Option<i32>),
     InvalidJson(String),
     NotOk,
@@ -48,11 +52,16 @@ impl fmt::Display for DropinExecError {
             Self::SecurityRejected(m) => write!(f, "executable rejected by security policy: {m}"),
             Self::SpawnFailed(m) => write!(f, "failed to spawn provider: {m}"),
             Self::Timeout { timeout_ms } => write!(f, "provider timed out after {timeout_ms} ms"),
+            Self::Interrupted => write!(f, "provider interrupted by shutdown signal"),
             Self::NonZeroExit(code) => write!(f, "provider exited non-zero ({code:?})"),
             Self::InvalidJson(m) => write!(f, "provider stdout is not valid JSON: {m}"),
             Self::NotOk => write!(f, "provider ok_pointer evaluated to false/non-true"),
         }
     }
+}
+
+fn is_stop_signaled(stop_flag: Option<&AtomicBool>) -> bool {
+    stop_flag.is_some_and(|f| f.load(Ordering::Acquire)) || hwbox_os::is_shutdown_signaled()
 }
 
 /// Validate and execute a configured drop-in `exec-json` command, returning the parsed JSON
@@ -61,14 +70,33 @@ pub fn execute_dropin(
     cfg: &DropinProviderConfig,
     clock: &dyn Clock,
 ) -> Result<Value, DropinExecError> {
+    execute_dropin_interruptible(cfg, clock, None)
+}
+
+/// Interruptible variant of [`execute_dropin`] that checks `stop_flag` (and process shutdown
+/// signal state) before spawning and while polling the child, cleanly killing and reaping the
+/// child with [`DropinExecError::Interrupted`] if a shutdown signal arrives mid-probe.
+pub fn execute_dropin_interruptible(
+    cfg: &DropinProviderConfig,
+    clock: &dyn Clock,
+    stop_flag: Option<&AtomicBool>,
+) -> Result<Value, DropinExecError> {
+    if is_stop_signaled(stop_flag) {
+        return Err(DropinExecError::Interrupted);
+    }
     if cfg.command.is_empty() {
         return Err(DropinExecError::InvalidConfig(
             "command must not be empty".to_string(),
         ));
     }
 
-    let val =
-        run_trusted_json_command(&cfg.command, cfg.require_root_owned, cfg.timeout_ms, clock)?;
+    let val = run_trusted_json_command_interruptible(
+        &cfg.command,
+        cfg.require_root_owned,
+        cfg.timeout_ms,
+        clock,
+        stop_flag,
+    )?;
 
     if let Some(ptr) = &cfg.ok_pointer {
         if !ptr.is_empty() {
@@ -128,6 +156,20 @@ pub(crate) fn run_trusted_json_command(
     timeout_ms: u64,
     clock: &dyn Clock,
 ) -> Result<Value, DropinExecError> {
+    run_trusted_json_command_interruptible(cmd, require_root_owned, timeout_ms, clock, None)
+}
+
+/// Interruptible variant of [`run_trusted_json_command`].
+pub(crate) fn run_trusted_json_command_interruptible(
+    cmd: &[String],
+    require_root_owned: bool,
+    timeout_ms: u64,
+    clock: &dyn Clock,
+    stop_flag: Option<&AtomicBool>,
+) -> Result<Value, DropinExecError> {
+    if is_stop_signaled(stop_flag) {
+        return Err(DropinExecError::Interrupted);
+    }
     if cmd.is_empty() {
         return Err(DropinExecError::InvalidConfig(
             "command must not be empty".to_string(),
@@ -137,9 +179,18 @@ pub(crate) fn run_trusted_json_command(
     verify_trusted_executable(Path::new(&cmd[0]), require_root_owned)
         .map_err(|e| DropinExecError::SecurityRejected(e.to_string()))?;
 
-    let stdout = run_scrubbed_command_bytes(&cmd[0], &cmd[1..], timeout_ms, clock)?;
-    serde_json::from_slice::<Value>(&stdout)
-        .map_err(|e| DropinExecError::InvalidJson(e.to_string()))
+    let stdout =
+        run_scrubbed_command_bytes_interruptible(&cmd[0], &cmd[1..], timeout_ms, clock, stop_flag)?;
+    match serde_json::from_slice::<Value>(&stdout) {
+        Ok(val) => Ok(val),
+        Err(e) => {
+            if is_stop_signaled(stop_flag) {
+                Err(DropinExecError::Interrupted)
+            } else {
+                Err(DropinExecError::InvalidJson(e.to_string()))
+            }
+        }
+    }
 }
 
 /// Spawn a command with `env_clear()`, minimal `PATH`, `LC_ALL=C`, bounded stdout
@@ -150,6 +201,22 @@ pub(crate) fn run_scrubbed_command_bytes(
     timeout_ms: u64,
     clock: &dyn Clock,
 ) -> Result<Vec<u8>, DropinExecError> {
+    run_scrubbed_command_bytes_interruptible(exe, args, timeout_ms, clock, None)
+}
+
+/// Interruptible variant of [`run_scrubbed_command_bytes`] that aborts cleanly with
+/// [`DropinExecError::Interrupted`] if `stop_flag` or a process shutdown signal triggers.
+pub(crate) fn run_scrubbed_command_bytes_interruptible(
+    exe: &str,
+    args: &[String],
+    timeout_ms: u64,
+    clock: &dyn Clock,
+    stop_flag: Option<&AtomicBool>,
+) -> Result<Vec<u8>, DropinExecError> {
+    if is_stop_signaled(stop_flag) {
+        return Err(DropinExecError::Interrupted);
+    }
+
     let mut command = Command::new(exe);
     command
         .args(args)
@@ -200,9 +267,21 @@ pub(crate) fn run_scrubbed_command_bytes(
     let start_ms = clock.now_monotonic_ms();
 
     let status = loop {
+        if is_stop_signaled(stop_flag) {
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(reader_handle);
+            return Err(DropinExecError::Interrupted);
+        }
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
+                if is_stop_signaled(stop_flag) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drop(reader_handle);
+                    return Err(DropinExecError::Interrupted);
+                }
                 if clock.now_monotonic_ms().saturating_sub(start_ms) >= effective_timeout_ms {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -219,6 +298,9 @@ pub(crate) fn run_scrubbed_command_bytes(
                 let _ = child.kill();
                 let _ = child.wait();
                 drop(reader_handle);
+                if is_stop_signaled(stop_flag) {
+                    return Err(DropinExecError::Interrupted);
+                }
                 return Err(DropinExecError::SpawnFailed(format!(
                     "failed waiting on {exe}: {e}"
                 )));
@@ -228,6 +310,9 @@ pub(crate) fn run_scrubbed_command_bytes(
 
     let stdout = reader_handle.join().unwrap_or_default();
     if !status.success() {
+        if is_stop_signaled(stop_flag) {
+            return Err(DropinExecError::Interrupted);
+        }
         return Err(DropinExecError::NonZeroExit(status.code()));
     }
     Ok(stdout)
@@ -376,6 +461,112 @@ pub fn apply_json_map_to_frame(
     }
 
     populated
+}
+
+/// Extract optional overclock/undervolt metadata (`ProviderOcMetadata`) from a drop-in JSON
+/// payload with strict range/type bounds.
+///
+/// Any missing, malformed, or out-of-range field resolves cleanly to `None` and NEVER affects
+/// standard telemetry mapping. Returns `Some(meta)` only when at least one of the 6 OC fields
+/// (`oc_active`, `vcore_offset_mv`, `co_profile`, `bclk_mhz`, `fclk_mhz`, `ppt_limit_w`) is valid.
+pub fn extract_provider_oc_metadata(
+    root: &Value,
+    map: &DropinFieldMap,
+    provider_name: &str,
+    observed_wall_s: i64,
+) -> Option<ProviderOcMetadata> {
+    let mut meta = ProviderOcMetadata {
+        oc_active: extract_bool(root, &map.oc_active),
+        vcore_offset_mv: extract_bounded_i32(root, &map.vcore_offset_mv, -1000, 1000),
+        co_profile: extract_bounded_string(root, &map.co_profile, MAX_CO_PROFILE_BYTES),
+        bclk_mhz: extract_bounded_f32(root, &map.bclk_mhz, 80.0, 150.0),
+        fclk_mhz: extract_bounded_u32(root, &map.fclk_mhz, 400, 4000),
+        ppt_limit_w: extract_bounded_f32(root, &map.ppt_limit_w, 10.0, 3000.0),
+        provider_name: None,
+        observed_wall_s: None,
+    };
+    if meta.has_oc_fields() {
+        meta.provider_name = Some(provider_name.to_string());
+        meta.observed_wall_s = Some(observed_wall_s);
+        Some(meta)
+    } else {
+        None
+    }
+}
+
+fn extract_bounded_i32(
+    root: &Value,
+    ptr: &Option<StringOrList>,
+    min: i32,
+    max: i32,
+) -> Option<i32> {
+    for expr in ptr.as_ref()?.iter_non_empty() {
+        if let Some(v) = eval_numeric_expr(root, expr) {
+            let rounded = v.round();
+            if rounded.is_finite() && rounded >= f64::from(min) && rounded <= f64::from(max) {
+                return Some(rounded as i32);
+            }
+        }
+    }
+    None
+}
+
+fn extract_bounded_u32(
+    root: &Value,
+    ptr: &Option<StringOrList>,
+    min: u32,
+    max: u32,
+) -> Option<u32> {
+    for expr in ptr.as_ref()?.iter_non_empty() {
+        if let Some(v) = eval_numeric_expr(root, expr) {
+            let rounded = v.round();
+            if rounded.is_finite() && rounded >= f64::from(min) && rounded <= f64::from(max) {
+                return Some(rounded as u32);
+            }
+        }
+    }
+    None
+}
+
+fn extract_bounded_f32(
+    root: &Value,
+    ptr: &Option<StringOrList>,
+    min: f64,
+    max: f64,
+) -> Option<f32> {
+    for expr in ptr.as_ref()?.iter_non_empty() {
+        if let Some(v) = eval_numeric_expr(root, expr) {
+            if v.is_finite() && (min..=max).contains(&v) {
+                return Some(v as f32);
+            }
+        }
+    }
+    None
+}
+
+fn extract_bounded_string(
+    root: &Value,
+    ptr: &Option<StringOrList>,
+    max_bytes: usize,
+) -> Option<String> {
+    for expr in ptr.as_ref()?.iter_non_empty() {
+        if let Some(PointerExpr::Plain(p)) = parse_pointer_expr(expr) {
+            if let Some(strings) = collect_plain_strings(root, p) {
+                for s in strings {
+                    let raw_trimmed = s.trim();
+                    if raw_trimmed.is_empty() {
+                        continue;
+                    }
+                    let clean = sanitize_control_chars(raw_trimmed);
+                    let trimmed = clean.trim();
+                    if !trimmed.is_empty() {
+                        return Some(truncate_utf8_bytes(trimmed, max_bytes));
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1372,5 +1563,155 @@ mod tests {
         assert_eq!(effective_baseline_timeout_ms(1500), 5000);
         assert_eq!(effective_baseline_timeout_ms(4000), 5000);
         assert_eq!(effective_baseline_timeout_ms(7500), 7500);
+    }
+
+    #[test]
+    fn extract_provider_oc_metadata_parses_all_6_fields_and_enforces_strict_bounds() {
+        let payload = serde_json::json!({
+            "oc": {
+                "active": true,
+                "vcore_offset_mv": -35.4,
+                "co_profile": "  all-core -25\x07\n",
+                "bclk_mhz": 102.5,
+                "fclk_mhz": 2133.2,
+                "ppt_limit_w": 420.5
+            }
+        });
+        let map = DropinFieldMap {
+            oc_active: Some("/oc/active".into()),
+            vcore_offset_mv: Some("/oc/vcore_offset_mv".into()),
+            co_profile: Some("/oc/co_profile".into()),
+            bclk_mhz: Some("/oc/bclk_mhz".into()),
+            fclk_mhz: Some("/oc/fclk_mhz".into()),
+            ppt_limit_w: Some("/oc/ppt_limit_w".into()),
+            ..Default::default()
+        };
+
+        let meta = extract_provider_oc_metadata(&payload, &map, "sim-probe", 1_796_400_000)
+            .expect("valid OC metadata");
+        assert_eq!(meta.oc_active, Some(true));
+        assert_eq!(meta.vcore_offset_mv, Some(-35));
+        assert_eq!(meta.co_profile.as_deref(), Some("all-core -25\u{FFFD}"));
+        assert_eq!(meta.bclk_mhz, Some(102.5));
+        assert_eq!(meta.fclk_mhz, Some(2133));
+        assert_eq!(meta.ppt_limit_w, Some(420.5));
+        assert_eq!(meta.provider_name.as_deref(), Some("sim-probe"));
+        assert_eq!(meta.observed_wall_s, Some(1_796_400_000));
+
+        // Boundary rejections: out-of-range values resolve cleanly to None
+        let bad_bounds = serde_json::json!({
+            "oc": {
+                "vcore_offset_mv": -1500,
+                "bclk_low": 50.0,
+                "bclk_high": 200.0,
+                "fclk_low": 100,
+                "fclk_high": 5000,
+                "ppt_low": 5.0,
+                "ppt_high": 5000.0,
+                "co_blank": "   \t\n  "
+            }
+        });
+        let bad_map = DropinFieldMap {
+            vcore_offset_mv: Some("/oc/vcore_offset_mv".into()),
+            bclk_mhz: Some(StringOrList::List(vec![
+                "/oc/bclk_low".into(),
+                "/oc/bclk_high".into(),
+            ])),
+            fclk_mhz: Some(StringOrList::List(vec![
+                "/oc/fclk_low".into(),
+                "/oc/fclk_high".into(),
+            ])),
+            ppt_limit_w: Some(StringOrList::List(vec![
+                "/oc/ppt_low".into(),
+                "/oc/ppt_high".into(),
+            ])),
+            co_profile: Some("/oc/co_blank".into()),
+            ..Default::default()
+        };
+        assert!(
+            extract_provider_oc_metadata(&bad_bounds, &bad_map, "sim-probe", 1_796_400_001)
+                .is_none(),
+            "all out-of-range / blank OC fields must yield None"
+        );
+
+        // Multi-byte UTF-8 co_profile > 64 bytes truncates cleanly on char boundary (zero panic)
+        let long_utf8 = "超频配置-CurveOptimizer-".repeat(6);
+        assert!(long_utf8.len() > 64);
+        let utf8_doc = serde_json::json!({ "oc": { "co": long_utf8 } });
+        let utf8_map = DropinFieldMap {
+            co_profile: Some("/oc/co".into()),
+            ..Default::default()
+        };
+        let utf8_meta = extract_provider_oc_metadata(&utf8_doc, &utf8_map, "sim-probe", 100)
+            .expect("truncated UTF-8 co_profile");
+        let co = utf8_meta.co_profile.as_deref().expect("co_profile present");
+        assert!(co.len() <= 64);
+        assert!(!co.is_empty());
+        assert!(long_utf8.starts_with(co));
+    }
+
+    #[test]
+    fn execute_dropin_interruptible_aborts_before_and_during_child_execution() {
+        let clock = SystemClock;
+        let (dir, file_ok) = temp_json_file("int-ok", r#"{"ok":true,"pkg_w":200.0}"#);
+        let cfg_fast = DropinProviderConfig {
+            name: "sim-fast".into(),
+            enabled: true,
+            command: print_file_command(&file_ok),
+            timeout_ms: 2000,
+            require_root_owned: false,
+            ok_pointer: Some("/ok".into()),
+            ..Default::default()
+        };
+
+        // 1. Pre-signaled stop_flag -> returns Interrupted immediately without spawning
+        let stop_before = AtomicBool::new(true);
+        let err = execute_dropin_interruptible(&cfg_fast, &clock, Some(&stop_before))
+            .expect_err("pre-set stop_flag must return Interrupted");
+        assert_eq!(err, DropinExecError::Interrupted);
+        assert_eq!(err.to_string(), "provider interrupted by shutdown signal");
+
+        // 2. Mid-flight stop_flag fired while slow child is running -> kills child and returns Interrupted
+        let slow_cmd: Vec<String> = {
+            #[cfg(windows)]
+            {
+                let sys_root =
+                    std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+                let ping = PathBuf::from(sys_root).join("System32").join("PING.EXE");
+                vec![
+                    ping.to_string_lossy().into_owned(),
+                    "-n".to_string(),
+                    "10".to_string(),
+                    "127.0.0.1".to_string(),
+                ]
+            }
+            #[cfg(not(windows))]
+            {
+                let sleep = fs::canonicalize("/bin/sleep")
+                    .or_else(|_| fs::canonicalize("/usr/bin/sleep"))
+                    .expect("locate sleep binary");
+                vec![sleep.to_string_lossy().into_owned(), "10".to_string()]
+            }
+        };
+        let cfg_slow = DropinProviderConfig {
+            name: "sim-slow".into(),
+            enabled: true,
+            command: slow_cmd,
+            timeout_ms: 8000,
+            require_root_owned: false,
+            ..Default::default()
+        };
+        let stop_mid = std::sync::Arc::new(AtomicBool::new(false));
+        let stop_trigger = stop_mid.clone();
+        let trigger_handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            stop_trigger.store(true, Ordering::Release);
+        });
+        let mid_err = execute_dropin_interruptible(&cfg_slow, &clock, Some(stop_mid.as_ref()))
+            .expect_err("mid-flight stop_flag must interrupt child");
+        let _ = trigger_handle.join();
+        assert_eq!(mid_err, DropinExecError::Interrupted);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
