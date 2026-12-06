@@ -18,6 +18,13 @@ override_dh_auto_install:
 	install -D -m 0644 deploy/hwbox-collect.service debian/hwbox/lib/systemd/system/hwbox-collect.service
 	install -D -m 0644 deploy/hwbox-watch.service debian/hwbox/lib/systemd/system/hwbox-watch.service
 	install -D -m 0644 deploy/hwbox-receiver.service debian/hwbox/lib/systemd/system/hwbox-receiver.service
+	install -d -m 0755 debian/hwbox/usr/share/hwbox/systemd
+	install -m 0644 deploy/systemd/hwbox-watch.hardening.conf debian/hwbox/usr/share/hwbox/systemd/hwbox-watch.hardening.conf
+	install -m 0644 deploy/systemd/hwbox-watch.el7.conf debian/hwbox/usr/share/hwbox/systemd/hwbox-watch.el7.conf
+	install -m 0644 deploy/systemd/hwbox-collect.hardening.conf debian/hwbox/usr/share/hwbox/systemd/hwbox-collect.hardening.conf
+	install -m 0644 deploy/systemd/hwbox-receiver.hardening.conf debian/hwbox/usr/share/hwbox/systemd/hwbox-receiver.hardening.conf
+	install -m 0644 deploy/systemd/hwbox-receiver.el7.conf debian/hwbox/usr/share/hwbox/systemd/hwbox-receiver.el7.conf
+	install -D -m 0644 deploy/systemd/85-hwbox.preset debian/hwbox/usr/lib/systemd/system-preset/85-hwbox.preset
 	install -D -m 0644 deploy/hwbox.toml.example debian/hwbox/etc/hwbox/hwbox.toml.example
 	install -d -m 0755 debian/hwbox/etc/hwbox/providers.d
 	install -D -m 0644 deploy/providers.d.example/90-custom-json.toml.example debian/hwbox/etc/hwbox/providers.d/90-custom-json.toml.example
@@ -25,6 +32,10 @@ override_dh_auto_install:
 	install -D -m 0644 README.md debian/hwbox/usr/share/doc/hwbox/README.md
 	install -D -m 0644 README.zh-CN.md debian/hwbox/usr/share/doc/hwbox/README.zh-CN.md
 	install -D -m 0644 CHANGELOG.md debian/hwbox/usr/share/doc/hwbox/CHANGELOG.md
+	install -D -m 0644 docs/ARCHITECTURE.md debian/hwbox/usr/share/doc/hwbox/ARCHITECTURE.md
+	install -D -m 0644 docs/BIOS-GUIDE.md debian/hwbox/usr/share/doc/hwbox/BIOS-GUIDE.md
+	install -D -m 0644 docs/PROVIDER-PROTOCOL.md debian/hwbox/usr/share/doc/hwbox/PROVIDER-PROTOCOL.md
+	install -D -m 0644 docs/API.md debian/hwbox/usr/share/doc/hwbox/API.md
 	install -d -m 0755 debian/hwbox/var/lib/hwbox
 	install -d -m 0750 debian/hwbox/var/lib/hwbox/receiver
 

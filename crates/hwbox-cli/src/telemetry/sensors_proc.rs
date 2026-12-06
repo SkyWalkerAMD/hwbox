@@ -1,6 +1,7 @@
 //! Optional `sensors -j` supplemental provider.
 
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 
 use hwbox_os::Clock;
 use hwbox_proto::ingest::{
@@ -9,7 +10,9 @@ use hwbox_proto::ingest::{
 };
 use serde_json::Value;
 
-use crate::telemetry::dropin_exec::run_scrubbed_command_bytes;
+use crate::telemetry::dropin_exec::{
+    run_scrubbed_command_bytes, run_scrubbed_command_bytes_interruptible,
+};
 
 const DEFAULT_SENSORS_TIMEOUT_MS: u64 = 1_500;
 
@@ -189,15 +192,29 @@ impl SensorsProvider {
     }
 
     /// Execute `sensors -j` and parse the resulting JSON overlay, returning `None`
-    /// if disabled, unavailable, timed out, or unparseable.
-    pub fn sample(&self, clock: &dyn Clock) -> Option<SensorsOverlay> {
+    /// if disabled, unavailable, interrupted by `stop_flag`, timed out, or unparseable.
+    pub fn sample_interruptible(
+        &self,
+        clock: &dyn Clock,
+        stop_flag: Option<&AtomicBool>,
+    ) -> Option<SensorsOverlay> {
         if !self.enabled {
             return None;
         }
         let binary = self.binary_path.as_ref()?;
         let exe = binary.to_string_lossy();
         let args = vec!["-j".to_string()];
-        let stdout = run_scrubbed_command_bytes(&exe, &args, self.timeout_ms, clock).ok()?;
+        let stdout = match stop_flag {
+            Some(flag) => run_scrubbed_command_bytes_interruptible(
+                &exe,
+                &args,
+                self.timeout_ms,
+                clock,
+                Some(flag),
+            ),
+            None => run_scrubbed_command_bytes(&exe, &args, self.timeout_ms, clock),
+        }
+        .ok()?;
         let val = serde_json::from_slice::<Value>(&stdout).ok()?;
         let overlay = parse_sensors_json(&val);
         overlay.has_any().then_some(overlay)

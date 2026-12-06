@@ -6,6 +6,11 @@ use serde_json::Value;
 use crate::fault::{CorrelationKey, FaultEvent, Severity, Subsystem};
 
 pub const REPORT_SCHEMA_VERSION: u32 = 1;
+pub const BUNDLE_INDEX_SCHEMA_VERSION: u32 = 1;
+pub const LIVE_SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+
+/// Type alias for host identity metadata shared by `IncidentReport` and `LiveSnapshotV1`.
+pub type HostIdentity = HostSummary;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -641,4 +646,165 @@ pub struct IncidentReport {
     pub kernel_cmdline_flags: Option<KernelCmdlineFlags>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stale_kdump_ignored: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub userspace_crashes: Option<UserspaceCrashSummary>,
+}
+
+/// Summary of userspace crash signals (`segfault` / `SIGILL` / `SIGBUS`) scanned from kernel logs
+/// to detect hardware instability / SDC crash storms while avoiding single-binary software bug
+/// false positives.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserspaceCrashSummary {
+    pub total_crashes: u32,
+    pub sigsegv_count: u32,
+    pub sigill_count: u32,
+    pub sigbus_count: u32,
+    pub pointer_anomaly_count: u32,
+    #[serde(default)]
+    pub distinct_binaries: Vec<String>,
+    #[serde(default)]
+    pub suspected_hw_storm: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storm_reason: Option<String>,
+    #[serde(default)]
+    pub samples: Vec<String>,
+}
+
+/// Single incident manifest entry inside a multi-incident `hwbox bundle --last <N>` archive.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BundleIndexEntry {
+    pub incident_id: String,
+    pub boot_id: String,
+    pub generated_at_utc: String,
+    pub priority: String,
+    pub category: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oc_posture: Option<String>,
+    pub summary: String,
+    pub relative_dir: String,
+}
+
+/// Structured manifest (`index.json`) written at the root of `hwbox bundle --last <N>` archives.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BundleIndexV1 {
+    pub schema_version: u32,
+    pub hwbox_version: String,
+    pub generated_at_utc: String,
+    pub mode: String,
+    pub host_hostname: String,
+    pub redacted: bool,
+    pub full_ring_included: bool,
+    pub incident_count: u32,
+    #[serde(default)]
+    pub incidents: Vec<BundleIndexEntry>,
+}
+
+/// Structured live-host diagnostic snapshot (`live_report.json`) written by `hwbox bundle --live`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveSnapshotV1 {
+    pub schema_version: u32,
+    pub hwbox_version: String,
+    pub captured_at_utc: String,
+    pub host: HostIdentity,
+    pub boot_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uptime_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_cmdline_flags: Option<KernelCmdlineFlags>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oc_posture: Option<OcPosture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_health: Option<HardwareHealthSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub software_faults: Vec<SoftwareFaultRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mca_faults: Vec<McaFaultRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub userspace_crashes: Option<UserspaceCrashSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blackbox_tail: Option<BlackboxTailSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub summary_lines: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v050_types_roundtrip_and_backward_compat_defaults() {
+        let ucs = UserspaceCrashSummary {
+            total_crashes: 3,
+            sigsegv_count: 2,
+            sigill_count: 1,
+            sigbus_count: 0,
+            pointer_anomaly_count: 1,
+            distinct_binaries: vec!["worker_bin_a".to_string(), "worker_bin_b".to_string()],
+            suspected_hw_storm: true,
+            storm_reason: Some("multi_binary_crash_storm".to_string()),
+            samples: vec!["worker_bin_a[10]: segfault ...".to_string()],
+        };
+        let ucs_json = serde_json::to_string(&ucs).expect("serialize UserspaceCrashSummary");
+        let ucs_back: UserspaceCrashSummary =
+            serde_json::from_str(&ucs_json).expect("deserialize UserspaceCrashSummary");
+        assert_eq!(ucs_back, ucs);
+
+        let idx = BundleIndexV1 {
+            schema_version: BUNDLE_INDEX_SCHEMA_VERSION,
+            hwbox_version: crate::PRODUCT_VERSION.to_string(),
+            generated_at_utc: "2026-12-06T09:00:00Z".to_string(),
+            mode: "multi_incident".to_string(),
+            host_hostname: "REDACTED-HOST".to_string(),
+            redacted: true,
+            full_ring_included: true,
+            incident_count: 1,
+            incidents: vec![BundleIndexEntry {
+                incident_id: "20261206T080000Z-0000-11223344".to_string(),
+                boot_id: "11223344".to_string(),
+                generated_at_utc: "2026-12-06T08:00:00Z".to_string(),
+                priority: "P4".to_string(),
+                category: "silent_hard_reset".to_string(),
+                attribution: Some("hardware_oc_suspected".to_string()),
+                oc_posture: Some("overclocked".to_string()),
+                summary: "P4 silent_hard_reset".to_string(),
+                relative_dir: "incidents/20261206T080000Z-0000-11223344".to_string(),
+            }],
+        };
+        let idx_json = serde_json::to_string(&idx).expect("serialize BundleIndexV1");
+        let idx_back: BundleIndexV1 =
+            serde_json::from_str(&idx_json).expect("deserialize BundleIndexV1");
+        assert_eq!(idx_back, idx);
+
+        let live = LiveSnapshotV1 {
+            schema_version: LIVE_SNAPSHOT_SCHEMA_VERSION,
+            hwbox_version: crate::PRODUCT_VERSION.to_string(),
+            captured_at_utc: "2026-12-06T09:00:00Z".to_string(),
+            host: HostIdentity {
+                hostname: "node-sim-amd".to_string(),
+                kernel: "6.8.0-sim".to_string(),
+                arch: "x86_64".to_string(),
+                lockdown: "none".to_string(),
+                secure_boot: Some(false),
+            },
+            boot_id: "11223344-5566-7788-99aa-bbccddeeff00".to_string(),
+            uptime_s: Some(3600),
+            kernel_cmdline_flags: None,
+            oc_posture: None,
+            hardware_health: None,
+            software_faults: Vec::new(),
+            mca_faults: Vec::new(),
+            userspace_crashes: Some(ucs),
+            blackbox_tail: None,
+            warnings: vec!["suspected_hw_storm".to_string()],
+            summary_lines: vec!["live snapshot ok".to_string()],
+        };
+        let live_json = serde_json::to_string(&live).expect("serialize LiveSnapshotV1");
+        let live_back: LiveSnapshotV1 =
+            serde_json::from_str(&live_json).expect("deserialize LiveSnapshotV1");
+        assert_eq!(live_back, live);
+    }
 }

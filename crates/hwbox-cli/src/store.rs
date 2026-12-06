@@ -1,10 +1,15 @@
 //! Immutable incident directory store with `boot_id` dedup and FIFO retention quota.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use hwbox_os::fs_atomic::write_file_atomic;
+use hwbox_os::read_regular_file_bounded;
 use hwbox_proto::report::IncidentReport;
+
+/// Hard upper bound (4 MiB) for reading any stored incident `report.json`.
+pub const MAX_INCIDENT_REPORT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Persistent incident store rooted at `state_dir`.
 ///
@@ -244,16 +249,64 @@ impl IncidentStore {
 
     /// Resolve an incident directory, returning `Ok(None)` when absent.
     pub fn try_incident_dir(&self, id_or_latest: &str) -> Result<Option<PathBuf>, String> {
+        if id_or_latest != "latest" {
+            validate_incident_id(id_or_latest)?;
+        }
+        let incidents_root = self.incidents_dir();
+        match fs::symlink_metadata(&incidents_root) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "refusing to follow symlink incidents dir {}",
+                    incidents_root.display()
+                ));
+            }
+            Ok(meta) if !meta.file_type().is_dir() => return Ok(None),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(format_io_error(
+                    &format!("failed to stat incidents dir {}", incidents_root.display()),
+                    &e,
+                ));
+            }
+            Ok(_) => {}
+        }
+
         if id_or_latest == "latest" {
             let ids = self.list_incidents()?;
-            return Ok(ids.first().map(|id| self.incidents_dir().join(id)));
+            return Ok(ids.first().map(|id| incidents_root.join(id)));
         }
-        validate_incident_id(id_or_latest)?;
-        let dir = self.incidents_dir().join(id_or_latest);
-        if dir.join("report.json").is_file() {
-            Ok(Some(dir))
-        } else {
-            Ok(None)
+        let dir = incidents_root.join(id_or_latest);
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "refusing to follow symlink incident dir {}",
+                    dir.display()
+                ));
+            }
+            Ok(meta) if !meta.file_type().is_dir() => return Ok(None),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(format_io_error(
+                    &format!("failed to stat incident dir {}", dir.display()),
+                    &e,
+                ));
+            }
+            Ok(_) => {}
+        }
+
+        let report_path = dir.join("report.json");
+        match fs::symlink_metadata(&report_path) {
+            Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+                "refusing to follow symlink report {}",
+                report_path.display()
+            )),
+            Ok(meta) if meta.file_type().is_file() => Ok(Some(dir)),
+            Ok(_) => Ok(None),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format_io_error(
+                &format!("failed to stat {}", report_path.display()),
+                &e,
+            )),
         }
     }
 
@@ -271,18 +324,58 @@ impl IncidentStore {
             return Ok(None);
         };
         let report_path = dir.join("report.json");
-        let raw = fs::read_to_string(&report_path).map_err(|e| {
-            format_io_error(&format!("failed to read {}", report_path.display()), &e)
+        let meta = fs::symlink_metadata(&report_path).map_err(|e| {
+            format_io_error(&format!("failed to stat {}", report_path.display()), &e)
         })?;
-        let report: IncidentReport = serde_json::from_str(&raw)
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to follow symlink report {}",
+                report_path.display()
+            ));
+        }
+        if !meta.file_type().is_file() {
+            return Err(format!(
+                "report {} is not a regular file",
+                report_path.display()
+            ));
+        }
+        if meta.len() > MAX_INCIDENT_REPORT_BYTES as u64 {
+            return Err(format!(
+                "report {} exceeds 4 MiB size limit ({} bytes)",
+                report_path.display(),
+                meta.len()
+            ));
+        }
+        let raw_bytes = read_regular_file_bounded(&report_path, MAX_INCIDENT_REPORT_BYTES)
+            .ok_or_else(|| {
+                format!(
+                    "failed to safely read {} (bounded <= 4 MiB, O_NOFOLLOW)",
+                    report_path.display()
+                )
+            })?;
+        let report: IncidentReport = serde_json::from_slice(&raw_bytes)
             .map_err(|e| format!("failed to parse {}: {e}", report_path.display()))?;
         Ok(Some(report))
     }
 
     fn list_incidents_asc(&self) -> Result<Vec<String>, String> {
         let incidents_root = self.incidents_dir();
-        if !incidents_root.exists() {
-            return Ok(Vec::new());
+        match fs::symlink_metadata(&incidents_root) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => {
+                return Err(format_io_error(
+                    &format!("failed to stat incidents dir {}", incidents_root.display()),
+                    &e,
+                ));
+            }
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "refusing to follow symlink incidents dir {}",
+                    incidents_root.display()
+                ));
+            }
+            Ok(meta) if !meta.file_type().is_dir() => return Ok(Vec::new()),
+            Ok(_) => {}
         }
         let entries = fs::read_dir(&incidents_root).map_err(|e| {
             format_io_error(
@@ -293,11 +386,17 @@ impl IncidentStore {
         let mut ids = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|e| format_io_error("failed to read incidents entry", &e))?;
-            let path = entry.path();
-            if !path.is_dir() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_dir() {
                 continue;
             }
-            if !path.join("report.json").is_file() {
+            let path = entry.path();
+            let report_ok = fs::symlink_metadata(path.join("report.json"))
+                .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+                .unwrap_or(false);
+            if !report_ok {
                 continue;
             }
             if let Some(name) = entry.file_name().to_str() {
@@ -501,6 +600,7 @@ mod tests {
             history_pattern: None,
             kernel_cmdline_flags: None,
             stale_kdump_ignored: Vec::new(),
+            userspace_crashes: None,
         }
     }
 
@@ -654,6 +754,60 @@ mod tests {
             store.resolve_prev_distinct_boot_id("boot-b").as_deref(),
             Some("boot-prev-explicit")
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_rejects_oversized_report_and_symlinks() {
+        let dir = temp_state_dir("store-hardening");
+        let store = IncidentStore::new(dir.clone(), 10);
+
+        let inc_id = store.allocate_incident_id(1_700_000_000, "aabbccdd");
+        let rep = sample_report(inc_id.clone(), 1_700_000_000, "aabbccdd");
+        let inc_dir = store.save_incident(&rep, &[]).expect("save inc");
+
+        // Oversized report.json (> 4 MiB) must be rejected cleanly
+        let report_path = inc_dir.join("report.json");
+        let big = fs::File::create(&report_path).expect("create big report");
+        big.set_len((MAX_INCIDENT_REPORT_BYTES as u64) + 128)
+            .expect("set_len > 4MiB");
+        drop(big);
+        let err = store
+            .try_load_incident(&inc_id)
+            .expect_err("oversized report.json must fail");
+        assert!(err.contains("4 MiB"), "unexpected err: {err}");
+
+        #[cfg(unix)]
+        {
+            let outside = dir.join("outside.json");
+            fs::write(&outside, serde_json::to_vec(&rep).unwrap()).unwrap();
+
+            // 1. Symlinked report.json rejected
+            fs::remove_file(&report_path).unwrap();
+            std::os::unix::fs::symlink(&outside, &report_path).unwrap();
+            assert!(store.try_incident_dir(&inc_id).is_err());
+            assert!(store.list_incidents().unwrap().is_empty());
+
+            // 2. Symlinked incident dir rejected
+            let sym_id = "20261206T090000Z-0000-deadbeef";
+            let target_dir = dir.join("target_inc");
+            fs::create_dir_all(&target_dir).unwrap();
+            fs::write(
+                target_dir.join("report.json"),
+                serde_json::to_vec(&rep).unwrap(),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&target_dir, store.incidents_dir().join(sym_id)).unwrap();
+            assert!(store.try_incident_dir(sym_id).is_err());
+            assert!(store.list_incidents().unwrap().is_empty());
+
+            // 3. Symlinked incidents/ root rejected
+            fs::remove_dir_all(store.incidents_dir()).unwrap();
+            std::os::unix::fs::symlink(&target_dir, store.incidents_dir()).unwrap();
+            assert!(store.list_incidents().is_err());
+            assert!(store.try_incident_dir("latest").is_err());
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

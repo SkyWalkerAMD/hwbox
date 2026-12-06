@@ -6,22 +6,21 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hwbox_os::sysfs::RealSysfs;
-use hwbox_os::{Clock, SystemClock};
+use hwbox_os::{read_regular_file_bounded, Clock, SystemClock};
 use hwbox_proto::hash::boot_id_hash;
 use hwbox_proto::ingest::IngestFrameV1;
 use hwbox_proto::report::{
     AttributionAssessment, BlackboxTailSummary, BmcClockInfo, BootContinuity, CollectorState,
     Confidence, HardwareHealthSummary, HistoryPattern, IncidentKind, IncidentReport,
     KernelCmdlineFlags, McaFaultRecord, OcPosture, SilentResetSummary, SoftwareFaultRecord,
-    Verdict,
+    UserspaceCrashSummary, Verdict,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::blackbox::ring::RingBuffer;
 use crate::commands::analyze::{
-    format_duration_human, format_kernel_cmdline_flags, format_software_fault_line,
-    render_blackbox_tail_summary, render_boot_continuity, render_frame_table, DEFAULT_DUMP_FRAMES,
-    MAX_DUMP_FRAMES,
+    decode_valid_frames_from_bytes, format_duration_human, format_kernel_cmdline_flags,
+    format_software_fault_line, format_userspace_crashes_line, render_blackbox_tail_summary,
+    render_boot_continuity, render_frame_table, DEFAULT_DUMP_FRAMES, MAX_DUMP_FRAMES,
 };
 use crate::commands::bundle::{create_bundle_with_options, print_bundle_summary, BundleOptions};
 use crate::commands::collect::{read_boot_id, run_collect_with, CollectOutcome};
@@ -32,6 +31,8 @@ use crate::store::IncidentStore;
 const DEFAULT_FOLDED_LOG_ENTRIES: usize = 15;
 const HIGH_FREQ_SPAM_THRESHOLD: usize = 5;
 const MAX_NORMALIZED_PATTERN_BYTES: usize = 200;
+const MAX_TRIAGE_LOG_BYTES: usize = 64 * 1024;
+const MAX_TRIAGE_RING_BYTES: usize = 16 * 1024 * 1024;
 
 /// Inputs needed to build or render a 6-block triage report (also reused by `bundle` `SUMMARY.txt`).
 pub struct TriageContext<'a> {
@@ -92,6 +93,8 @@ pub struct TriageReport {
     pub kernel_cmdline_flags: Option<KernelCmdlineFlags>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stale_kdump_ignored: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub userspace_crashes: Option<UserspaceCrashSummary>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -284,6 +287,7 @@ fn run_triage_with(
             out_path: maybe_bundle_path.clone(),
             redact: true,
             auto_collect: false,
+            ..BundleOptions::default()
         };
         match create_bundle_with_options(cfg, sysfs, clock, &bundle_opts) {
             Ok(res) => {
@@ -388,6 +392,7 @@ pub fn build_triage_report(ctx: &TriageContext<'_>) -> TriageReport {
         frame_table,
         kernel_cmdline_flags: ctx.report.kernel_cmdline_flags.clone(),
         stale_kdump_ignored: ctx.report.stale_kdump_ignored.clone(),
+        userspace_crashes: ctx.report.userspace_crashes.clone(),
     }
 }
 
@@ -613,6 +618,11 @@ pub fn render_triage_report(ctx: &TriageContext<'_>) -> String {
             out.push_str(&format_software_fault_line(sw));
         }
     }
+    if let Some(ref u) = view.userspace_crashes {
+        if u.total_crashes > 0 {
+            out.push_str(&format_userspace_crashes_line(u));
+        }
+    }
 
     // Block 4: Pre-Death Blackbox (Last 10s)
     out.push_str("\n=== [4/6] PRE-DEATH BLACKBOX (LAST 10s) ===\n");
@@ -749,10 +759,25 @@ fn build_hardware_reset_bmc(ctx: &TriageContext<'_>) -> TriageHardwareResetBmc {
     }
 }
 
-fn detect_ipmi_si_failure_hint(inc_dir: Option<&Path>) -> Option<String> {
+fn is_real_dir_no_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+        .unwrap_or(false)
+}
+
+fn verified_incident_raw_dir(inc_dir: Option<&Path>) -> Option<PathBuf> {
     let dir = inc_dir?;
-    let log_path = dir.join("raw").join("curr_boot_kernel_head.log");
-    let raw = fs::read(&log_path).ok()?;
+    if !is_real_dir_no_symlink(dir) {
+        return None;
+    }
+    let raw_dir = dir.join("raw");
+    is_real_dir_no_symlink(&raw_dir).then_some(raw_dir)
+}
+
+fn detect_ipmi_si_failure_hint(inc_dir: Option<&Path>) -> Option<String> {
+    let raw_dir = verified_incident_raw_dir(inc_dir)?;
+    let log_path = raw_dir.join("curr_boot_kernel_head.log");
+    let raw = read_regular_file_bounded(&log_path, MAX_TRIAGE_LOG_BYTES)?;
     let text = String::from_utf8_lossy(&raw);
     for line in text.lines() {
         let lower = line.to_ascii_lowercase();
@@ -773,10 +798,11 @@ fn detect_ipmi_si_failure_hint(inc_dir: Option<&Path>) -> Option<String> {
 
 fn load_triage_frames(ctx: &TriageContext<'_>, limit: usize) -> Vec<IngestFrameV1> {
     let capped = limit.clamp(1, MAX_DUMP_FRAMES);
-    if let Some(inc_dir) = ctx.inc_dir {
-        let snap_ring = inc_dir.join("raw").join("blackbox_prev_tail.ring");
-        if snap_ring.is_file() {
-            if let Ok(mut frames) = RingBuffer::read_valid_frames(&snap_ring) {
+    if let Some(raw_dir) = verified_incident_raw_dir(ctx.inc_dir) {
+        let snap_ring = raw_dir.join("blackbox_prev_tail.ring");
+        if let Some(bytes) = read_regular_file_bounded(&snap_ring, MAX_TRIAGE_RING_BYTES) {
+            let mut frames = decode_valid_frames_from_bytes(&bytes);
+            if !frames.is_empty() {
                 frames.sort_by_key(|f| (f.seq, f.mono_ns));
                 let skip = frames.len().saturating_sub(capped);
                 return frames[skip..].to_vec();
@@ -785,12 +811,13 @@ fn load_triage_frames(ctx: &TriageContext<'_>, limit: usize) -> Vec<IngestFrameV
     }
 
     let main_ring = ctx.state_dir.join("blackbox.ring");
-    if !main_ring.is_file() {
-        return Vec::new();
-    }
-    let Ok(all_frames) = RingBuffer::read_valid_frames(&main_ring) else {
+    let Some(bytes) = read_regular_file_bounded(&main_ring, MAX_TRIAGE_RING_BYTES) else {
         return Vec::new();
     };
+    let all_frames = decode_valid_frames_from_bytes(&bytes);
+    if all_frames.is_empty() {
+        return Vec::new();
+    }
     let target_hash = ctx
         .report
         .blackbox_tail_summary
@@ -819,11 +846,11 @@ fn load_triage_frames(ctx: &TriageContext<'_>, limit: usize) -> Vec<IngestFrameV
 }
 
 fn load_prev_boot_last_words(inc_dir: Option<&Path>, max_entries: usize) -> Vec<String> {
-    let Some(dir) = inc_dir else {
+    let Some(raw_dir) = verified_incident_raw_dir(inc_dir) else {
         return Vec::new();
     };
-    let path = dir.join("raw").join("prev_boot_journal_tail.log");
-    let Ok(raw) = fs::read(&path) else {
+    let path = raw_dir.join("prev_boot_journal_tail.log");
+    let Some(raw) = read_regular_file_bounded(&path, MAX_TRIAGE_LOG_BYTES) else {
         return Vec::new();
     };
     let text = String::from_utf8_lossy(&raw);
@@ -1329,6 +1356,7 @@ mod tests {
             history_pattern: None,
             kernel_cmdline_flags: None,
             stale_kdump_ignored: Vec::new(),
+            userspace_crashes: None,
         };
 
         // Build raw blackbox_prev_tail.ring + curr_boot_kernel_head.log (ipmi_si error) + prev_boot_journal_tail.log
@@ -1664,6 +1692,7 @@ mod tests {
             }),
             kernel_cmdline_flags: None,
             stale_kdump_ignored: Vec::new(),
+            userspace_crashes: None,
         };
 
         let cfg = HwboxConfig {
@@ -1850,6 +1879,7 @@ mod tests {
                 "192.0.2.10-2026-11-30".to_string(),
                 "192.0.2.10-2026-12-01".to_string(),
             ],
+            userspace_crashes: None,
         };
 
         let cfg = HwboxConfig {
@@ -1912,6 +1942,203 @@ mod tests {
         let plain_text = render_triage_report(&ctx_plain);
         assert!(!plain_text.contains("Stale Kdump:"));
         assert!(!plain_text.contains("Kernel Cmdline:"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn triage_renders_v050_userspace_crashes_in_block3_and_json() {
+        let base = temp_dir("v050-userspace-crashes");
+        let sysroot = base.join("sysroot");
+        let state_dir = base.join("state");
+        fs::create_dir_all(&sysroot).expect("mkdir sysroot");
+        fs::create_dir_all(&state_dir).expect("mkdir state");
+
+        let mut report = IncidentReport {
+            schema_version: REPORT_SCHEMA_VERSION,
+            incident_id: "20261206T091500Z-0000-11223344".to_string(),
+            kind: IncidentKind::BootCollect,
+            created_at_s: 1_796_548_500,
+            boot_id: "11223344".to_string(),
+            prev_boot_id: Some("00998877".to_string()),
+            host: HostSummary {
+                hostname: "node-sim-amd".to_string(),
+                kernel: "6.8.0-sim".to_string(),
+                arch: "x86_64".to_string(),
+                lockdown: "none".to_string(),
+                secure_boot: Some(false),
+            },
+            verdict: Verdict {
+                priority: VerdictPriority::P4,
+                category: RebootCategory::SilentHardReset,
+                confidence: Confidence::Low,
+                summary: "Silent reset with userspace SDC crash storm".to_string(),
+                primary_evidence_ids: Vec::new(),
+                secondary_evidence_ids: Vec::new(),
+                conflicts: Vec::new(),
+                recovered_via: None,
+            },
+            bmc_clock: BmcClockInfo::default(),
+            silent_reset_summary: None,
+            blackbox_tail_summary: None,
+            same_boot_force: false,
+            boot_continuity: None,
+            raw_snapshots: Vec::new(),
+            baseline_snapshot: None,
+            correlations: Vec::new(),
+            timeline: Vec::new(),
+            events: Vec::new(),
+            collectors_status: Vec::new(),
+            attribution: None,
+            software_faults: Vec::new(),
+            mca_faults: Vec::new(),
+            oc_posture: None,
+            hardware_health: None,
+            history_pattern: None,
+            kernel_cmdline_flags: None,
+            stale_kdump_ignored: Vec::new(),
+            userspace_crashes: Some(UserspaceCrashSummary {
+                total_crashes: 5,
+                sigsegv_count: 3,
+                sigill_count: 1,
+                sigbus_count: 1,
+                pointer_anomaly_count: 2,
+                distinct_binaries: vec!["calc_a".to_string(), "calc_b".to_string()],
+                suspected_hw_storm: true,
+                storm_reason: Some("multi_binary_sigill_storm".to_string()),
+                samples: vec!["calc_a[100]: trap invalid opcode".to_string()],
+            }),
+        };
+
+        let cfg = HwboxConfig {
+            state_dir: state_dir.clone(),
+            providers_dirs: Vec::new(),
+            enable_turbostat: false,
+            enable_sensors: false,
+            ..HwboxConfig::default()
+        };
+        let sysfs = RealSysfs::with_root(&sysroot);
+        let doc = run_doctor(&cfg, &sysfs);
+
+        let ctx = TriageContext {
+            report: &report,
+            inc_dir: None,
+            state_dir: &state_dir,
+            doctor_report: &doc,
+            show_frames: None,
+        };
+        let view = build_triage_report(&ctx);
+        let json_val = serde_json::to_value(&view).expect("serialize triage");
+        assert_eq!(json_val["userspace_crashes"]["total_crashes"], 5);
+        assert_eq!(json_val["userspace_crashes"]["suspected_hw_storm"], true);
+        assert_eq!(
+            json_val["userspace_crashes"]["storm_reason"],
+            "multi_binary_sigill_storm"
+        );
+
+        let text = render_triage_report(&ctx);
+        let block3_pos = text
+            .find("=== [3/6] HARDWARE RESET & BMC ===")
+            .expect("block3");
+        let block4_pos = text.find("=== [4/6] PRE-DEATH BLACKBOX").expect("block4");
+        let block3 = &text[block3_pos..block4_pos];
+        assert!(
+            block3.contains(
+                "Userspace Crashes: total=5 (segfault=3, sigill=1, sigbus=1, ptr_anomaly=2, bins=[calc_a, calc_b]) [SUSPECTED_HW_SDC: multi_binary_sigill_storm]"
+            ),
+            "expected userspace crashes line in block 3:\n{block3}"
+        );
+
+        // Non-storm case omits [SUSPECTED_HW_SDC: ...]
+        report.userspace_crashes = Some(UserspaceCrashSummary {
+            total_crashes: 1,
+            sigsegv_count: 1,
+            sigill_count: 0,
+            sigbus_count: 0,
+            pointer_anomaly_count: 0,
+            distinct_binaries: vec!["single_app".to_string()],
+            suspected_hw_storm: false,
+            storm_reason: None,
+            samples: Vec::new(),
+        });
+        let text_non_storm = render_triage_report(&TriageContext {
+            report: &report,
+            inc_dir: None,
+            state_dir: &state_dir,
+            doctor_report: &doc,
+            show_frames: None,
+        });
+        assert!(text_non_storm.contains(
+            "Userspace Crashes: total=1 (segfault=1, sigill=0, sigbus=0, ptr_anomaly=0, bins=[single_app])"
+        ));
+        assert!(!text_non_storm.contains("[SUSPECTED_HW_SDC:"));
+
+        // None case omits both JSON field and text line
+        report.userspace_crashes = None;
+        let ctx_none = TriageContext {
+            report: &report,
+            inc_dir: None,
+            state_dir: &state_dir,
+            doctor_report: &doc,
+            show_frames: None,
+        };
+        let j_none = serde_json::to_value(build_triage_report(&ctx_none)).expect("json none");
+        assert!(j_none.get("userspace_crashes").is_none());
+        assert!(!render_triage_report(&ctx_none).contains("Userspace Crashes:"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn triage_helpers_reject_oversized_and_symlink_raw_artifacts() {
+        let base = temp_dir("triage-symlink-guard");
+        let inc_dir = base.join("inc-1");
+        let raw_dir = inc_dir.join("raw");
+        fs::create_dir_all(&raw_dir).expect("mkdir raw");
+
+        // Oversized prev_boot_journal_tail.log (> 64 KiB) is safely skipped
+        let big_log = vec![b'X'; MAX_TRIAGE_LOG_BYTES + 1024];
+        fs::write(raw_dir.join("prev_boot_journal_tail.log"), &big_log).expect("write big log");
+        assert!(load_prev_boot_last_words(Some(&inc_dir), 15).is_empty());
+
+        #[cfg(unix)]
+        {
+            let secret = base.join("remote-udp.psk");
+            fs::write(&secret, b"CANARY_PSK_TRIAGE_DO_NOT_READ\n").expect("write psk");
+
+            // Symlinked prev_boot_journal_tail.log -> secret MUST NOT be read
+            fs::remove_file(raw_dir.join("prev_boot_journal_tail.log")).unwrap();
+            std::os::unix::fs::symlink(&secret, raw_dir.join("prev_boot_journal_tail.log"))
+                .unwrap();
+            let words = load_prev_boot_last_words(Some(&inc_dir), 15);
+            assert!(
+                words.is_empty(),
+                "symlinked prev_boot_journal_tail.log must be ignored: {words:?}"
+            );
+
+            // Symlinked curr_boot_kernel_head.log -> secret MUST NOT be read
+            let ipmi_target = base.join("ipmi_fake.log");
+            fs::write(
+                &ipmi_target,
+                b"[ 1.0] ipmi_si dmi-ipmi-si.0: Could not setup I/O space\n",
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&ipmi_target, raw_dir.join("curr_boot_kernel_head.log"))
+                .unwrap();
+            assert!(detect_ipmi_si_failure_hint(Some(&inc_dir)).is_none());
+
+            // Symlinked raw/ directory -> dir containing logs MUST NOT be read
+            let target_raw = base.join("target_raw");
+            fs::create_dir_all(&target_raw).unwrap();
+            fs::write(
+                target_raw.join("prev_boot_journal_tail.log"),
+                b"CANARY_VIA_SYMLINK_RAW_DIR\n",
+            )
+            .unwrap();
+            fs::remove_dir_all(&raw_dir).unwrap();
+            std::os::unix::fs::symlink(&target_raw, &raw_dir).unwrap();
+            assert!(load_prev_boot_last_words(Some(&inc_dir), 15).is_empty());
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

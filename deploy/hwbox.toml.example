@@ -36,6 +36,14 @@ enable_turbostat = true
 # Enable Priority-4 `sensors -j` supplemental temperature provider when available in PATH.
 enable_sensors = true
 
+# Field-level telemetry backfill (v0.5.0+):
+# When enabled (default), missing metrics (presence_mask bit == 0) on frames produced
+# by higher-priority providers (`ingest`, `exec-json`, `turbostat`) are filled from
+# pure-Rust native Linux sysfs/procfs without ever overwriting fields already reported
+# by the primary provider or changing provider_kind / provider_state.
+[telemetry]
+backfill_from_native_linux = true
+
 # Remote authenticated 364-byte UDP blackbox mirroring (`hwbox-udp-v1`, v0.2.0+).
 # Survives instantaneous PSU/VRM OCP trips before local storage flushes.
 # Examples use RFC 5737 TEST-NET-1 documentation addresses; replace with your receiver IP.

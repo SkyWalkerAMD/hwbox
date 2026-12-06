@@ -555,12 +555,15 @@ fn run_doctor_internal(
     // 12. Remote UDP blackbox mirroring configuration (`[remote_udp]`)
     checks.push(check_remote_udp_config(cfg, read_psk_contents));
 
-    // 13. Telemetry provider discovery chain (read-only: never touch live watch ingest socket)
+    // 13. Systemd unit enablement (pure sysfs/root check, strictly zero-subprocess)
+    checks.push(check_systemd_units(sysfs));
+
+    // 14. Telemetry provider discovery chain (read-only: never touch live watch ingest socket)
     let tm_clock = Arc::new(SystemClock);
     let tm = TelemetryManager::new_readonly(cfg, tm_clock);
-    let providers = tm.discover_status();
+    let providers = tm.discover_status_with_sysfs(sysfs);
 
-    // 14. Optional live drop-in provider verification (`--test-providers` only)
+    // 15. Optional live drop-in provider verification (`--test-providers` only)
     let provider_tests = if test_providers {
         Some(run_provider_tests(&cfg.providers_dirs, clock))
     } else {
@@ -573,6 +576,94 @@ fn run_doctor_internal(
         checks,
         providers,
         provider_tests,
+    }
+}
+
+fn is_dev_null_target(target: &str) -> bool {
+    let t = target.trim();
+    t == "/dev/null" || t.ends_with("/dev/null")
+}
+
+fn is_unit_masked(sysfs: &dyn SysfsAccess, unit: &str) -> bool {
+    for mask_dir in ["etc/systemd/system", "run/systemd/system"] {
+        let path = format!("{mask_dir}/{unit}");
+        if let Ok(target) = sysfs.read_link(&path) {
+            if is_dev_null_target(&target) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_unit_enabled(sysfs: &dyn SysfsAccess, unit: &str) -> bool {
+    if is_unit_masked(sysfs, unit) {
+        return false;
+    }
+    let wants = format!("etc/systemd/system/multi-user.target.wants/{unit}");
+    match sysfs.read_link(&wants) {
+        Ok(target) => {
+            if is_dev_null_target(&target) {
+                return false;
+            }
+            if target.starts_with('/') {
+                let rel = target.trim_start_matches('/');
+                !rel.is_empty() && sysfs.exists(rel)
+            } else {
+                sysfs.exists(&wants)
+            }
+        }
+        Err(_) => sysfs.exists(&wants),
+    }
+}
+
+fn check_systemd_units(sysfs: &dyn SysfsAccess) -> DoctorCheck {
+    const WATCH_UNIT_PATHS: [&str; 3] = [
+        "usr/lib/systemd/system/hwbox-watch.service",
+        "lib/systemd/system/hwbox-watch.service",
+        "etc/systemd/system/hwbox-watch.service",
+    ];
+    let installed = WATCH_UNIT_PATHS.iter().any(|p| sysfs.exists(p));
+    if !installed {
+        return DoctorCheck {
+            name: "systemd_units".to_string(),
+            status: "info".to_string(),
+            detail: "hwbox systemd units not installed".to_string(),
+            hint: None,
+        };
+    }
+
+    let watch_enabled = is_unit_enabled(sysfs, "hwbox-watch.service");
+    let collect_enabled = is_unit_enabled(sysfs, "hwbox-collect.service");
+
+    if watch_enabled && collect_enabled {
+        DoctorCheck {
+            name: "systemd_units".to_string(),
+            status: "ok".to_string(),
+            detail: "hwbox-watch.service and hwbox-collect.service enabled in /etc/systemd/system/multi-user.target.wants"
+                .to_string(),
+            hint: None,
+        }
+    } else {
+        let mut missing = Vec::new();
+        if !watch_enabled {
+            missing.push("hwbox-watch.service");
+        }
+        if !collect_enabled {
+            missing.push("hwbox-collect.service");
+        }
+        DoctorCheck {
+            name: "systemd_units".to_string(),
+            status: "warn".to_string(),
+            detail: format!(
+                "systemd unit(s) installed but not enabled in /etc/systemd/system/multi-user.target.wants: {}",
+                missing.join(", ")
+            ),
+            hint: Some(
+                "systemctl enable hwbox-watch.service hwbox-collect.service && systemctl start hwbox-watch.service"
+                    .to_string(),
+            ),
+        }
     }
 }
 
@@ -2002,6 +2093,317 @@ mod tests {
 
         // Exercise human renderer cleanly
         print_human_report(&report);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn doctor_systemd_units_check_reports_info_warn_and_ok_zero_subprocess() {
+        let base = temp_dir("systemd-units");
+        let sysroot = base.join("sysroot");
+        fs::create_dir_all(&sysroot).expect("mkdir sysroot");
+        let cfg = HwboxConfig {
+            state_dir: base.join("state"),
+            run_dir: base.join("run"),
+            providers_dirs: Vec::new(),
+            enable_turbostat: false,
+            enable_sensors: false,
+            ..HwboxConfig::default()
+        };
+        let sysfs = RealSysfs::with_root(&sysroot);
+
+        // 1. Not installed -> info, hint = None (never false-warns!)
+        let r_none = run_doctor(&cfg, &sysfs);
+        let c_none = r_none
+            .checks
+            .iter()
+            .find(|c| c.name == "systemd_units")
+            .expect("systemd_units check");
+        assert_eq!(c_none.status, "info");
+        assert_eq!(c_none.detail, "hwbox systemd units not installed");
+        assert!(c_none.hint.is_none());
+
+        // 2. Installed under usr/lib/systemd/system, neither enabled -> warn listing both units
+        let unit_dir = sysroot.join("usr/lib/systemd/system");
+        fs::create_dir_all(&unit_dir).expect("mkdir unit dir");
+        fs::write(unit_dir.join("hwbox-watch.service"), "[Unit]\n").expect("write watch unit");
+
+        let r_both_missing = run_doctor(&cfg, &sysfs);
+        let c_both = r_both_missing
+            .checks
+            .iter()
+            .find(|c| c.name == "systemd_units")
+            .expect("systemd_units warn");
+        assert_eq!(c_both.status, "warn");
+        assert!(c_both.detail.contains("hwbox-watch.service"));
+        assert!(c_both.detail.contains("hwbox-collect.service"));
+        assert_eq!(
+            c_both.hint.as_deref(),
+            Some("systemctl enable hwbox-watch.service hwbox-collect.service && systemctl start hwbox-watch.service")
+        );
+        assert!(
+            !c_both.hint.as_deref().unwrap_or("").contains("--now"),
+            "EL7 systemd 219 lacks --now"
+        );
+
+        // 3. Only hwbox-watch.service enabled -> warn listing hwbox-collect.service only
+        let wants_dir = sysroot.join("etc/systemd/system/multi-user.target.wants");
+        fs::create_dir_all(&wants_dir).expect("mkdir wants dir");
+        #[cfg(unix)]
+        {
+            // Absolute symlink into sysroot target verifies hermetic sandbox resolution.
+            std::os::unix::fs::symlink(
+                "/usr/lib/systemd/system/hwbox-watch.service",
+                wants_dir.join("hwbox-watch.service"),
+            )
+            .expect("symlink watch wants");
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(wants_dir.join("hwbox-watch.service"), "").expect("write watch wants");
+        }
+
+        let r_partial = run_doctor(&cfg, &sysfs);
+        let c_partial = r_partial
+            .checks
+            .iter()
+            .find(|c| c.name == "systemd_units")
+            .expect("systemd_units partial warn");
+        assert_eq!(c_partial.status, "warn");
+        assert!(!c_partial.detail.contains("hwbox-watch.service"));
+        assert!(c_partial.detail.contains("hwbox-collect.service"));
+        assert_eq!(
+            c_partial.hint.as_deref(),
+            Some("systemctl enable hwbox-watch.service hwbox-collect.service && systemctl start hwbox-watch.service")
+        );
+
+        // 4. Both enabled -> ok, hint = None
+        fs::write(wants_dir.join("hwbox-collect.service"), "").expect("write collect wants");
+        let r_ok = run_doctor(&cfg, &sysfs);
+        let c_ok = r_ok
+            .checks
+            .iter()
+            .find(|c| c.name == "systemd_units")
+            .expect("systemd_units ok");
+        assert_eq!(c_ok.status, "ok");
+        assert!(c_ok.hint.is_none());
+
+        #[cfg(unix)]
+        {
+            // 4b. Real Unix dangling symlink in wants/ must be rejected (warn, not ok!)
+            let _ = fs::remove_file(wants_dir.join("hwbox-collect.service"));
+            std::os::unix::fs::symlink(
+                "/usr/lib/systemd/system/nonexistent-collect.service",
+                wants_dir.join("hwbox-collect.service"),
+            )
+            .expect("symlink dangling collect");
+            let r_dang = run_doctor(&cfg, &sysfs);
+            let c_dang = r_dang
+                .checks
+                .iter()
+                .find(|c| c.name == "systemd_units")
+                .expect("systemd_units dangling");
+            assert_eq!(c_dang.status, "warn");
+            assert!(c_dang.detail.contains("hwbox-collect.service"));
+
+            // 4c. Real Unix /dev/null mask on etc/systemd/system/hwbox-watch.service -> warn!
+            let _ = fs::remove_file(wants_dir.join("hwbox-collect.service"));
+            fs::write(wants_dir.join("hwbox-collect.service"), "").expect("restore collect");
+            std::os::unix::fs::symlink(
+                "/dev/null",
+                sysroot.join("etc/systemd/system/hwbox-watch.service"),
+            )
+            .expect("mask watch unit");
+            let r_mask = run_doctor(&cfg, &sysfs);
+            let c_mask = r_mask
+                .checks
+                .iter()
+                .find(|c| c.name == "systemd_units")
+                .expect("systemd_units masked");
+            assert_eq!(c_mask.status, "warn");
+            assert!(c_mask.detail.contains("hwbox-watch.service"));
+        }
+
+        for check in &r_ok.checks {
+            assert_no_bare_linux_paths(&check.detail);
+            if let Some(ref hint) = check.hint {
+                assert_no_bare_linux_paths(hint);
+            }
+        }
+
+        // 5. Verify alternate systemd unit install locations (/lib and /etc) also trigger detection
+        for alt_rel in [
+            "lib/systemd/system/hwbox-watch.service",
+            "etc/systemd/system/hwbox-watch.service",
+        ] {
+            let alt_root = base.join(alt_rel.replace('/', "_"));
+            let alt_unit = alt_root.join(alt_rel);
+            fs::create_dir_all(alt_unit.parent().expect("parent")).expect("mkdir alt unit");
+            fs::write(&alt_unit, "[Unit]\n").expect("write alt unit");
+            let alt_sysfs = RealSysfs::with_root(&alt_root);
+            let r_alt = run_doctor(&cfg, &alt_sysfs);
+            let c_alt = r_alt
+                .checks
+                .iter()
+                .find(|c| c.name == "systemd_units")
+                .expect("alt systemd_units");
+            assert_eq!(c_alt.status, "warn", "expected warn for {alt_rel}");
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn doctor_systemd_units_rejects_dangling_symlinks_and_dev_null_masks_cross_platform() {
+        use hwbox_os::OsError;
+        use std::collections::{BTreeMap, BTreeSet};
+
+        #[derive(Default)]
+        struct LinkSysfs {
+            files: BTreeSet<String>,
+            links: BTreeMap<String, String>,
+        }
+        impl SysfsAccess for LinkSysfs {
+            fn read_to_string(&self, rel_path: &str) -> Result<String, OsError> {
+                Err(OsError::NotFound(rel_path.to_string()))
+            }
+            fn read_bytes(&self, rel_path: &str) -> Result<Vec<u8>, OsError> {
+                Err(OsError::NotFound(rel_path.to_string()))
+            }
+            fn list_dir(&self, rel_path: &str) -> Result<Vec<String>, OsError> {
+                Err(OsError::NotFound(rel_path.to_string()))
+            }
+            fn exists(&self, rel_path: &str) -> bool {
+                let key = rel_path.trim_start_matches('/');
+                self.files.contains(key)
+            }
+            fn read_link(&self, rel_path: &str) -> Result<String, OsError> {
+                let key = rel_path.trim_start_matches('/');
+                self.links
+                    .get(key)
+                    .cloned()
+                    .ok_or_else(|| OsError::NotFound(key.to_string()))
+            }
+        }
+
+        let mut sysfs = LinkSysfs::default();
+        sysfs
+            .files
+            .insert("usr/lib/systemd/system/hwbox-watch.service".to_string());
+        sysfs
+            .files
+            .insert("usr/lib/systemd/system/hwbox-collect.service".to_string());
+
+        // 1. Valid absolute symlinks inside sysfs root -> ok
+        sysfs.links.insert(
+            "etc/systemd/system/multi-user.target.wants/hwbox-watch.service".to_string(),
+            "/usr/lib/systemd/system/hwbox-watch.service".to_string(),
+        );
+        sysfs.links.insert(
+            "etc/systemd/system/multi-user.target.wants/hwbox-collect.service".to_string(),
+            "/usr/lib/systemd/system/hwbox-collect.service".to_string(),
+        );
+        let ok = check_systemd_units(&sysfs);
+        assert_eq!(ok.status, "ok");
+
+        // 2. Dangling wants/ symlink pointing to nonexistent target -> warn!
+        sysfs.links.insert(
+            "etc/systemd/system/multi-user.target.wants/hwbox-collect.service".to_string(),
+            "/usr/lib/systemd/system/deleted-unit.service".to_string(),
+        );
+        let dangling = check_systemd_units(&sysfs);
+        assert_eq!(dangling.status, "warn");
+        assert!(dangling.detail.contains("hwbox-collect.service"));
+        assert!(!dangling.detail.contains("hwbox-watch.service"));
+
+        // 3. wants/ symlink pointing to /dev/null -> warn!
+        sysfs.links.insert(
+            "etc/systemd/system/multi-user.target.wants/hwbox-collect.service".to_string(),
+            "/dev/null".to_string(),
+        );
+        let wants_null = check_systemd_units(&sysfs);
+        assert_eq!(wants_null.status, "warn");
+        assert!(wants_null.detail.contains("hwbox-collect.service"));
+
+        // 4. Relative wants/ symlink to ../../../dev/null -> warn!
+        sysfs.links.insert(
+            "etc/systemd/system/multi-user.target.wants/hwbox-collect.service".to_string(),
+            "../../../dev/null".to_string(),
+        );
+        let wants_rel_null = check_systemd_units(&sysfs);
+        assert_eq!(wants_rel_null.status, "warn");
+        assert!(wants_rel_null.detail.contains("hwbox-collect.service"));
+
+        // 5. Masked unit (`etc/systemd/system/hwbox-watch.service -> /dev/null`) overrides valid wants/!
+        sysfs.links.insert(
+            "etc/systemd/system/multi-user.target.wants/hwbox-collect.service".to_string(),
+            "/usr/lib/systemd/system/hwbox-collect.service".to_string(),
+        );
+        sysfs.links.insert(
+            "etc/systemd/system/hwbox-watch.service".to_string(),
+            "/dev/null".to_string(),
+        );
+        let masked = check_systemd_units(&sysfs);
+        assert_eq!(masked.status, "warn");
+        assert!(masked.detail.contains("hwbox-watch.service"));
+        assert!(!masked.detail.contains("hwbox-collect.service"));
+        assert_eq!(
+            masked.hint.as_deref(),
+            Some("systemctl enable hwbox-watch.service hwbox-collect.service && systemctl start hwbox-watch.service")
+        );
+    }
+
+    #[test]
+    fn doctor_native_linux_provider_includes_sysfs_sensor_summary_and_backfill_flag() {
+        let base = temp_dir("native-sensor-summary");
+        let sysroot = base.join("sysroot");
+        fs::create_dir_all(sysroot.join("sys/class/hwmon/hwmon0")).expect("mkdir hwmon0");
+        fs::write(sysroot.join("sys/class/hwmon/hwmon0/name"), "k10temp\n").expect("write name");
+        fs::write(
+            sysroot.join("sys/class/hwmon/hwmon0/temp1_input"),
+            "68500\n",
+        )
+        .expect("write temp1_input");
+        fs::create_dir_all(sysroot.join("sys/devices/system/cpu/cpu0/cpufreq"))
+            .expect("mkdir cpufreq");
+        fs::write(
+            sysroot.join("sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq"),
+            "4200000\n",
+        )
+        .expect("write scaling_cur_freq");
+
+        let sysfs = RealSysfs::with_root(&sysroot);
+        let mut cfg = HwboxConfig {
+            state_dir: base.join("state"),
+            run_dir: base.join("run"),
+            providers_dirs: Vec::new(),
+            enable_turbostat: false,
+            enable_sensors: false,
+            ..HwboxConfig::default()
+        };
+
+        let r_en = run_doctor(&cfg, &sysfs);
+        let nat_en = r_en
+            .providers
+            .iter()
+            .find(|p| p.name == "native-linux")
+            .expect("native-linux provider");
+        assert_eq!(
+            nat_en.detail,
+            "pure-rust sysfs (hwmon_temp=k10temp, powercap=absent, cpufreq=ok; backfill_from_native_linux=enabled)"
+        );
+
+        cfg.telemetry.backfill_from_native_linux = false;
+        let r_dis = run_doctor(&cfg, &sysfs);
+        let nat_dis = r_dis
+            .providers
+            .iter()
+            .find(|p| p.name == "native-linux")
+            .expect("native-linux provider");
+        assert_eq!(
+            nat_dis.detail,
+            "pure-rust sysfs (hwmon_temp=k10temp, powercap=absent, cpufreq=ok; backfill_from_native_linux=disabled)"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

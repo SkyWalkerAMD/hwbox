@@ -1,3 +1,24 @@
+hwbox (0.5.0-1) unstable; urgency=medium
+
+  * Release v0.5.0:
+    - Add field-level native Linux telemetry backfill ([telemetry]
+      backfill_from_native_linux = true) with thermal_zone* fallback, primary
+      frequency non-overwrite guard, and doctor sysfs sensor summary.
+    - Add full-scenario `hwbox bundle` modes (--last <N>, --live strictly
+      read-only host snapshot, --full-ring <= 16 MiB, --incident <ID>) with
+      unified redaction and absolute zero-PSK guarantee, plus `hwbox analyze
+      --ring --idle-poll` / `--no-host-cmdline` and zero-subprocess `doctor`
+      `systemd_units` check.
+    - Add userspace crash storm parser (UserspaceCrashSummary) and core-kernel
+      GPF / invalid-opcode SDC heuristics (with BUG()/WARN_ON() UD2 exclusion)
+      wired into attribution, triage, analyze, and report-v1 schema.
+    - Refactor systemd units to EL7 systemd 219-clean base directives with
+      version-conditional hardening drop-ins (/usr/share/hwbox/systemd/*.conf),
+      85-hwbox.preset fresh-install auto-enable, and user-drop-in-safe
+      uninstall.
+
+ -- hwbox Maintainers <maintainers@example.invalid>  Sun, 06 Dec 2026 17:30:00 +0900
+
 hwbox (0.4.1-1) unstable; urgency=medium
 
   * Release v0.4.1:

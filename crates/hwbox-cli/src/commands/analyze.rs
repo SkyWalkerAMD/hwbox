@@ -1,14 +1,17 @@
 //! `hwbox analyze` subcommand: incident verdict/timeline viewer and offline `--ring` forensics.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use hwbox_decode::classifier::{
-    classify_incident, compute_adaptive_slope_window_s, compute_blackbox_tail_summary,
-    slice_tail_window, ClassificationInput,
+    classify_incident_with_journal_tail_and_cmdline, compute_adaptive_slope_window_s,
+    compute_blackbox_tail_summary_with_idle_poll, slice_tail_window, ClassificationInput,
 };
+use hwbox_os::pstore_kdump::probe_kernel_cmdline;
+use hwbox_os::sysfs::RealSysfs;
+use hwbox_os::SysfsAccess;
 use hwbox_proto::ingest::{
-    provider_kind_name, provider_state_name, IngestFrameV1, FRAME_TYPE_FAULT_PULSE,
+    provider_kind_name, provider_state_name, IngestFrameV1, FRAME_SIZE, FRAME_TYPE_FAULT_PULSE,
     FRAME_TYPE_MARKER, FRAME_TYPE_TELEMETRY, MARKER_CUSTOM, MARKER_PREPARE_FOR_SHUTDOWN,
     MARKER_PROVIDER_SWITCH, MARKER_RUNTIME_FAULT, MARKER_SERVICE_STOP, MARKER_SHUTDOWN_SIGNAL,
     MARKER_WATCH_START, THROTTLE_FAN_FAULT, THROTTLE_POWER_LIMIT, THROTTLE_PROCHOT,
@@ -16,7 +19,7 @@ use hwbox_proto::ingest::{
 };
 use hwbox_proto::report::{
     BlackboxTailSummary, BootContinuity, Confidence, IncidentKind, IncidentReport,
-    KernelCmdlineFlags, SilentResetSummary, SoftwareFaultRecord, Verdict,
+    KernelCmdlineFlags, SilentResetSummary, SoftwareFaultRecord, UserspaceCrashSummary, Verdict,
 };
 use serde::{Deserialize, Serialize};
 
@@ -45,6 +48,8 @@ pub struct RingAnalyzeOptions {
     pub selection: RingBootSelection,
     pub tail_sec: u64,
     pub dump_frames: Option<usize>,
+    pub idle_poll: bool,
+    pub host_cmdline_idle_poll_applied: bool,
 }
 
 impl Default for RingAnalyzeOptions {
@@ -53,8 +58,14 @@ impl Default for RingAnalyzeOptions {
             selection: RingBootSelection::Latest,
             tail_sec: DEFAULT_TAIL_SEC,
             dump_frames: None,
+            idle_poll: false,
+            host_cmdline_idle_poll_applied: false,
         }
     }
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// Summary metadata for a single distinct `boot_id_hash` found in a ring file.
@@ -159,6 +170,10 @@ pub struct RingAnalysisReport {
     pub blackbox_tail_summary: Option<BlackboxTailSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dumped_frames: Option<Vec<DumpedFrameEntry>>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub idle_poll_applied: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub host_cmdline_idle_poll_applied: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -172,6 +187,8 @@ struct ParsedAnalyzeArgs {
     tail_sec: u64,
     tail_sec_set: bool,
     dump_frames: Option<usize>,
+    idle_poll: bool,
+    no_host_cmdline: bool,
     json_output: bool,
     state_dir: Option<PathBuf>,
     config_path: Option<PathBuf>,
@@ -188,6 +205,8 @@ fn parse_analyze_args(args: &[String]) -> Result<Option<ParsedAnalyzeArgs>, Stri
         tail_sec: DEFAULT_TAIL_SEC,
         tail_sec_set: false,
         dump_frames: None,
+        idle_poll: false,
+        no_host_cmdline: false,
         json_output: false,
         state_dir: None,
         config_path: None,
@@ -200,7 +219,8 @@ fn parse_analyze_args(args: &[String]) -> Result<Option<ParsedAnalyzeArgs>, Stri
             println!(
                 "Usage: hwbox analyze [latest|<incident_id>] [--state-dir DIR] [--config PATH] [--json]\n\
                  \x20      hwbox analyze --ring <PATH> [--list-boots | --prev-boot | --boot-hash <HEX>]\n\
-                 \x20                    [--tail-sec <1..300>] [--dump-frames [N]] [--json]"
+                 \x20                    [--tail-sec <1..300>] [--dump-frames [N]]\n\
+                 \x20                    [--idle-poll | --no-host-cmdline] [--json]"
             );
             return Ok(None);
         }
@@ -210,6 +230,10 @@ fn parse_analyze_args(args: &[String]) -> Result<Option<ParsedAnalyzeArgs>, Stri
             parsed.list_boots = true;
         } else if arg == "--prev-boot" {
             parsed.prev_boot = true;
+        } else if arg == "--idle-poll" {
+            parsed.idle_poll = true;
+        } else if arg == "--no-host-cmdline" {
+            parsed.no_host_cmdline = true;
         } else if let Some(val) = arg.strip_prefix("--boot-hash=") {
             parsed.boot_hash = Some(parse_boot_hash_hex(val)?);
         } else if arg == "--boot-hash" {
@@ -282,10 +306,12 @@ fn parse_analyze_args(args: &[String]) -> Result<Option<ParsedAnalyzeArgs>, Stri
             || parsed.prev_boot
             || parsed.boot_hash.is_some()
             || parsed.tail_sec_set
-            || parsed.dump_frames.is_some())
+            || parsed.dump_frames.is_some()
+            || parsed.idle_poll
+            || parsed.no_host_cmdline)
     {
         return Err(
-            "--list-boots, --prev-boot, --boot-hash, --tail-sec, and --dump-frames require --ring <PATH>"
+            "--list-boots, --prev-boot, --boot-hash, --tail-sec, --dump-frames, --idle-poll, and --no-host-cmdline require --ring <PATH>"
                 .to_string(),
         );
     }
@@ -295,6 +321,9 @@ fn parse_analyze_args(args: &[String]) -> Result<Option<ParsedAnalyzeArgs>, Stri
     }
     if parsed.list_boots && (parsed.prev_boot || parsed.boot_hash.is_some()) {
         return Err("--list-boots cannot be combined with --prev-boot or --boot-hash".to_string());
+    }
+    if parsed.idle_poll && parsed.no_host_cmdline {
+        return Err("--idle-poll cannot be combined with --no-host-cmdline".to_string());
     }
 
     Ok(Some(parsed))
@@ -354,6 +383,12 @@ pub fn run(args: &[String]) -> i32 {
             return 1;
         }
         if parsed.list_boots {
+            if let Some(ref cfg_path) = parsed.config_path {
+                if let Err(e) = HwboxConfig::load(Some(cfg_path.as_path())) {
+                    eprintln!("error: failed to load config {}: {e}", cfg_path.display());
+                    return 1;
+                }
+            }
             let list_report = match list_ring_boots(ring) {
                 Ok(r) => r,
                 Err(e) => {
@@ -382,10 +417,26 @@ pub fn run(args: &[String]) -> i32 {
         } else {
             RingBootSelection::Latest
         };
+        let (idle_poll, host_cmdline_idle_poll_applied) = match resolve_ring_idle_poll(
+            ring,
+            parsed.idle_poll,
+            parsed.no_host_cmdline,
+            parsed.config_path.as_deref(),
+            parsed.state_dir.as_deref(),
+            &RealSysfs::from_env(),
+        ) {
+            Ok(pair) => pair,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 1;
+            }
+        };
         let opts = RingAnalyzeOptions {
             selection,
             tail_sec: parsed.tail_sec,
             dump_frames: parsed.dump_frames,
+            idle_poll,
+            host_cmdline_idle_poll_applied,
         };
         let (report, dumped_raw_frames) = match analyze_ring_file_with_frames(ring, &opts) {
             Ok(r) => r,
@@ -442,6 +493,96 @@ pub fn run(args: &[String]) -> i32 {
         print!("{}", render_report(&report));
     }
     0
+}
+
+/// Decode valid `IngestFrameV1` slots (`seq > 0`) from an in-memory ring byte slice, sorted by `seq`.
+pub(crate) fn decode_valid_frames_from_bytes(bytes: &[u8]) -> Vec<IngestFrameV1> {
+    let mut frames = Vec::new();
+    for chunk in bytes.chunks_exact(FRAME_SIZE) {
+        if let Ok(frame) = IngestFrameV1::decode(chunk) {
+            if frame.seq > 0 {
+                frames.push(frame);
+            }
+        }
+    }
+    frames.sort_by_key(|f| f.seq);
+    frames
+}
+
+/// Build a `RingBootsListReport` directly from an already-read ring byte buffer (zero TOCTOU).
+pub(crate) fn list_ring_boots_from_bytes(path: &Path, bytes: &[u8]) -> RingBootsListReport {
+    let all_frames = decode_valid_frames_from_bytes(bytes);
+    let total_valid_frames = all_frames.len();
+    let groups = group_frames_by_boot_newest_first(all_frames);
+    let boots = groups
+        .into_iter()
+        .map(|(hash, frames)| build_ring_boot_info(hash, &frames))
+        .collect();
+
+    RingBootsListReport {
+        ring_path: path.to_string_lossy().to_string(),
+        total_valid_frames,
+        boots,
+    }
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => normalize_lexical(a) == normalize_lexical(b),
+    }
+}
+
+fn resolve_ring_idle_poll(
+    ring: &Path,
+    explicit_idle_poll: bool,
+    no_host_cmdline: bool,
+    config_path: Option<&Path>,
+    state_dir: Option<&Path>,
+    sysfs: &dyn SysfsAccess,
+) -> Result<(bool, bool), String> {
+    if explicit_idle_poll && no_host_cmdline {
+        return Err("--idle-poll cannot be combined with --no-host-cmdline".to_string());
+    }
+    let cfg = match config_path {
+        Some(path) => HwboxConfig::load(Some(path))
+            .map_err(|e| format!("failed to load config {}: {e}", path.display()))?,
+        None => HwboxConfig::load(None).unwrap_or_default(),
+    };
+    if explicit_idle_poll {
+        return Ok((true, false));
+    }
+    if no_host_cmdline {
+        return Ok((false, false));
+    }
+    let effective_state = state_dir.map(Path::to_path_buf).unwrap_or(cfg.state_dir);
+    let default_ring = effective_state.join("blackbox.ring");
+    if paths_refer_to_same_file(ring, &default_ring) && probe_kernel_cmdline(sysfs).idle_poll {
+        Ok((true, true))
+    } else {
+        Ok((false, false))
+    }
 }
 
 /// Read-only scan listing all distinct `boot_id_hash` groups in a ring file, sorted newest-first.
@@ -519,17 +660,26 @@ fn analyze_ring_file_with_frames(
         }
     };
 
-    let class_out = classify_incident(&ClassificationInput {
-        kind: IncidentKind::BootCollect,
-        events: &[],
-        blackbox_frames: &boot_frames,
-        prev_boot_id: None,
-        current_boot_id: "",
-        boot_changed: false,
-    });
+    let class_out = classify_incident_with_journal_tail_and_cmdline(
+        &ClassificationInput {
+            kind: IncidentKind::BootCollect,
+            events: &[],
+            blackbox_frames: &boot_frames,
+            prev_boot_id: None,
+            current_boot_id: "",
+            boot_changed: false,
+        },
+        None,
+        opts.idle_poll,
+    );
 
     let boot_refs: Vec<&IngestFrameV1> = boot_frames.iter().collect();
-    let blackbox_tail_summary = compute_blackbox_tail_summary(&[], &boot_refs, opts.tail_sec);
+    let blackbox_tail_summary = compute_blackbox_tail_summary_with_idle_poll(
+        &[],
+        &boot_refs,
+        opts.tail_sec,
+        opts.idle_poll,
+    );
 
     // Preserve legacy silent_reset_summary for backward compatibility (P1/P4 + P0 fallback).
     let silent_reset_summary = class_out
@@ -579,6 +729,8 @@ fn analyze_ring_file_with_frames(
         tail_sec: Some(opts.tail_sec),
         blackbox_tail_summary,
         dumped_frames,
+        idle_poll_applied: opts.idle_poll,
+        host_cmdline_idle_poll_applied: opts.idle_poll && opts.host_cmdline_idle_poll_applied,
     };
     Ok((report, dumped_raw_frames))
 }
@@ -810,6 +962,14 @@ pub fn render_frame_table(frames: &[IngestFrameV1]) -> String {
 
 /// Render universal `BlackboxTailSummary` for any priority P0-P4 (shared with `triage.rs`).
 pub fn render_blackbox_tail_summary(out: &mut String, summary: &BlackboxTailSummary) {
+    render_blackbox_tail_summary_with_waveform_note(out, summary, None);
+}
+
+fn render_blackbox_tail_summary_with_waveform_note(
+    out: &mut String,
+    summary: &BlackboxTailSummary,
+    waveform_note: Option<&str>,
+) {
     out.push_str(&format!(
         "\n=== PRE-DEATH / BLACKBOX TAIL SUMMARY (last {}s) ===\n",
         summary.window_sec
@@ -856,7 +1016,8 @@ pub fn render_blackbox_tail_summary(out: &mut String, summary: &BlackboxTailSumm
         out.push_str(&format!("{label:<17}{db:+.2} %\n"));
     }
     if let Some(wf) = summary.load_waveform {
-        out.push_str(&format!("Load Waveform:   {}\n", wf.as_str()));
+        let note = waveform_note.unwrap_or("");
+        out.push_str(&format!("Load Waveform:   {}{note}\n", wf.as_str()));
     }
     if !summary.throttle_reported {
         out.push_str("Throttle Flags:  0x00000000 (not reported by provider)\n");
@@ -1045,7 +1206,10 @@ pub fn render_ring_report(report: &RingAnalysisReport) -> String {
     }
 
     if let Some(ref bts) = report.blackbox_tail_summary {
-        render_blackbox_tail_summary(&mut out, bts);
+        let waveform_note = report
+            .host_cmdline_idle_poll_applied
+            .then_some(" (host /proc/cmdline idle=poll applied)");
+        render_blackbox_tail_summary_with_waveform_note(&mut out, bts, waveform_note);
     } else if let Some(ref srs) = report.silent_reset_summary {
         render_silent_reset_summary(&mut out, srs);
     }
@@ -1230,6 +1394,11 @@ pub fn render_report(report: &IncidentReport) -> String {
             out.push_str(&format_software_fault_line(sw));
         }
     }
+    if let Some(ref u) = report.userspace_crashes {
+        if u.total_crashes > 0 {
+            out.push_str(&format_userspace_crashes_line(u));
+        }
+    }
     if let Some(ref hp) = report.history_pattern {
         if hp.examined_incidents > 0 {
             out.push_str(&format!("History Pattern: {}\n", hp.summary));
@@ -1362,6 +1531,30 @@ pub(crate) fn format_software_fault_line(sw: &SoftwareFaultRecord) -> String {
         sw.kind.as_str(),
         meta.join(" "),
         sw.source
+    )
+}
+
+/// Format compact `Userspace Crashes:` line with optional `[SUSPECTED_HW_SDC: <reason>]` tag
+/// (shared with `triage.rs` and `bundle.rs`).
+pub(crate) fn format_userspace_crashes_line(u: &UserspaceCrashSummary) -> String {
+    let bins = u.distinct_binaries.join(", ");
+    let sdc_suffix = if u.suspected_hw_storm {
+        let reason = u
+            .storm_reason
+            .as_deref()
+            .filter(|r| !r.trim().is_empty())
+            .unwrap_or("userspace_crash_storm");
+        format!(" [SUSPECTED_HW_SDC: {reason}]")
+    } else {
+        String::new()
+    };
+    format!(
+        "Userspace Crashes: total={} (segfault={}, sigill={}, sigbus={}, ptr_anomaly={}, bins=[{bins}]){sdc_suffix}\n",
+        u.total_crashes,
+        u.sigsegv_count,
+        u.sigill_count,
+        u.sigbus_count,
+        u.pointer_anomaly_count,
     )
 }
 
@@ -1656,6 +1849,7 @@ mod tests {
                 selection: RingBootSelection::PrevBoot,
                 tail_sec: 30,
                 dump_frames: Some(5),
+                ..RingAnalyzeOptions::default()
             },
         )
         .expect("prev boot");
@@ -1858,6 +2052,7 @@ mod tests {
             history_pattern: None,
             kernel_cmdline_flags: None,
             stale_kdump_ignored: Vec::new(),
+            userspace_crashes: None,
         };
 
         let text = render_report(&report);
@@ -2012,6 +2207,7 @@ mod tests {
             }),
             kernel_cmdline_flags: None,
             stale_kdump_ignored: Vec::new(),
+            userspace_crashes: None,
         };
 
         let text = render_report(&report);
@@ -2216,6 +2412,7 @@ mod tests {
                 ],
             }),
             stale_kdump_ignored: vec!["192.0.2.10-2026-12-01".to_string()],
+            userspace_crashes: None,
         };
 
         let text = render_report(&report);
@@ -2228,5 +2425,336 @@ mod tests {
         ] {
             assert!(text.contains(expected), "missing '{expected}' in:\n{text}");
         }
+    }
+
+    #[test]
+    fn analyze_ring_idle_poll_and_no_host_cmdline_parsing_and_auto_detection() {
+        let dir = temp_dir("idle-poll-detect");
+        let sysroot = dir.join("sysroot");
+        let state_dir = dir.join("state");
+        fs::create_dir_all(sysroot.join("proc")).expect("mkdir proc");
+        fs::create_dir_all(&state_dir).expect("mkdir state");
+        fs::write(
+            sysroot.join("proc/cmdline"),
+            "BOOT_IMAGE=/vmlinuz root=/dev/sda1 idle=poll\n",
+        )
+        .expect("write cmdline");
+
+        let host_ring = state_dir.join("blackbox.ring");
+        let offline_ring = dir.join("offline_copy.ring");
+        fs::write(&host_ring, b"").expect("touch host ring");
+        fs::write(&offline_ring, b"").expect("touch offline ring");
+
+        // Both --idle-poll and --no-host-cmdline require --ring <PATH>, and are mutually exclusive
+        assert!(parse_analyze_args(&["--idle-poll".to_string()]).is_err());
+        assert!(parse_analyze_args(&["--no-host-cmdline".to_string()]).is_err());
+        assert!(parse_analyze_args(&[
+            "--ring".to_string(),
+            host_ring.to_string_lossy().to_string(),
+            "--idle-poll".to_string(),
+            "--no-host-cmdline".to_string(),
+        ])
+        .is_err());
+
+        let parsed_explicit = parse_analyze_args(&[
+            "--ring".to_string(),
+            offline_ring.to_string_lossy().to_string(),
+            "--idle-poll".to_string(),
+        ])
+        .expect("parse ok")
+        .expect("some");
+        assert!(parsed_explicit.idle_poll);
+        assert!(!parsed_explicit.no_host_cmdline);
+
+        let parsed_no_host = parse_analyze_args(&[
+            "--ring".to_string(),
+            host_ring.to_string_lossy().to_string(),
+            "--no-host-cmdline".to_string(),
+        ])
+        .expect("parse ok")
+        .expect("some");
+        assert!(!parsed_no_host.idle_poll);
+        assert!(parsed_no_host.no_host_cmdline);
+
+        let sysfs_idle = RealSysfs::with_root(&sysroot);
+
+        // 1. Default host ring + host /proc/cmdline idle=poll -> auto-applies (true, true)
+        assert_eq!(
+            resolve_ring_idle_poll(
+                &host_ring,
+                false,
+                false,
+                None,
+                Some(&state_dir),
+                &sysfs_idle
+            )
+            .expect("resolve 1"),
+            (true, true)
+        );
+        // 2. Default host ring + --no-host-cmdline -> suppressed (false, false)
+        assert_eq!(
+            resolve_ring_idle_poll(&host_ring, false, true, None, Some(&state_dir), &sysfs_idle)
+                .expect("resolve 2"),
+            (false, false)
+        );
+        // 3. Explicit --idle-poll on offline ring -> (true, false)
+        assert_eq!(
+            resolve_ring_idle_poll(
+                &offline_ring,
+                true,
+                false,
+                None,
+                Some(&state_dir),
+                &sysfs_idle
+            )
+            .expect("resolve 3"),
+            (true, false)
+        );
+        // 4. Offline ring copy WITHOUT --idle-poll -> NEVER inherits host idle=poll (false, false)
+        assert_eq!(
+            resolve_ring_idle_poll(
+                &offline_ring,
+                false,
+                false,
+                None,
+                Some(&state_dir),
+                &sysfs_idle
+            )
+            .expect("resolve 4"),
+            (false, false)
+        );
+        // 5. Default host ring when host /proc/cmdline lacks idle=poll -> (false, false)
+        fs::write(sysroot.join("proc/cmdline"), "BOOT_IMAGE=/vmlinuz ro\n").expect("rewrite");
+        assert_eq!(
+            resolve_ring_idle_poll(
+                &host_ring,
+                false,
+                false,
+                None,
+                Some(&state_dir),
+                &sysfs_idle
+            )
+            .expect("resolve 5"),
+            (false, false)
+        );
+        // 6. Explicit invalid --config with --ring must propagate load error instead of fallback
+        let bad_cfg = dir.join("missing-or-invalid.toml");
+        assert!(resolve_ring_idle_poll(
+            &host_ring,
+            false,
+            false,
+            Some(&bad_cfg),
+            Some(&state_dir),
+            &sysfs_idle
+        )
+        .is_err());
+        fs::write(&bad_cfg, "not valid = [ toml\n").expect("write bad toml");
+        assert!(resolve_ring_idle_poll(
+            &host_ring,
+            false,
+            false,
+            Some(&bad_cfg),
+            Some(&state_dir),
+            &sysfs_idle
+        )
+        .is_err());
+        assert_eq!(
+            run(&[
+                "--ring".to_string(),
+                host_ring.to_string_lossy().to_string(),
+                "--config".to_string(),
+                bad_cfg.to_string_lossy().to_string(),
+            ]),
+            1
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn analyze_ring_idle_poll_degrades_waveform_and_annotates_host_cmdline() {
+        use hwbox_proto::report::LoadWaveform;
+
+        let dir = temp_dir("idle-poll-waveform");
+        let ring_path = dir.join("blackbox.ring");
+        let boot_id = "dddd1111-2222-3333-4444-555555555555";
+        {
+            let mut ring = RingBuffer::open_or_create(&ring_path, FRAME_SIZE * 16).expect("ring");
+            for (seq, mono_s) in [(1u64, 100u64), (2, 102), (3, 104)] {
+                let mut f = IngestFrameV1::new_telemetry(
+                    seq,
+                    boot_id,
+                    mono_s * 1_000_000_000,
+                    (1_796_550_000 + mono_s as i64) * 1_000_000_000,
+                );
+                f.provider_kind = PROVIDER_NATIVE;
+                f.provider_state = PROVIDER_STATE_OK;
+                // No pkg_power_mw, CPU busy pinned near 100% (classic idle=poll artifact)
+                f.set_cpu_busy_bp(Some(9950));
+                f.set_cpu_temp_max_mc(Some(52_000));
+                ring.write_frame(&f).expect("write frame");
+            }
+        }
+
+        // Default (idle_poll=false): SteadyHighLoad, JSON omits both idle_poll flags
+        let rep_default =
+            analyze_ring_file_with_options(&ring_path, &RingAnalyzeOptions::default())
+                .expect("analyze default");
+        assert_eq!(
+            rep_default
+                .blackbox_tail_summary
+                .as_ref()
+                .and_then(|b| b.load_waveform),
+            Some(LoadWaveform::SteadyHighLoad)
+        );
+        assert!(!rep_default.idle_poll_applied);
+        assert!(!rep_default.host_cmdline_idle_poll_applied);
+        let j_default = serde_json::to_value(&rep_default).expect("json default");
+        assert!(j_default.get("idle_poll_applied").is_none());
+        assert!(j_default.get("host_cmdline_idle_poll_applied").is_none());
+        assert!(!render_ring_report(&rep_default).contains("host /proc/cmdline idle=poll applied"));
+
+        // Explicit --idle-poll: degrades to Normal, idle_poll_applied=true, no host cmdline annotation
+        let rep_explicit = analyze_ring_file_with_options(
+            &ring_path,
+            &RingAnalyzeOptions {
+                idle_poll: true,
+                host_cmdline_idle_poll_applied: false,
+                ..RingAnalyzeOptions::default()
+            },
+        )
+        .expect("analyze explicit");
+        assert_eq!(
+            rep_explicit
+                .blackbox_tail_summary
+                .as_ref()
+                .and_then(|b| b.load_waveform),
+            Some(LoadWaveform::Normal)
+        );
+        assert!(rep_explicit.idle_poll_applied);
+        assert!(!rep_explicit.host_cmdline_idle_poll_applied);
+        let j_explicit = serde_json::to_value(&rep_explicit).expect("json explicit");
+        assert_eq!(j_explicit["idle_poll_applied"], true);
+        assert!(j_explicit.get("host_cmdline_idle_poll_applied").is_none());
+        let txt_explicit = render_ring_report(&rep_explicit);
+        assert!(txt_explicit.contains("Load Waveform:   normal\n"));
+        assert!(!txt_explicit.contains("host /proc/cmdline idle=poll applied"));
+
+        // Auto-detected host /proc/cmdline idle=poll: degrades to Normal + annotates Load Waveform line
+        let rep_host = analyze_ring_file_with_options(
+            &ring_path,
+            &RingAnalyzeOptions {
+                idle_poll: true,
+                host_cmdline_idle_poll_applied: true,
+                ..RingAnalyzeOptions::default()
+            },
+        )
+        .expect("analyze host auto");
+        assert_eq!(
+            rep_host
+                .blackbox_tail_summary
+                .as_ref()
+                .and_then(|b| b.load_waveform),
+            Some(LoadWaveform::Normal)
+        );
+        assert!(rep_host.idle_poll_applied);
+        assert!(rep_host.host_cmdline_idle_poll_applied);
+        let j_host = serde_json::to_value(&rep_host).expect("json host");
+        assert_eq!(j_host["idle_poll_applied"], true);
+        assert_eq!(j_host["host_cmdline_idle_poll_applied"], true);
+        let txt_host = render_ring_report(&rep_host);
+        assert!(
+            txt_host.contains("Load Waveform:   normal (host /proc/cmdline idle=poll applied)"),
+            "expected host idle=poll annotation in:\n{txt_host}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_report_renders_v050_userspace_crashes_with_and_without_sdc_tag() {
+        let mut report = IncidentReport {
+            schema_version: REPORT_SCHEMA_VERSION,
+            incident_id: "20261206T090000Z-0000-ee55ff66".to_string(),
+            kind: IncidentKind::BootCollect,
+            created_at_s: 1_796_547_600,
+            boot_id: "ee55ff66".to_string(),
+            prev_boot_id: Some("aa11bb22".to_string()),
+            host: HostSummary {
+                hostname: "node-sim-amd".to_string(),
+                kernel: "6.8.0-sim".to_string(),
+                arch: "x86_64".to_string(),
+                lockdown: "none".to_string(),
+                secure_boot: Some(false),
+            },
+            verdict: Verdict {
+                priority: VerdictPriority::P4,
+                category: RebootCategory::SilentHardReset,
+                confidence: Confidence::Low,
+                summary: "Silent hard reset preceded by userspace crash storm".to_string(),
+                primary_evidence_ids: Vec::new(),
+                secondary_evidence_ids: Vec::new(),
+                conflicts: Vec::new(),
+                recovered_via: None,
+            },
+            bmc_clock: BmcClockInfo::default(),
+            silent_reset_summary: None,
+            blackbox_tail_summary: None,
+            same_boot_force: false,
+            boot_continuity: None,
+            raw_snapshots: Vec::new(),
+            baseline_snapshot: None,
+            correlations: Vec::new(),
+            timeline: Vec::new(),
+            events: Vec::new(),
+            collectors_status: Vec::new(),
+            attribution: None,
+            software_faults: Vec::new(),
+            mca_faults: Vec::new(),
+            oc_posture: None,
+            hardware_health: None,
+            history_pattern: None,
+            kernel_cmdline_flags: None,
+            stale_kdump_ignored: Vec::new(),
+            userspace_crashes: Some(UserspaceCrashSummary {
+                total_crashes: 4,
+                sigsegv_count: 2,
+                sigill_count: 1,
+                sigbus_count: 1,
+                pointer_anomaly_count: 2,
+                distinct_binaries: vec!["worker_a".to_string(), "worker_b".to_string()],
+                suspected_hw_storm: true,
+                storm_reason: Some("multi_binary_crash_storm".to_string()),
+                samples: vec!["worker_a[10]: segfault".to_string()],
+            }),
+        };
+
+        let storm_txt = render_report(&report);
+        assert!(
+            storm_txt.contains(
+                "Userspace Crashes: total=4 (segfault=2, sigill=1, sigbus=1, ptr_anomaly=2, bins=[worker_a, worker_b]) [SUSPECTED_HW_SDC: multi_binary_crash_storm]"
+            ),
+            "missing storm userspace crash line:\n{storm_txt}"
+        );
+
+        report.userspace_crashes = Some(UserspaceCrashSummary {
+            total_crashes: 2,
+            sigsegv_count: 2,
+            sigill_count: 0,
+            sigbus_count: 0,
+            pointer_anomaly_count: 0,
+            distinct_binaries: vec!["app_sim".to_string()],
+            suspected_hw_storm: false,
+            storm_reason: None,
+            samples: Vec::new(),
+        });
+        let single_txt = render_report(&report);
+        assert!(
+            single_txt.contains(
+                "Userspace Crashes: total=2 (segfault=2, sigill=0, sigbus=0, ptr_anomaly=0, bins=[app_sim])"
+            ),
+            "missing non-storm userspace crash line:\n{single_txt}"
+        );
+        assert!(!single_txt.contains("[SUSPECTED_HW_SDC:"));
     }
 }

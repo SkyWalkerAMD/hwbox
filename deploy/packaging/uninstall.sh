@@ -6,6 +6,7 @@ SYSCONFDIR="/etc/hwbox"
 STATEDIR="/var/lib/hwbox"
 RUNDIR="/run/hwbox"
 UNITDIR="/etc/systemd/system"
+PRESETDIR="/usr/lib/systemd/system-preset"
 PURGE=0
 
 usage() {
@@ -61,6 +62,25 @@ if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
 fi
 
 rm -f "${UNITDIR}/hwbox-watch.service" "${UNITDIR}/hwbox-receiver.service" "${UNITDIR}/hwbox-collect.service"
+rm -f \
+    "${UNITDIR}/hwbox-watch.service.d/10-hwbox-hardening.conf" \
+    "${UNITDIR}/hwbox-collect.service.d/10-hwbox-hardening.conf" \
+    "${UNITDIR}/hwbox-receiver.service.d/10-hwbox-hardening.conf"
+rmdir "${UNITDIR}/hwbox-watch.service.d" 2>/dev/null || true
+rmdir "${UNITDIR}/hwbox-collect.service.d" 2>/dev/null || true
+rmdir "${UNITDIR}/hwbox-receiver.service.d" 2>/dev/null || true
+
+SYSTEMD_TPL_DIR="${PREFIX}/share/hwbox/systemd"
+rm -f \
+    "${SYSTEMD_TPL_DIR}/hwbox-watch.hardening.conf" \
+    "${SYSTEMD_TPL_DIR}/hwbox-watch.el7.conf" \
+    "${SYSTEMD_TPL_DIR}/hwbox-collect.hardening.conf" \
+    "${SYSTEMD_TPL_DIR}/hwbox-receiver.hardening.conf" \
+    "${SYSTEMD_TPL_DIR}/hwbox-receiver.el7.conf"
+rmdir "${SYSTEMD_TPL_DIR}" 2>/dev/null || true
+rmdir "${PREFIX}/share/hwbox" 2>/dev/null || true
+rm -f "${PRESETDIR}/85-hwbox.preset"
+
 rm -f "${PREFIX}/bin/hwbox"
 
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then

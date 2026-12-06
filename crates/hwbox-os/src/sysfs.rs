@@ -208,6 +208,10 @@ impl SysfsAccess for RealSysfs {
         let target = fs::read_link(&full_path).map_err(|e| map_io_error(rel_path, e))?;
         Ok(target.to_string_lossy().into_owned())
     }
+
+    fn is_custom_root(&self) -> bool {
+        self.custom_root
+    }
 }
 
 /// Check whether the ACPI HEST table (`/sys/firmware/acpi/tables/HEST`) is exposed.

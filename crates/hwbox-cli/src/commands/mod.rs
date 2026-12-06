@@ -68,11 +68,12 @@ COMMANDS:
     triage   [--refresh|--force] [--incident ID] [--frames [N]] [--json] [--bundle [PATH]] [--state-dir DIR]
              One-click post-crash diagnostics (verdict, continuity, hardware reset, blackbox, folded logs, doctor)
     analyze  [latest|<incident_id>] [--ring <PATH>] [--list-boots] [--prev-boot] [--boot-hash HEX]
-             [--tail-sec N] [--dump-frames [N]] [--json] [--state-dir DIR]
+             [--tail-sec N] [--dump-frames [N]] [--idle-poll|--no-host-cmdline] [--json] [--state-dir DIR]
              Display verdict, correlations, timeline, or offline blackbox ring forensics
     events   [--subsystem NAME] [--severity LEVEL] [--limit N] [--state-dir DIR]
              Filter hardware fault events across stored incidents
-    bundle   [latest|<incident_id>] [-o <out.tar.gz>] [--redact|--raw-id] [--no-collect] [--state-dir DIR]
+    bundle   [latest|<incident_id>|--incident ID|--last <1..10>|--live] [--full-ring]
+             [-o <out.tar.gz>] [--redact|--raw-id] [--no-collect] [--state-dir DIR]
              Create self-contained deterministic support archive (zero-PSK guarantee)
     receiver [--bind <ip:port>] [--data-dir <dir>] [--psk-file <path>] [--require-auth]
              [--ring-size-mib <N>] [--max-hosts <N>] [--rate-limit-pps <N>] [--max-packets <N>]

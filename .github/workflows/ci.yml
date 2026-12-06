@@ -73,6 +73,7 @@ jobs:
             deploy/packaging/uninstall.sh \
             deploy/packaging/debian/postinst \
             deploy/packaging/debian/prerm \
+            deploy/packaging/debian/postrm \
             tests/distro_smoke.sh
 
   musl-and-packages:
@@ -171,6 +172,8 @@ jobs:
           mkdir -p "${DEB_STAGE}/DEBIAN"
           mkdir -p "${DEB_STAGE}/usr/bin"
           mkdir -p "${DEB_STAGE}/lib/systemd/system"
+          mkdir -p "${DEB_STAGE}/usr/share/hwbox/systemd"
+          mkdir -p "${DEB_STAGE}/usr/lib/systemd/system-preset"
           install -d -m 0755 "${DEB_STAGE}/etc/hwbox"
           install -d -m 0755 "${DEB_STAGE}/etc/hwbox/providers.d"
           mkdir -p "${DEB_STAGE}/usr/share/doc/hwbox"
@@ -180,12 +183,28 @@ jobs:
           install -m 0644 deploy/hwbox-collect.service "${DEB_STAGE}/lib/systemd/system/hwbox-collect.service"
           install -m 0644 deploy/hwbox-watch.service "${DEB_STAGE}/lib/systemd/system/hwbox-watch.service"
           install -m 0644 deploy/hwbox-receiver.service "${DEB_STAGE}/lib/systemd/system/hwbox-receiver.service"
+          install -m 0644 deploy/systemd/hwbox-watch.hardening.conf \
+            "${DEB_STAGE}/usr/share/hwbox/systemd/hwbox-watch.hardening.conf"
+          install -m 0644 deploy/systemd/hwbox-watch.el7.conf \
+            "${DEB_STAGE}/usr/share/hwbox/systemd/hwbox-watch.el7.conf"
+          install -m 0644 deploy/systemd/hwbox-collect.hardening.conf \
+            "${DEB_STAGE}/usr/share/hwbox/systemd/hwbox-collect.hardening.conf"
+          install -m 0644 deploy/systemd/hwbox-receiver.hardening.conf \
+            "${DEB_STAGE}/usr/share/hwbox/systemd/hwbox-receiver.hardening.conf"
+          install -m 0644 deploy/systemd/hwbox-receiver.el7.conf \
+            "${DEB_STAGE}/usr/share/hwbox/systemd/hwbox-receiver.el7.conf"
+          install -m 0644 deploy/systemd/85-hwbox.preset \
+            "${DEB_STAGE}/usr/lib/systemd/system-preset/85-hwbox.preset"
           install -m 0644 deploy/hwbox.toml.example "${DEB_STAGE}/etc/hwbox/hwbox.toml.example"
           install -m 0644 deploy/providers.d.example/90-custom-json.toml.example \
             "${DEB_STAGE}/etc/hwbox/providers.d/90-custom-json.toml.example"
-          install -m 0644 LICENSE README.md README.zh-CN.md CHANGELOG.md "${DEB_STAGE}/usr/share/doc/hwbox/"
+          install -m 0644 LICENSE README.md README.zh-CN.md CHANGELOG.md docs/*.md "${DEB_STAGE}/usr/share/doc/hwbox/"
           install -m 0755 deploy/packaging/debian/postinst "${DEB_STAGE}/DEBIAN/postinst"
           install -m 0755 deploy/packaging/debian/prerm "${DEB_STAGE}/DEBIAN/prerm"
+          install -m 0755 deploy/packaging/debian/postrm "${DEB_STAGE}/DEBIAN/postrm"
+          printf '/etc/hwbox/hwbox.toml.example\n/etc/hwbox/providers.d/90-custom-json.toml.example\n' \
+            > "${DEB_STAGE}/DEBIAN/conffiles"
+          chmod 0644 "${DEB_STAGE}/DEBIAN/conffiles"
           cat > "${DEB_STAGE}/DEBIAN/control" <<EOF
           Package: hwbox
           Version: ${VERSION}-1

@@ -500,6 +500,7 @@ impl WatchSession {
                 history_pattern: None,
                 kernel_cmdline_flags: None,
                 stale_kdump_ignored: Vec::new(),
+                userspace_crashes: None,
             };
 
             if let Err(e) = self.store.save_incident(&report, &[]) {

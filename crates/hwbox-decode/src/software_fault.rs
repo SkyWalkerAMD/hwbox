@@ -5,14 +5,14 @@
 //! including 2-tier `culprit_module` extraction (never falling back to `Modules linked in:`)
 //! and core-kernel pointer SDC corruption heuristics.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use hwbox_proto::api::sanitize_control_chars;
 use hwbox_proto::fault::{
     FaultEvent, Severity, Subsystem, CODE_KERNEL_SOFTWARE_FAULT, CODE_OS_OOM_KILLER,
     CODE_OS_SYSRQ_RESET,
 };
-use hwbox_proto::report::{SoftwareFaultKind, SoftwareFaultRecord};
+use hwbox_proto::report::{SoftwareFaultKind, SoftwareFaultRecord, UserspaceCrashSummary};
 use serde_json::json;
 
 type SoftwareFaultDedupKey = (
@@ -50,6 +50,28 @@ pub const SDC_REASON_UPPER32_ZEROED: &str = "upper_32bit_zeroed_stack_ptr";
 
 /// SDC corruption reason for single-bit flipped kernel pointers.
 pub const SDC_REASON_SINGLE_BIT_FLIP: &str = "single_bit_flip_kernel_ptr";
+
+/// SDC corruption reason for core-kernel general protection fault with non-canonical pointer/GPR.
+pub const SDC_REASON_NON_CANONICAL_GPF: &str = "non_canonical_gpf_core_kernel";
+
+/// SDC corruption reason for isolated core-kernel `invalid opcode: 0000` (excluding `BUG()`/`WARN_ON()`).
+pub const SDC_REASON_INVALID_OPCODE: &str = "invalid_opcode_core_kernel";
+
+/// Maximum number of distinct userspace binary names tracked in [`UserspaceCrashSummary`].
+const MAX_USERSPACE_BINARIES: usize = 16;
+
+/// Maximum number of sanitized userspace crash sample lines retained in [`UserspaceCrashSummary`].
+const MAX_USERSPACE_SAMPLES: usize = 8;
+
+/// Line window (`±10` lines) scanned around kernel `invalid opcode: 0000` for intentional
+/// `BUG()` / `WARN_ON()` `UD2` software assertion markers.
+const INVALID_OPCODE_ASSERTION_WINDOW: usize = 10;
+
+/// General-purpose x86_64 register labels inspected for non-canonical GPF SDC detection.
+const GPR_NAMES: [&str; 17] = [
+    "RAX", "RBX", "RCX", "RDX", "RSI", "RDI", "RBP", "R08", "R09", "R8", "R9", "R10", "R11", "R12",
+    "R13", "R14", "R15",
+];
 
 /// Truncate `s` to at most `max_bytes` UTF-8 bytes without splitting a multi-byte char.
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
@@ -548,6 +570,123 @@ fn extract_task_ti_from_line(line: &str) -> Option<u64> {
     None
 }
 
+fn is_non_canonical_addr(v: u64) -> bool {
+    v > KERNEL_CANONICAL_LOW_END && v < KERNEL_CANONICAL_HIGH_START
+}
+
+/// Known Linux kernel software poison ranges (`LIST_POISON1/2` modern & EL7 + struct-offset
+/// windows, `POISON_FREE`, `POISON_INUSE`, and `0xcc` debug fill) that intentionally occupy
+/// non-canonical space to trap software UAF/list bugs, not hardware SDC.
+fn is_kernel_poison_addr(v: u64) -> bool {
+    matches!(
+        v,
+        0xdead_0000_0000_0000..=0xdead_0000_0030_ffff
+            | 0x6b6b_6b6b_6b6b_6b00..=0x6b6b_6b6b_6b6b_6bff
+            | 0x5a5a_5a5a_5a5a_5a00..=0x5a5a_5a5a_5a5a_5aff
+            | 0xcccc_cccc_cccc_cc00..=0xcccc_cccc_cccc_ccff
+    )
+}
+
+/// Plausible single/double-bit-flipped canonical high-16-bit pointer shape (`0x0000` or `0xffff`
+/// with at most 2 flipped bits), rejecting arbitrary 64-bit hashes/bitmasks such as
+/// `GOLDEN_RATIO_64` (`0x9e3779b97f4a7c15`) in legacy GPFs without a kernel-reported fault addr.
+fn is_plausible_corrupted_ptr_high16(v: u64) -> bool {
+    let hi16 = (v >> 48) & 0xffff;
+    hi16.count_ones() <= 2 || ((!hi16) & 0xffff).count_ones() <= 2
+}
+
+fn is_upper32_zeroed_kernel_stack_ptr(val: u64, rsp: Option<u64>, task_ti: Option<u64>) -> bool {
+    let Some(rsp) = rsp else {
+        return false;
+    };
+    if rsp < KERNEL_CANONICAL_HIGH_START || val < NULL_DEREF_GUARD_MIN || (val >> 32) != 0 {
+        return false;
+    }
+    let val_lo = (val & 0xFFFF_FFFF) as i64;
+    let rsp_lo = (rsp & 0xFFFF_FFFF) as i64;
+    let near_rsp = (val_lo - rsp_lo).abs() <= STACK_PROXIMITY_BYTES;
+    let near_task_ti = task_ti.is_some_and(|ti| {
+        ti >= KERNEL_CANONICAL_HIGH_START && {
+            let ti_lo = ti & 0xFFFF_FFFF;
+            let val_lo_u64 = val & 0xFFFF_FFFF;
+            val_lo_u64 >= ti_lo && val_lo_u64 <= ti_lo.saturating_add(STACK_PROXIMITY_BYTES as u64)
+        }
+    });
+    near_rsp || near_task_ti
+}
+
+fn extract_gprs_from_line(line: &str, out: &mut Vec<u64>) {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if let Some((reg_part, rest)) = tok.split_once(':') {
+            let reg_clean = reg_part.trim_start_matches(['[', '(']);
+            if GPR_NAMES.iter().any(|&g| reg_clean.eq_ignore_ascii_case(g)) {
+                if !rest.is_empty() {
+                    if let Some(v) = parse_hex_u64(rest) {
+                        out.push(v);
+                    }
+                } else if let Some(&next_tok) = tokens.get(i + 1) {
+                    if let Some(v) = parse_hex_u64(next_tok) {
+                        out.push(v);
+                        i += 1;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn extract_trigger_gpf_addr(line: &str) -> Option<u64> {
+    let lower = line.to_ascii_lowercase();
+    let needle = "probably for non-canonical address ";
+    let pos = lower.find(needle)?;
+    let after = line.get(pos + needle.len()..)?;
+    let tok = after.split_whitespace().next()?;
+    let trimmed = tok.trim_end_matches(':');
+    parse_hex_u64(trimmed)
+}
+
+fn is_userspace_trap_line(lower: &str) -> bool {
+    lower.contains("traps:")
+        || (lower.contains("general protection fault") && lower.contains(" ip:"))
+        || lower.contains("trap invalid opcode")
+        || lower.contains("trap bus error")
+}
+
+fn is_kernel_gpf_line(lower: &str) -> bool {
+    if is_userspace_trap_line(lower) {
+        return false;
+    }
+    lower.contains("general protection fault:")
+        || lower.contains("general protection fault, probably for non-canonical address")
+}
+
+fn is_kernel_invalid_opcode_line(lower: &str) -> bool {
+    if is_userspace_trap_line(lower) {
+        return false;
+    }
+    lower.contains("invalid opcode: 0000")
+}
+
+fn has_bug_or_warn_assertion_context(clean_lines: &[String], idx: usize) -> bool {
+    if clean_lines.is_empty() {
+        return false;
+    }
+    let start = idx.saturating_sub(INVALID_OPCODE_ASSERTION_WINDOW);
+    let end = (idx + INVALID_OPCODE_ASSERTION_WINDOW).min(clean_lines.len() - 1);
+    clean_lines[start..=end].iter().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains("kernel bug at ")
+            || lower.contains("bug: ")
+            || lower.contains("warning: cpu:")
+            || lower.contains("warning: at ")
+            || lower.contains("------------[ cut here ]------------")
+    })
+}
+
 /// Evaluate core-kernel pointer Silent Data Corruption (SDC) heuristics for pure core-kernel
 /// `KernelOopsBug` records (`culprit_module.is_none()`).
 ///
@@ -571,21 +710,8 @@ fn evaluate_core_pointer_sdc(
     }
 
     // Pattern 1: Upper-32-bit zeroing of a canonical kernel stack pointer.
-    if (cr2 >> 32) == 0 {
-        let cr2_lo = (cr2 & 0xFFFF_FFFF) as i64;
-        let rsp_lo = (rsp & 0xFFFF_FFFF) as i64;
-        let near_rsp = (cr2_lo - rsp_lo).abs() <= STACK_PROXIMITY_BYTES;
-        let near_task_ti = task_ti.is_some_and(|ti| {
-            ti >= KERNEL_CANONICAL_HIGH_START && {
-                let ti_lo = ti & 0xFFFF_FFFF;
-                let cr2_lo_u64 = cr2 & 0xFFFF_FFFF;
-                cr2_lo_u64 >= ti_lo
-                    && cr2_lo_u64 <= ti_lo.saturating_add(STACK_PROXIMITY_BYTES as u64)
-            }
-        });
-        if near_rsp || near_task_ti {
-            return Some(SDC_REASON_UPPER32_ZEROED);
-        }
+    if is_upper32_zeroed_kernel_stack_ptr(cr2, Some(rsp), task_ti) {
+        return Some(SDC_REASON_UPPER32_ZEROED);
     }
 
     // Pattern 2: Single-bit flip relative to kernel stack pointer or non-canonical high bits.
@@ -593,8 +719,7 @@ fn evaluate_core_pointer_sdc(
     if cr2 != rsp && xor_ones == 1 {
         return Some(SDC_REASON_SINGLE_BIT_FLIP);
     }
-    let is_non_canonical = cr2 > KERNEL_CANONICAL_LOW_END && cr2 < KERNEL_CANONICAL_HIGH_START;
-    if is_non_canonical {
+    if is_non_canonical_addr(cr2) {
         let high16_single_flip = ((cr2 >> 48) ^ 0xffff).count_ones() == 1;
         let low48_diff = (((cr2 & 0x0000_ffff_ffff_ffff) as i128)
             - ((rsp & 0x0000_ffff_ffff_ffff) as i128))
@@ -605,6 +730,44 @@ fn evaluate_core_pointer_sdc(
         }
     }
 
+    None
+}
+
+fn evaluate_kernel_gpf_sdc(
+    cr2: Option<u64>,
+    rsp: Option<u64>,
+    task_ti: Option<u64>,
+    gprs: &[u64],
+    trigger_gpf_addr: Option<u64>,
+) -> Option<&'static str> {
+    if let Some(addr) = trigger_gpf_addr {
+        // Linux 5.6+ explicitly reports the exact faulting non-canonical address on the trigger
+        // line; decide strictly on `addr` and never fall through to scan unrelated GPRs.
+        return if is_non_canonical_addr(addr) && !is_kernel_poison_addr(addr) {
+            Some(SDC_REASON_NON_CANONICAL_GPF)
+        } else {
+            None
+        };
+    }
+
+    let is_legacy_gpf_sdc_ptr = |v: u64| {
+        is_non_canonical_addr(v)
+            && !is_kernel_poison_addr(v)
+            && is_plausible_corrupted_ptr_high16(v)
+    };
+    let has_non_canon =
+        cr2.is_some_and(is_legacy_gpf_sdc_ptr) || gprs.iter().copied().any(is_legacy_gpf_sdc_ptr);
+    if has_non_canon {
+        return Some(SDC_REASON_NON_CANONICAL_GPF);
+    }
+    let has_upper32_zeroed = cr2
+        .is_some_and(|v| is_upper32_zeroed_kernel_stack_ptr(v, rsp, task_ti))
+        || gprs
+            .iter()
+            .any(|&v| is_upper32_zeroed_kernel_stack_ptr(v, rsp, task_ti));
+    if has_upper32_zeroed {
+        return Some(SDC_REASON_NON_CANONICAL_GPF);
+    }
     None
 }
 
@@ -638,7 +801,8 @@ fn detect_fault_kind(lines: &[String], idx: usize) -> Option<SoftwareFaultKind> 
     }
     if lower.contains("bug: unable to handle")
         || lower.contains("bug: kernel null pointer dereference")
-        || lower.contains("general protection fault:")
+        || is_kernel_gpf_line(&lower)
+        || is_kernel_invalid_opcode_line(&lower)
         || lower.contains("kernel bug at ")
         || lower.contains("kernel panic - not syncing:")
     {
@@ -682,6 +846,17 @@ pub fn parse_software_faults(source: &str, text: &str) -> Vec<SoftwareFaultRecor
         let trigger_lower = line.to_ascii_lowercase();
         let trigger_is_oops_not_panic = kind == SoftwareFaultKind::KernelOopsBug
             && !trigger_lower.contains("kernel panic - not syncing:");
+        let trigger_is_kernel_bug =
+            kind == SoftwareFaultKind::KernelOopsBug && trigger_lower.contains("kernel bug at ");
+        let trigger_is_kernel_gpf =
+            kind == SoftwareFaultKind::KernelOopsBug && is_kernel_gpf_line(&trigger_lower);
+        let trigger_is_invalid_opcode = kind == SoftwareFaultKind::KernelOopsBug
+            && is_kernel_invalid_opcode_line(&trigger_lower);
+        let trigger_gpf_addr = if trigger_is_kernel_gpf {
+            extract_trigger_gpf_addr(line)
+        } else {
+            None
+        };
 
         let mut cpu_id = extract_cpu_id(line);
         let mut task_comm = match kind {
@@ -709,6 +884,8 @@ pub fn parse_software_faults(source: &str, text: &str) -> Vec<SoftwareFaultRecor
         let mut cr2: Option<u64> = extract_trigger_cr2(line);
         let mut rsp: Option<u64> = None;
         let mut task_ti: Option<u64> = None;
+        let mut gprs: Vec<u64> = Vec::new();
+        let mut bug_invalid_opcode_skipped = false;
 
         if kind.is_fatal_software_fault() {
             let lookahead_end = (idx + 1 + LOOKAHEAD_LINES).min(clean_lines.len());
@@ -716,6 +893,19 @@ pub fn parse_software_faults(source: &str, text: &str) -> Vec<SoftwareFaultRecor
                 let next_line = &clean_lines[j];
                 let next_lower = next_line.to_ascii_lowercase();
                 if let Some(next_kind) = detect_fault_kind(&clean_lines, j) {
+                    let is_bug_invalid_opcode = trigger_is_kernel_bug
+                        && !bug_invalid_opcode_skipped
+                        && j <= idx + 5
+                        && next_kind == SoftwareFaultKind::KernelOopsBug
+                        && is_kernel_invalid_opcode_line(&next_lower);
+                    if is_bug_invalid_opcode {
+                        // A `kernel BUG at ...` immediately emits `invalid opcode: 0000` (UD2)
+                        // as part of the same Oops dump. Skip it from spawning a duplicate record
+                        // and keep scanning the remainder of this dump for RIP/Call Trace/panic.
+                        skipped_indices[j] = true;
+                        bug_invalid_opcode_skipped = true;
+                        continue;
+                    }
                     let is_same_panic_tail = trigger_is_oops_not_panic
                         && next_kind == SoftwareFaultKind::KernelOopsBug
                         && next_lower.contains("kernel panic - not syncing:");
@@ -755,6 +945,9 @@ pub fn parse_software_faults(source: &str, text: &str) -> Vec<SoftwareFaultRecor
                 if task_ti.is_none() {
                     task_ti = extract_task_ti_from_line(next_line);
                 }
+                if trigger_is_kernel_gpf {
+                    extract_gprs_from_line(next_line, &mut gprs);
+                }
                 if next_lower.contains("cpu:") && next_lower.contains("pid:") {
                     if cpu_id.is_none() {
                         cpu_id = extract_cpu_id(next_line);
@@ -772,8 +965,37 @@ pub fn parse_software_faults(source: &str, text: &str) -> Vec<SoftwareFaultRecor
         let culprit_module = rip_module.or(ip_module).or(call_trace_module);
 
         let hw_corruption_reason =
-            evaluate_core_pointer_sdc(kind, culprit_module.as_deref(), cr2, rsp, task_ti)
-                .map(str::to_string);
+            if kind == SoftwareFaultKind::KernelOopsBug && culprit_module.is_none() {
+                if trigger_is_kernel_gpf {
+                    if trigger_gpf_addr.is_some() {
+                        evaluate_kernel_gpf_sdc(cr2, rsp, task_ti, &gprs, trigger_gpf_addr)
+                            .map(str::to_string)
+                    } else {
+                        evaluate_kernel_gpf_sdc(cr2, rsp, task_ti, &gprs, None)
+                            .or_else(|| {
+                                evaluate_core_pointer_sdc(
+                                    kind,
+                                    culprit_module.as_deref(),
+                                    cr2,
+                                    rsp,
+                                    task_ti,
+                                )
+                            })
+                            .map(str::to_string)
+                    }
+                } else if trigger_is_invalid_opcode {
+                    if has_bug_or_warn_assertion_context(&clean_lines, idx) {
+                        None
+                    } else {
+                        Some(SDC_REASON_INVALID_OPCODE.to_string())
+                    }
+                } else {
+                    evaluate_core_pointer_sdc(kind, culprit_module.as_deref(), cr2, rsp, task_ti)
+                        .map(str::to_string)
+                }
+            } else {
+                None
+            };
         let suspected_hw_corruption = hw_corruption_reason.is_some();
         let cr2_hex = cr2.map(|v| format!("0x{v:016x}"));
         let rsp_hex = rsp.map(|v| format!("0x{v:016x}"));
@@ -906,6 +1128,523 @@ pub fn software_faults_to_events(records: &[SoftwareFaultRecord]) -> Vec<FaultEv
     }
 
     events
+}
+
+// =============================================================================
+// Userspace Crash Storm Parser (v0.5.0)
+// =============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UserspaceCrashSignal {
+    Sigsegv,
+    Sigill,
+    Sigbus,
+}
+
+#[derive(Debug)]
+struct ParsedUserspaceCrash {
+    signal: UserspaceCrashSignal,
+    binary: Option<String>,
+    pointer_anomaly: bool,
+}
+
+/// Strip Linux `/dev/kmsg` record header `<prio>,<seq>,<usec>,<flags>[,<extra>];` if present.
+fn strip_dev_kmsg_header(s: &str) -> &str {
+    let Some((hdr, msg)) = s.split_once(';') else {
+        return s;
+    };
+    let mut parts = hdr.split(',');
+    let (Some(prio), Some(seq), Some(usec), Some(flags)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return s;
+    };
+    let nums_ok = [prio, seq, usec]
+        .iter()
+        .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    let flags_ok = !flags.is_empty()
+        && flags
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'+' | b'_' | b'='));
+    if nums_ok && flags_ok {
+        msg.trim_start()
+    } else {
+        s
+    }
+}
+
+fn strip_kmsg_prio_prefix(s: &str) -> &str {
+    if let Some(rest) = s.strip_prefix('<') {
+        if let Some(close) = rest.find('>') {
+            let digits = &rest[..close];
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                return rest[close + 1..].trim_start();
+            }
+        }
+    }
+    s
+}
+
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &[u8]) -> Option<&'a str> {
+    let head = s.as_bytes().get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn split_first_token(s: &str) -> Option<(&str, &str)> {
+    let trimmed = s.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.find(char::is_whitespace) {
+        Some(idx) => Some((&trimmed[..idx], trimmed[idx..].trim_start())),
+        None => Some((trimmed, "")),
+    }
+}
+
+fn is_syslog_month(tok: &str) -> bool {
+    matches!(
+        tok,
+        "Jan"
+            | "Feb"
+            | "Mar"
+            | "Apr"
+            | "May"
+            | "Jun"
+            | "Jul"
+            | "Aug"
+            | "Sep"
+            | "Oct"
+            | "Nov"
+            | "Dec"
+    )
+}
+
+fn is_hhmmss_prefix(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    b.len() >= 8
+        && b[2] == b':'
+        && b[5] == b':'
+        && b[0].is_ascii_digit()
+        && b[1].is_ascii_digit()
+        && b[3].is_ascii_digit()
+        && b[4].is_ascii_digit()
+        && b[6].is_ascii_digit()
+        && b[7].is_ascii_digit()
+}
+
+fn is_short_unix_ts(tok: &str) -> bool {
+    if let Some((sec, usec)) = tok.split_once('.') {
+        !sec.is_empty()
+            && sec.len() >= 9
+            && sec.bytes().all(|b| b.is_ascii_digit())
+            && !usec.is_empty()
+            && usec.bytes().all(|b| b.is_ascii_digit())
+    } else {
+        tok.len() >= 9 && tok.bytes().all(|b| b.is_ascii_digit())
+    }
+}
+
+fn is_iso8601_date_prefix(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    b.len() >= 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
+}
+
+fn is_dmesg_ctime_bracket(inner: &str) -> bool {
+    let parts: Vec<&str> = inner.split_whitespace().collect();
+    parts.len() == 5
+        && is_syslog_month(parts[1])
+        && !parts[2].is_empty()
+        && parts[2].bytes().all(|b| b.is_ascii_digit())
+        && parts[3].len() == 8
+        && is_hhmmss_prefix(parts[3])
+        && parts[4].len() == 4
+        && parts[4].bytes().all(|b| b.is_ascii_digit())
+}
+
+fn strip_host_kernel_prefix(s: &str) -> Option<&str> {
+    let trimmed = s.trim_start();
+    if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, b"kernel:") {
+        return Some(rest.trim_start());
+    }
+    let (_, after_host) = split_first_token(trimmed)?;
+    let rest = strip_ascii_prefix_ignore_case(after_host, b"kernel:")?;
+    Some(rest.trim_start())
+}
+
+fn strip_leading_journal_header(s: &str) -> &str {
+    let trimmed = s.trim_start();
+
+    // 1. Syslog: `Mon DD HH:MM:SS <host> kernel:` (handles `Dec  6` double spaces).
+    if let Some((mon, rest1)) = split_first_token(trimmed) {
+        if is_syslog_month(mon) {
+            if let Some((day, rest2)) = split_first_token(rest1) {
+                if !day.is_empty() && day.len() <= 2 && day.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Some((hms, rest3)) = split_first_token(rest2) {
+                        if hms.len() == 8 && is_hhmmss_prefix(hms) {
+                            if let Some(payload) = strip_host_kernel_prefix(rest3) {
+                                return payload;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. `journalctl -o short-unix`: `<sec>.<usec> <host> kernel:`.
+    if let Some((ts, rest1)) = split_first_token(trimmed) {
+        if is_short_unix_ts(ts) {
+            if let Some(payload) = strip_host_kernel_prefix(rest1) {
+                return payload;
+            }
+        }
+    }
+
+    // 3. ISO-8601: `YYYY-MM-DDTHH:MM:SS... <host> kernel:` or `YYYY-MM-DD HH:MM:SS... <host> kernel:`.
+    if let Some((tok1, rest1)) = split_first_token(trimmed) {
+        if is_iso8601_date_prefix(tok1) {
+            if tok1.len() > 10 {
+                if let Some(payload) = strip_host_kernel_prefix(rest1) {
+                    return payload;
+                }
+            } else if let Some((tok2, rest2)) = split_first_token(rest1) {
+                if is_hhmmss_prefix(tok2) {
+                    if let Some(payload) = strip_host_kernel_prefix(rest2) {
+                        return payload;
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Bare leading `kernel:`.
+    if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, b"kernel:") {
+        return rest.trim_start();
+    }
+
+    trimmed
+}
+
+fn strip_leading_kernel_brackets(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim_start();
+        let Some(rest) = trimmed.strip_prefix('[') else {
+            return trimmed;
+        };
+        let Some(close) = rest.find(']') else {
+            return trimmed;
+        };
+        let inner = &rest[..close];
+        if is_timestamp_like(inner) || is_printk_caller_id(inner) || is_dmesg_ctime_bracket(inner) {
+            s = &rest[close + 1..];
+            continue;
+        }
+        return trimmed;
+    }
+}
+
+/// Normalize a userspace crash line into a cross-source deduplication payload by stripping
+/// source-specific transport prefixes (`/dev/kmsg`, `<prio>`, syslog/`short-unix`/ISO-8601
+/// `<host> kernel:`, and leading `[ secs]` / printk caller brackets).
+fn normalize_userspace_crash_dedup_key(trimmed: &str) -> String {
+    let mut s = trimmed;
+    s = strip_dev_kmsg_header(s);
+    s = strip_kmsg_prio_prefix(s);
+    s = strip_leading_journal_header(s);
+    s = strip_kmsg_prio_prefix(s);
+    s = strip_leading_kernel_brackets(s);
+    s.trim().to_string()
+}
+
+/// Extract `<comm>` from `<comm>[<pid>]` immediately preceding a crash trigger
+/// (`segfault`, `trap invalid opcode`, `unhandled signal`, `trap bus error`).
+/// Rejects empty names and `"kernel"`.
+fn extract_comm_pid_before(prefix: &str) -> Option<String> {
+    let stripped_kmsg = strip_dev_kmsg_header(prefix.trim_start());
+    let p = stripped_kmsg.trim_end_matches(|c: char| c.is_whitespace() || c == ':');
+    if !p.ends_with(']') {
+        return None;
+    }
+    let open = p.rfind('[')?;
+    let pid_str = &p[open + 1..p.len() - 1];
+    if pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let before = p[..open].trim_end();
+    if before.is_empty() {
+        return None;
+    }
+
+    let boundary = match (before.rfind(']'), before.rfind(": ")) {
+        (Some(a), Some(b)) => Some((a + 1).max(b + 2)),
+        (Some(a), None) => Some(a + 1),
+        (None, Some(b)) => Some(b + 2),
+        (None, None) => None,
+    };
+
+    let raw_comm = match boundary {
+        Some(pos) => before[pos..].trim(),
+        None => before.split_whitespace().last().unwrap_or(""),
+    };
+    let comm = strip_kmsg_prio_prefix(raw_comm).trim();
+    if comm.is_empty() || comm.eq_ignore_ascii_case("kernel") {
+        None
+    } else {
+        Some(sanitize_control_chars(comm))
+    }
+}
+
+/// Fallback binary extraction after ` in ` (strips `[...]` offset and path prefix).
+fn extract_binary_after_in(after_trigger: &str) -> Option<String> {
+    let lower = after_trigger.to_ascii_lowercase();
+    let pos = lower.find(" in ")?;
+    let rest = after_trigger.get(pos + 4..)?.trim_start();
+    if rest.is_empty() {
+        return None;
+    }
+    let tok = rest.split_whitespace().next()?;
+    let without_bracket = tok.split('[').next().unwrap_or(tok);
+    let trimmed = without_bracket.trim_end_matches(&[',', ';', ':'][..]);
+    let basename = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    let basename = basename.rsplit('\\').next().unwrap_or(basename).trim();
+    if basename.is_empty() || basename.eq_ignore_ascii_case("kernel") {
+        None
+    } else {
+        Some(sanitize_control_chars(basename))
+    }
+}
+
+/// Extract a named hex value formatted as `<name> <hex>` or `<name>:<hex>`.
+fn extract_named_hex(text: &str, name: &str) -> Option<u64> {
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    for (idx, &tok) in tokens.iter().enumerate() {
+        if tok.eq_ignore_ascii_case(name) {
+            if let Some(&next) = tokens.get(idx + 1) {
+                if let Some(v) = parse_hex_u64(next) {
+                    return Some(v);
+                }
+            }
+        } else if let Some((label, rest)) = tok.split_once(':') {
+            if label.eq_ignore_ascii_case(name) {
+                if !rest.is_empty() {
+                    if let Some(v) = parse_hex_u64(rest) {
+                        return Some(v);
+                    }
+                } else if let Some(&next) = tokens.get(idx + 1) {
+                    if let Some(v) = parse_hex_u64(next) {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Find `phrase` in lowercased line with trailing alphanumeric boundary check when `phrase`
+/// ends with a digit (so `unhandled signal 4` does not match `unhandled signal 40`).
+fn find_signal_phrase(lower: &str, phrase: &str) -> Option<usize> {
+    let ends_with_digit = phrase.as_bytes().last().is_some_and(u8::is_ascii_digit);
+    let mut offset = 0;
+    while let Some(rel) = lower[offset..].find(phrase) {
+        let pos = offset + rel;
+        let end = pos + phrase.len();
+        let after_ok = if ends_with_digit {
+            lower
+                .as_bytes()
+                .get(end)
+                .is_none_or(|b| !b.is_ascii_alphanumeric())
+        } else {
+            true
+        };
+        if after_ok {
+            return Some(pos);
+        }
+        offset = pos + 1;
+    }
+    None
+}
+
+fn parse_userspace_crash_line(line: &str) -> Option<ParsedUserspaceCrash> {
+    let lower = line.to_ascii_lowercase();
+
+    // 1. SIGSEGV: `segfault at <hex> ip <hex> sp <hex> [error <n>] [in <binary>...]`
+    if let Some(pos) = lower.find("segfault at ") {
+        if let Some(after_at) = line.get(pos + "segfault at ".len()..) {
+            let addr = after_at.split_whitespace().next().and_then(parse_hex_u64);
+            let ip = extract_named_hex(after_at, "ip");
+            let sp = extract_named_hex(after_at, "sp");
+            if let (Some(addr), Some(ip), Some(sp)) = (addr, ip, sp) {
+                let binary = extract_comm_pid_before(&line[..pos])
+                    .or_else(|| extract_binary_after_in(after_at));
+
+                let non_canon = is_non_canonical_addr(addr)
+                    || is_non_canonical_addr(ip)
+                    || is_non_canonical_addr(sp);
+                let upper32_zeroed_sp = addr >= NULL_DEREF_GUARD_MIN
+                    && (addr >> 32) == 0
+                    && sp > 0xffff_ffff
+                    && ((addr & 0xffff_ffff) as i64 - (sp & 0xffff_ffff) as i64).abs()
+                        <= STACK_PROXIMITY_BYTES;
+
+                return Some(ParsedUserspaceCrash {
+                    signal: UserspaceCrashSignal::Sigsegv,
+                    binary,
+                    pointer_anomaly: non_canon || upper32_zeroed_sp,
+                });
+            }
+        }
+    }
+
+    // 2. SIGILL: `trap invalid opcode` or `unhandled signal 4` (never kernel `invalid opcode: 0000`).
+    if let Some(pos) = lower
+        .find("trap invalid opcode")
+        .or_else(|| find_signal_phrase(&lower, "unhandled signal 4"))
+    {
+        let after = line.get(pos..).unwrap_or("");
+        let binary =
+            extract_comm_pid_before(&line[..pos]).or_else(|| extract_binary_after_in(after));
+        let ip = extract_named_hex(after, "ip").or_else(|| extract_named_hex(after, "nip"));
+        let sp = extract_named_hex(after, "sp");
+        let pointer_anomaly =
+            ip.is_some_and(is_non_canonical_addr) || sp.is_some_and(is_non_canonical_addr);
+
+        return Some(ParsedUserspaceCrash {
+            signal: UserspaceCrashSignal::Sigill,
+            binary,
+            pointer_anomaly,
+        });
+    }
+
+    // 3. SIGBUS: `unhandled signal 7` or `trap bus error`.
+    if let Some(pos) =
+        find_signal_phrase(&lower, "unhandled signal 7").or_else(|| lower.find("trap bus error"))
+    {
+        let after = line.get(pos..).unwrap_or("");
+        let binary =
+            extract_comm_pid_before(&line[..pos]).or_else(|| extract_binary_after_in(after));
+        let ip = extract_named_hex(after, "ip").or_else(|| extract_named_hex(after, "nip"));
+        let sp = extract_named_hex(after, "sp");
+        let pointer_anomaly =
+            ip.is_some_and(is_non_canonical_addr) || sp.is_some_and(is_non_canonical_addr);
+
+        return Some(ParsedUserspaceCrash {
+            signal: UserspaceCrashSignal::Sigbus,
+            binary,
+            pointer_anomaly,
+        });
+    }
+
+    None
+}
+
+/// Scan a single kernel/journal log text for userspace crash signals (`SIGSEGV`/`SIGILL`/`SIGBUS`)
+/// and evaluate hardware instability / SDC crash-storm thresholds with strict anti-FP guards.
+///
+/// Returns `None` when `total_crashes == 0`.
+pub fn parse_userspace_crashes(text: &str) -> Option<UserspaceCrashSummary> {
+    parse_userspace_crashes_multi(&[("klog", text)])
+}
+
+/// Scan multiple kernel/journal log sources for userspace crash signals while deduplicating
+/// identical trimmed lines across different sources (preventing double-counting between overlapping
+/// `journal_kernel_err` and `journald` logs) while preserving repeated lines within a single source.
+///
+/// Returns `None` when `total_crashes == 0`.
+pub fn parse_userspace_crashes_multi(sources: &[(&str, &str)]) -> Option<UserspaceCrashSummary> {
+    let mut total_crashes: u32 = 0;
+    let mut sigsegv_count: u32 = 0;
+    let mut sigill_count: u32 = 0;
+    let mut sigbus_count: u32 = 0;
+    let mut pointer_anomaly_count: u32 = 0;
+    let mut distinct_binaries: Vec<String> = Vec::new();
+    let mut samples: Vec<String> = Vec::new();
+
+    let mut seen_in_prior_sources: HashSet<String> = HashSet::new();
+
+    for &(_source_name, text) in sources {
+        let mut current_source_keys: Vec<String> = Vec::new();
+        for raw_line in text.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some(parsed) = parse_userspace_crash_line(trimmed) else {
+                continue;
+            };
+            let dedup_key = normalize_userspace_crash_dedup_key(trimmed);
+            if seen_in_prior_sources.contains(&dedup_key) {
+                continue;
+            }
+            current_source_keys.push(dedup_key);
+
+            total_crashes = total_crashes.saturating_add(1);
+            match parsed.signal {
+                UserspaceCrashSignal::Sigsegv => {
+                    sigsegv_count = sigsegv_count.saturating_add(1);
+                }
+                UserspaceCrashSignal::Sigill => {
+                    sigill_count = sigill_count.saturating_add(1);
+                }
+                UserspaceCrashSignal::Sigbus => {
+                    sigbus_count = sigbus_count.saturating_add(1);
+                }
+            }
+            if parsed.pointer_anomaly {
+                pointer_anomaly_count = pointer_anomaly_count.saturating_add(1);
+            }
+            if let Some(bin) = parsed.binary {
+                if !distinct_binaries.contains(&bin)
+                    && distinct_binaries.len() < MAX_USERSPACE_BINARIES
+                {
+                    distinct_binaries.push(bin);
+                }
+            }
+            if samples.len() < MAX_USERSPACE_SAMPLES {
+                let sanitized = sanitize_control_chars(trimmed);
+                samples.push(truncate_utf8_bytes(&sanitized, MAX_EXCERPT_BYTES));
+            }
+        }
+        seen_in_prior_sources.extend(current_source_keys);
+    }
+
+    if total_crashes == 0 {
+        return None;
+    }
+
+    let (suspected_hw_storm, storm_reason) = if distinct_binaries.len() >= 2 && total_crashes >= 2 {
+        (true, Some("multi_binary_crash_storm".to_string()))
+    } else if sigill_count >= 2 {
+        (true, Some("repeated_invalid_opcode".to_string()))
+    } else if total_crashes >= 3 && pointer_anomaly_count >= 1 {
+        (
+            true,
+            Some("repeated_crash_with_pointer_anomaly".to_string()),
+        )
+    } else {
+        (false, None)
+    };
+
+    Some(UserspaceCrashSummary {
+        total_crashes,
+        sigsegv_count,
+        sigill_count,
+        sigbus_count,
+        pointer_anomaly_count,
+        distinct_binaries,
+        suspected_hw_storm,
+        storm_reason,
+        samples,
+    })
 }
 
 #[cfg(test)]
@@ -1328,5 +2067,578 @@ Code: 48 89 e5
             r.hw_corruption_reason.as_deref(),
             Some("upper_32bit_zeroed_stack_ptr")
         );
+    }
+
+    #[test]
+    fn v050_userspace_crashes_empty_and_non_crash_logs_return_none() {
+        assert!(parse_userspace_crashes("").is_none());
+        assert!(parse_userspace_crashes("   \n\t\n").is_none());
+
+        let non_crash = "\
+[  10.0] kernel: normal boot line
+[  20.0] invalid opcode: 0000 [#1] PREEMPT SMP NOPTI
+[  30.0] general protection fault: 0000 [#1] PREEMPT SMP
+[  40.0] app_sim[100]: unhandled signal 40 at 00007f1234567890
+[  50.0] app_sim[100]: unhandled signal 70 at 00007f1234567890
+[  60.0] app_sim: documentation says segfault at line 10
+";
+        assert!(parse_userspace_crashes(non_crash).is_none());
+        assert!(parse_userspace_crashes_multi(&[("a", non_crash), ("b", "")]).is_none());
+    }
+
+    #[test]
+    fn v050_userspace_crashes_single_binary_null_derefs_never_trigger_storm() {
+        let mut log = String::new();
+        for i in 0..5u32 {
+            // Even when sp low 32 bits are close to 0x10 and faulting VMA alternates between
+            // shared libraries, `<comm>[<pid>]` pins all 5 crashes to `worker_bin_a` and NULL
+            // deref guard (`addr < 0x10000`) ensures `pointer_anomaly_count == 0`.
+            let lib = if i % 2 == 0 {
+                "libc-2.31.so"
+            } else {
+                "libpthread-2.31.so"
+            };
+            log.push_str(&format!(
+                "[ 10{i}.000000] worker_bin_a[{}]: segfault at 0000000000000010 ip 00007f1234567890 sp 00007ffd00000020 error 4 in {lib}[7f1234400000+1a0000]\n",
+                1000 + i
+            ));
+        }
+        let s = parse_userspace_crashes(&log).expect("5 crashes must return Some");
+        assert_eq!(s.total_crashes, 5);
+        assert_eq!(s.sigsegv_count, 5);
+        assert_eq!(s.sigill_count, 0);
+        assert_eq!(s.sigbus_count, 0);
+        assert_eq!(s.pointer_anomaly_count, 0);
+        assert_eq!(s.distinct_binaries, vec!["worker_bin_a"]);
+        assert!(!s.suspected_hw_storm);
+        assert_eq!(s.storm_reason, None);
+        assert_eq!(s.samples.len(), 5);
+    }
+
+    #[test]
+    fn v050_userspace_crashes_multi_binary_storm_and_kernel_prefix_fallback() {
+        let log = "\
+Dec 06 10:00:01 node-sim kernel: worker_bin_a[101]: segfault at 0000000000000000 ip 000055aabbccddee sp 00007ffd12345678 error 4 in /usr/bin/worker_bin_a[55aabbcc0000+20000]
+Dec 06 10:00:02 node-sim kernel: segfault at 0000000000000008 ip 000055aabbccddef sp 00007ffd12345678 error 6 in /opt/sim/worker_bin_b[55aabbcc0000+10000]
+Dec 06 10:00:03 node-sim kernel: kernel[9]: segfault at 0000000000000010 ip 000055aabbccddf0 sp 00007ffd12345678 error 4 in /usr/local/bin/app_sim[400000+10000]
+";
+        let s = parse_userspace_crashes(log).expect("3 crashes");
+        assert_eq!(s.total_crashes, 3);
+        assert_eq!(s.sigsegv_count, 3);
+        assert_eq!(
+            s.distinct_binaries,
+            vec!["worker_bin_a", "worker_bin_b", "app_sim"]
+        );
+        assert!(s.suspected_hw_storm);
+        assert_eq!(s.storm_reason.as_deref(), Some("multi_binary_crash_storm"));
+    }
+
+    #[test]
+    fn v050_userspace_crashes_sigill_sigbus_and_storm_priority() {
+        // 1. Single SIGILL does NOT trigger storm.
+        let one_sigill = "[ 200.0] traps: worker_bin_a[123] trap invalid opcode ip:000055aabbccdd00 sp:00007ffd12345678 error:0 in worker_bin_a[55aabbcc0000+10000]\n";
+        let s1 = parse_userspace_crashes(one_sigill).expect("1 sigill");
+        assert_eq!(s1.total_crashes, 1);
+        assert_eq!(s1.sigill_count, 1);
+        assert_eq!(s1.pointer_anomaly_count, 0);
+        assert_eq!(s1.distinct_binaries, vec!["worker_bin_a"]);
+        assert!(!s1.suspected_hw_storm);
+        assert_eq!(s1.storm_reason, None);
+
+        // 2. Repeated SIGILL on same binary (`trap invalid opcode` + `unhandled signal 4`) triggers
+        //    `repeated_invalid_opcode`, and non-canonical IP increments `pointer_anomaly_count`.
+        let two_sigill = "\
+[ 200.0] traps: worker_bin_a[123] trap invalid opcode ip:00ff7f1234567890 sp:00007ffd12345678 error:0 in worker_bin_a[55aabbcc0000+10000]
+[ 201.0] worker_bin_a[124]: unhandled signal 4 at 000055aabbccdd00 ip 000055aabbccdd00 sp 00007ffd12345678 in worker_bin_a[55aabbcc0000+10000]
+";
+        let s2 = parse_userspace_crashes(two_sigill).expect("2 sigill");
+        assert_eq!(s2.total_crashes, 2);
+        assert_eq!(s2.sigill_count, 2);
+        assert_eq!(s2.pointer_anomaly_count, 1);
+        assert_eq!(s2.distinct_binaries, vec!["worker_bin_a"]);
+        assert!(s2.suspected_hw_storm);
+        assert_eq!(s2.storm_reason.as_deref(), Some("repeated_invalid_opcode"));
+
+        // 3. Priority check: 2 SIGILL across 2 distinct binaries -> `multi_binary_crash_storm` wins.
+        let multi_sigill = "\
+[ 200.0] traps: worker_bin_a[123] trap invalid opcode ip:000055aabbccdd00 sp:00007ffd12345678 error:0 in worker_bin_a[55aabbcc0000+10000]
+[ 201.0] traps: worker_bin_b[124] trap invalid opcode ip:000055aabbccdd00 sp:00007ffd12345678 error:0 in worker_bin_b[55aabbcc0000+10000]
+";
+        let s3 = parse_userspace_crashes(multi_sigill).expect("2 multi sigill");
+        assert!(s3.suspected_hw_storm);
+        assert_eq!(s3.storm_reason.as_deref(), Some("multi_binary_crash_storm"));
+
+        // 4. SIGBUS (`unhandled signal 7` + `trap bus error`).
+        let sigbus_log = "\
+[ 300.0] worker_bin_a[301]: unhandled signal 7 at 00007f1234567890 ip 0000000000401234 sp 00007ffd12345678 in worker_bin_a[400000+10000]
+[ 301.0] traps: worker_bin_b[302] trap bus error ip:000055aabbccdd00 sp:00007ffd12345678 error:0 in worker_bin_b[55aabbcc0000+10000]
+";
+        let s4 = parse_userspace_crashes(sigbus_log).expect("2 sigbus");
+        assert_eq!(s4.total_crashes, 2);
+        assert_eq!(s4.sigbus_count, 2);
+        assert_eq!(s4.sigsegv_count, 0);
+        assert_eq!(s4.sigill_count, 0);
+        assert_eq!(s4.distinct_binaries, vec!["worker_bin_a", "worker_bin_b"]);
+        assert!(s4.suspected_hw_storm);
+        assert_eq!(s4.storm_reason.as_deref(), Some("multi_binary_crash_storm"));
+    }
+
+    #[test]
+    fn v050_userspace_crashes_pointer_anomaly_boundaries_and_threshold() {
+        // 2 crashes with 1 pointer anomaly on single binary -> below threshold (`total_crashes < 3`).
+        let two_with_anom = "\
+[ 10.0] app_sim[10]: segfault at 0000800000000000 ip 000055aabbcc0000 sp 00007ffd731b7e60 error 4 in app_sim[400000+1000]
+[ 11.0] app_sim[11]: segfault at 0000000000000010 ip 000055aabbcc0000 sp 00007ffd731b7e60 error 4 in app_sim[400000+1000]
+";
+        let s2 = parse_userspace_crashes(two_with_anom).expect("2 crashes");
+        assert_eq!(s2.total_crashes, 2);
+        assert_eq!(s2.pointer_anomaly_count, 1);
+        assert!(!s2.suspected_hw_storm);
+
+        // 3rd crash pushes `total_crashes >= 3 && pointer_anomaly_count >= 1` -> storm triggered.
+        let three_with_anom = format!(
+            "{two_with_anom}[ 12.0] app_sim[12]: segfault at 0000000000000018 ip 000055aabbcc0000 sp 00007ffd731b7e60 error 4 in app_sim[400000+1000]\n"
+        );
+        let s3 = parse_userspace_crashes(&three_with_anom).expect("3 crashes");
+        assert_eq!(s3.total_crashes, 3);
+        assert_eq!(s3.pointer_anomaly_count, 1);
+        assert!(s3.suspected_hw_storm);
+        assert_eq!(
+            s3.storm_reason.as_deref(),
+            Some("repeated_crash_with_pointer_anomaly")
+        );
+
+        // Upper-32-bit zeroed stack pointer anomaly (`addr >= 0x10000`, diff <= 0x10000) vs
+        // just outside bounds (`diff = 0x10001`, `addr = 0xffff`, canonical boundary `0x7fff_ffff_ffff`).
+        let boundary_log = "\
+[ 20.0] app_sim[20]: segfault at 00000000731b7e60 ip 000055aabbcc0000 sp 00007ffd731c7e60 error 4 in app_sim[400000+1000]
+[ 21.0] app_sim[21]: segfault at 00000000731b7e60 ip 000055aabbcc0000 sp 00007ffd731c7e61 error 4 in app_sim[400000+1000]
+[ 22.0] app_sim[22]: segfault at 000000000000ffff ip 000055aabbcc0000 sp 00007ffd0000ff00 error 4 in app_sim[400000+1000]
+[ 23.0] app_sim[23]: segfault at 00007fffffffffff ip 000055aabbcc0000 sp 00007ffd12345678 error 4 in app_sim[400000+1000]
+[ 24.0] app_sim[24]: segfault at ffff7fffffffffff ip 000055aabbcc0000 sp 00007ffd12345678 error 4 in app_sim[400000+1000]
+[ 25.0] app_sim[25]: segfault at ffff800000000000 ip 000055aabbcc0000 sp 00007ffd12345678 error 4 in app_sim[400000+1000]
+[ 26.0] app_sim[26]: segfault at 0000000000000000 ip 0000800012345678 sp 00007ffd12345678 error 4 in app_sim[400000+1000]
+";
+        let sb = parse_userspace_crashes(boundary_log).expect("7 crashes");
+        assert_eq!(sb.total_crashes, 7);
+        // Only lines 20 (exact 0x10000 upper32-zeroed sp), 24 (non-canonical addr), and 26 (non-canonical ip) count!
+        assert_eq!(sb.pointer_anomaly_count, 3);
+        assert!(sb.suspected_hw_storm);
+        assert_eq!(
+            sb.storm_reason.as_deref(),
+            Some("repeated_crash_with_pointer_anomaly")
+        );
+    }
+
+    #[test]
+    fn v050_userspace_crashes_multi_dedups_cross_source_but_keeps_intra_source_dups() {
+        let sigill_line = "Dec 06 10:00:01 node-sim kernel: traps: worker_bin_a[42] trap invalid opcode ip:000055aabbcc0000 sp:00007ffd12345678 error:0 in worker_bin_a[55aabbcc0000+10000]";
+
+        // Overlapping `journal_kernel_err` and `journald` with identical trimmed line -> counted ONCE.
+        let padded = format!("  {sigill_line}  \n");
+        let deduped = parse_userspace_crashes_multi(&[
+            ("journal_kernel_err", sigill_line),
+            ("journald", &padded),
+        ])
+        .expect("1 deduplicated crash");
+        assert_eq!(deduped.total_crashes, 1);
+        assert_eq!(deduped.sigill_count, 1);
+        assert!(!deduped.suspected_hw_storm);
+        assert_eq!(deduped.storm_reason, None);
+
+        // Same line appearing TWICE inside a SINGLE source -> BOTH count (`sigill_count == 2`).
+        let intra_dup = format!("{sigill_line}\n{sigill_line}\n");
+        let counted = parse_userspace_crashes_multi(&[
+            ("journal_kernel_err", &intra_dup),
+            ("journald", sigill_line),
+        ])
+        .expect("2 intra-source crashes, 3rd cross-source deduped");
+        assert_eq!(counted.total_crashes, 2);
+        assert_eq!(counted.sigill_count, 2);
+        assert!(counted.suspected_hw_storm);
+        assert_eq!(
+            counted.storm_reason.as_deref(),
+            Some("repeated_invalid_opcode")
+        );
+    }
+
+    #[test]
+    fn v050_userspace_crashes_caps_binaries_samples_and_sanitizes_multibyte_utf8() {
+        let mut log = String::new();
+        for i in 0..20u32 {
+            log.push_str(&format!(
+                "[ 50{i:02}.0] worker_bin_{i:02}[{i}]: segfault at 0000000000000010 ip 000055aabbcc0000 sp 00007ffd12345678 error 4 in worker_bin_{i:02}[400000+1000] \x07{}\n",
+                "中".repeat(90)
+            ));
+        }
+        let s = parse_userspace_crashes(&log).expect("20 crashes");
+        assert_eq!(s.total_crashes, 20);
+        assert_eq!(s.distinct_binaries.len(), 16);
+        assert_eq!(s.distinct_binaries[0], "worker_bin_00");
+        assert_eq!(s.distinct_binaries[15], "worker_bin_15");
+        assert_eq!(s.samples.len(), 8);
+        for sample in &s.samples {
+            assert!(sample.len() <= MAX_EXCERPT_BYTES);
+            assert!(!sample.contains('\x07'));
+            assert!(sample.contains('\u{FFFD}'));
+        }
+    }
+
+    #[test]
+    fn v050_core_kernel_gpf_non_canonical_gpr_and_upper32_without_cr2_and_red_lines() {
+        // 1. Core-kernel GPF without CR2, non-canonical 1-bit-flipped RAX -> SDC_REASON_NON_CANONICAL_GPF.
+        let gpf_no_cr2 = "\
+[ 600.000000] general protection fault: 0000 [#1] PREEMPT SMP NOPTI
+[ 600.000001] Modules linked in: sim_nic(OE) ext4
+[ 600.000002] CPU: 8 PID: 2345 Comm: worker_sim Not tainted 6.8.0-sim #1
+[ 600.000003] RIP: 0010:__d_lookup_rcu+0x54/0x180
+[ 600.000004] RSP: 0018:ffffc90001234e00 EFLAGS: 00010246
+[ 600.000005] RAX: ffef888123456780 RBX: ffff888123456700 RCX: 0000000000000000
+[ 600.000006] RDX: 0000000000000001 RSI: ffff888100001000 RDI: ffff888123456700
+[ 600.000007] RBP: ffffc90001234e40 R08: 0000000000000000 R09: 0000000000000000
+[ 600.000008] Call Trace:
+[ 600.000009]  lookup_fast+0x30/0x100
+";
+        let r1 = parse_software_faults("journal", gpf_no_cr2);
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r1[0].kind, SoftwareFaultKind::KernelOopsBug);
+        assert_eq!(r1[0].culprit_module, None);
+        assert_eq!(r1[0].cr2_hex, None);
+        assert!(r1[0].suspected_hw_corruption);
+        assert_eq!(
+            r1[0].hw_corruption_reason.as_deref(),
+            Some(SDC_REASON_NON_CANONICAL_GPF)
+        );
+
+        // 2. Non-canonical R8 (single-digit alias) & Linux 5.6+ `probably for non-canonical address`.
+        let gpf_r8 = "\
+[ 601.0] general protection fault: 0000 [#1] PREEMPT SMP
+[ 601.1] RIP: 0010:core_sched_fn+0x10/0x80
+[ 601.2] R8: ffef888123456780 R9: 0000000000000000
+";
+        let r2 = parse_software_faults("journal", gpf_r8);
+        assert_eq!(r2.len(), 1);
+        assert!(r2[0].suspected_hw_corruption);
+        assert_eq!(
+            r2[0].hw_corruption_reason.as_deref(),
+            Some(SDC_REASON_NON_CANONICAL_GPF)
+        );
+
+        let gpf_modern = "\
+[ 602.0] general protection fault, probably for non-canonical address 0x00ff888123456780: 0000 [#1] PREEMPT SMP NOPTI
+[ 602.1] RIP: 0010:__d_lookup_rcu+0x54/0x180
+";
+        let r2b = parse_software_faults("journal", gpf_modern);
+        assert_eq!(r2b.len(), 1);
+        assert!(r2b[0].suspected_hw_corruption);
+        assert_eq!(
+            r2b[0].hw_corruption_reason.as_deref(),
+            Some(SDC_REASON_NON_CANONICAL_GPF)
+        );
+
+        // 3. Core-kernel GPF with NO CR2 and upper-32-bit zeroed stack pointer in GPR (RDI).
+        let gpf_upper32_gpr = "\
+[ 603.0] general protection fault: 0000 [#1] PREEMPT SMP
+[ 603.1] RIP: 0010:core_mm_fn+0x10/0x80
+[ 603.2] RSP: 0018:ffff8810731b7e60 EFLAGS: 00010246
+[ 603.3] RAX: 0000000000000000 RDI: 00000000731b7e70
+";
+        let r3 = parse_software_faults("journal", gpf_upper32_gpr);
+        assert_eq!(r3.len(), 1);
+        assert!(r3[0].suspected_hw_corruption);
+        assert_eq!(
+            r3[0].hw_corruption_reason.as_deref(),
+            Some(SDC_REASON_NON_CANONICAL_GPF)
+        );
+
+        // 4. All-canonical GPRs on GPF -> NO SDC.
+        let gpf_canonical = "\
+[ 604.0] general protection fault: 0000 [#1] PREEMPT SMP
+[ 604.1] RIP: 0010:core_fn+0x10/0x80
+[ 604.2] RSP: 0018:ffff8810731b7e60 EFLAGS: 00010246
+[ 604.3] RAX: 0000000000000000 RBX: ffff888123456700 RCX: 00007f1234567890
+";
+        let r4 = parse_software_faults("journal", gpf_canonical);
+        assert_eq!(r4.len(), 1);
+        assert!(!r4[0].suspected_hw_corruption);
+        assert_eq!(r4[0].hw_corruption_reason, None);
+
+        // 5. Kernel poison values (`LIST_POISON1`, `POISON_FREE`) on GPF -> NO SDC.
+        for poison in ["dead000000000100", "6b6b6b6b6b6b6b6b"] {
+            let gpf_poison = format!(
+                "[ 605.0] general protection fault: 0000 [#1] PREEMPT SMP\n\
+                 [ 605.1] RIP: 0010:core_fn+0x10/0x80\n\
+                 [ 605.2] RAX: {poison} RBX: ffff888123456700\n"
+            );
+            let rp = parse_software_faults("journal", &gpf_poison);
+            assert_eq!(rp.len(), 1);
+            assert!(
+                !rp[0].suspected_hw_corruption,
+                "kernel poison {poison} must not trigger GPF SDC"
+            );
+        }
+
+        // 6. 3rd-party module present on RIP/Call Trace -> NO SDC even with non-canonical RAX.
+        let gpf_module = "\
+[ 606.0] general protection fault: 0000 [#1] PREEMPT SMP
+[ 606.1] RIP: 0010:sim_drv_fn+0x10/0x80 [sim_drv]
+[ 606.2] RAX: 00ff888123456780
+";
+        let r6 = parse_software_faults("journal", gpf_module);
+        assert_eq!(r6.len(), 1);
+        assert_eq!(r6[0].culprit_module.as_deref(), Some("sim_drv"));
+        assert!(!r6[0].suspected_hw_corruption);
+
+        // 7. Userspace `traps: <comm>[<pid>] general protection fault ip:...` MUST NOT match
+        //    kernel-mode GPF!
+        let userspace_gpf = "\
+[ 607.0] traps: worker_bin_a[412] general protection fault ip:000055aabbccdd00 sp:00007ffd12345678 error:0 in worker_bin_a[55aabbcc0000+10000]
+[ 607.1] traps: worker_bin_b[413] general protection fault: ip:000055aabbccdd00 sp:00007ffd12345678 error:0 in worker_bin_b[55aabbcc0000+10000]
+";
+        assert!(parse_software_faults("journal", userspace_gpf).is_empty());
+    }
+
+    #[test]
+    fn v050_core_kernel_invalid_opcode_sdc_and_bug_warn_ud2_anti_fp_guard() {
+        // 1. Isolated pure core-kernel `invalid opcode: 0000` (even with `Modules linked in:`) -> SDC!
+        let isolated_ud = "\
+[ 700.000000] invalid opcode: 0000 [#1] PREEMPT SMP NOPTI
+[ 700.000001] Modules linked in: sim_nic(OE) ext4
+[ 700.000002] CPU: 3 PID: 900 Comm: worker_sim Not tainted 6.8.0-sim #1
+[ 700.000003] RIP: 0010:__schedule+0x40/0x200
+[ 700.000004] Call Trace:
+[ 700.000005]  schedule+0x30/0xa0
+[ 700.000006] Kernel panic - not syncing: Fatal exception
+";
+        let r1 = parse_software_faults("pstore", isolated_ud);
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r1[0].kind, SoftwareFaultKind::KernelOopsBug);
+        assert_eq!(r1[0].culprit_module, None);
+        assert_eq!(r1[0].rip_symbol.as_deref(), Some("__schedule+0x40/0x200"));
+        assert!(r1[0].suspected_hw_corruption);
+        assert_eq!(
+            r1[0].hw_corruption_reason.as_deref(),
+            Some(SDC_REASON_INVALID_OPCODE)
+        );
+
+        // 2. 3rd-party module in RIP -> NO SDC.
+        let mod_ud = "\
+[ 701.0] invalid opcode: 0000 [#1] PREEMPT SMP
+[ 701.1] RIP: 0010:sim_drv_fn+0x10/0x40 [sim_drv]
+";
+        let r2 = parse_software_faults("pstore", mod_ud);
+        assert_eq!(r2.len(), 1);
+        assert_eq!(r2[0].culprit_module.as_deref(), Some("sim_drv"));
+        assert!(!r2[0].suspected_hw_corruption);
+        assert_eq!(r2[0].hw_corruption_reason, None);
+
+        // 3. `kernel BUG at ` followed by `invalid opcode: 0000` + trailing `Kernel panic` ->
+        //    MUST emit ONLY 1 record, preserve CPU/Comm/RIP, and keep `suspected_hw_corruption == false`.
+        let bug_ud = "\
+[ 702.0] ------------[ cut here ]------------
+[ 702.1] kernel BUG at mm/slub.c:412!
+[ 702.2] invalid opcode: 0000 [#1] PREEMPT SMP NOPTI
+[ 702.3] CPU: 4 PID: 1234 Comm: worker_sim Not tainted 6.8.0-sim #1
+[ 702.4] RIP: 0010:__slab_free+0x120/0x200
+[ 702.5] Call Trace:
+[ 702.6]  kfree+0x80/0x100
+[ 702.7] ---[ end trace 0000000000000000 ]---
+[ 702.8] Kernel panic - not syncing: Fatal exception
+";
+        let r3 = parse_software_faults("pstore", bug_ud);
+        assert_eq!(
+            r3.len(),
+            1,
+            "kernel BUG at + invalid opcode: 0000 + trailing panic must emit 1 record"
+        );
+        assert_eq!(r3[0].cpu_id, Some(4));
+        assert_eq!(r3[0].task_comm.as_deref(), Some("worker_sim"));
+        assert_eq!(r3[0].rip_symbol.as_deref(), Some("__slab_free+0x120/0x200"));
+        assert!(!r3[0].suspected_hw_corruption);
+        assert_eq!(r3[0].hw_corruption_reason, None);
+
+        // 4. ±10 line assertion guard checks: `------------[ cut here ]------------`,
+        //    `WARNING: CPU:`, EL7 `WARNING: at `, `BUG: ` within ±10 lines suppress SDC; 11 lines away does NOT.
+        for marker in [
+            "------------[ cut here ]------------",
+            "WARNING: CPU: 2 PID: 99 at kernel/sched/core.c:123",
+            "WARNING: at fs/ext4/inode.c:2140 ext4_mark_inode_dirty+0x42/0x100",
+            "BUG: scheduling while atomic: worker_sim/99/0x00000002",
+        ] {
+            let mut within_10 = format!("[ 703.0] {marker}\n");
+            for pad in 1..=9 {
+                within_10.push_str(&format!("[ 703.{pad}] filler line {pad}\n"));
+            }
+            within_10.push_str("[ 703.10] invalid opcode: 0000 [#1] PREEMPT SMP\n");
+            within_10.push_str("[ 703.11] RIP: 0010:__schedule+0x40/0x200\n");
+
+            let recs = parse_software_faults("journal", &within_10);
+            assert_eq!(recs.len(), 1, "marker={marker}");
+            assert!(
+                !recs[0].suspected_hw_corruption,
+                "marker `{marker}` at distance 10 MUST suppress invalid opcode SDC"
+            );
+            assert_eq!(recs[0].hw_corruption_reason, None);
+        }
+
+        // Distance 11 (`------------[ cut here ]------------` 11 lines before trigger) -> outside ±10 -> SDC!
+        let mut outside_10 = String::from("[ 704.0] ------------[ cut here ]------------\n");
+        for pad in 1..=10 {
+            outside_10.push_str(&format!("[ 704.{pad}] filler line {pad}\n"));
+        }
+        outside_10.push_str("[ 704.11] invalid opcode: 0000 [#1] PREEMPT SMP\n");
+        outside_10.push_str("[ 704.12] RIP: 0010:__schedule+0x40/0x200\n");
+        let r_out = parse_software_faults("journal", &outside_10);
+        assert_eq!(r_out.len(), 1);
+        assert!(r_out[0].suspected_hw_corruption);
+        assert_eq!(
+            r_out[0].hw_corruption_reason.as_deref(),
+            Some(SDC_REASON_INVALID_OPCODE)
+        );
+
+        // 5. Userspace `trap invalid opcode` MUST NOT trigger kernel SoftwareFaultRecord!
+        let user_ud = "[ 705.0] traps: worker_bin_a[42] trap invalid opcode ip:000055aabbccdd00 sp:00007ffd12345678 error:0 in worker_bin_a[55aabbcc0000+10000]\n";
+        assert!(parse_software_faults("journal", user_ud).is_empty());
+    }
+
+    #[test]
+    fn v050_p1_1_dev_kmsg_header_stripped_prevents_false_multi_binary_storm() {
+        let raw_kmsg = "\
+6,412,100100000,-;worker_a[101]: segfault at 0000000000000010 ip 00007f1234567890 sp 00007ffd12345678 error 4 in worker_a[400000+10000]
+6,413,100200000,-;worker_a[102]: segfault at 0000000000000018 ip 00007f1234567890 sp 00007ffd12345678 error 4 in worker_a[400000+10000]
+6,414,100300000,-,caller=T12;worker_a[103]: segfault at 0000000000000020 ip 00007f1234567890 sp 00007ffd12345678 error 4 in worker_a[400000+10000]
+";
+        let s = parse_userspace_crashes(raw_kmsg).expect("3 crashes from worker_a");
+        assert_eq!(s.total_crashes, 3);
+        assert_eq!(s.sigsegv_count, 3);
+        assert_eq!(s.pointer_anomaly_count, 0);
+        assert_eq!(s.distinct_binaries, vec!["worker_a"]);
+        assert!(!s.suspected_hw_storm);
+        assert_eq!(s.storm_reason, None);
+    }
+
+    #[test]
+    fn v050_p1_2_cross_source_dedup_normalizes_syslog_short_unix_iso_dmesg_and_kmsg() {
+        let payload = "traps: worker_bin_a[42] trap invalid opcode ip:000055aabbcc0000 sp:00007ffd12345678 error:0 in worker_bin_a[55aabbcc0000+10000]";
+        let syslog = format!("Dec 06 10:00:01 node-sim kernel: {payload}\n");
+        let short_unix = format!("1733479201.123456 node-sim kernel: {payload}\n");
+        let iso = format!("2026-12-06T10:00:01+0900 node-sim kernel: [ 123.456789] {payload}\n");
+        let dmesg = format!("[  123.456789] {payload}\n");
+        let dev_kmsg = format!("4,412,123456789,-;{payload}\n");
+
+        // Same single SIGILL across 5 differently formatted sources MUST deduplicate to 1.
+        let s = parse_userspace_crashes_multi(&[
+            ("journal_kernel_err", &syslog),
+            ("journald", &short_unix),
+            ("journal_iso", &iso),
+            ("pstore", &dmesg),
+            ("live_kmsg", &dev_kmsg),
+        ])
+        .expect("1 deduplicated crash");
+        assert_eq!(s.total_crashes, 1);
+        assert_eq!(s.sigill_count, 1);
+        assert!(!s.suspected_hw_storm);
+        assert_eq!(s.storm_reason, None);
+
+        // Intra-source duplicates MUST still count even when timestamps differ, while a repeat in
+        // a second source is still deduplicated.
+        let intra = format!(
+            "Dec  6 10:00:01 node-sim kernel: {payload}\nDec  6 10:00:02 node-sim kernel: {payload}\n"
+        );
+        let s2 = parse_userspace_crashes_multi(&[
+            ("journal_kernel_err", &intra),
+            ("journald", &short_unix),
+        ])
+        .expect("2 intra-source crashes");
+        assert_eq!(s2.total_crashes, 2);
+        assert_eq!(s2.sigill_count, 2);
+        assert!(s2.suspected_hw_storm);
+        assert_eq!(s2.storm_reason.as_deref(), Some("repeated_invalid_opcode"));
+
+        // Non-ASCII UTF-8 leading tokens must never panic during header normalization.
+        let non_ascii = format!("2026-12-06 中中中 kernel: {payload}\n中中中中 {payload}\n");
+        let s3 = parse_userspace_crashes(&non_ascii).expect("non-ascii lines parsed safely");
+        assert_eq!(s3.total_crashes, 2);
+    }
+
+    #[test]
+    fn v050_p1_3_gpf_poison_ranges_strict_trigger_addr_and_legacy_high16_shape() {
+        // 1. Linux 5.6+ `trigger_gpf_addr` is poison (`LIST_POISON1`) -> MUST return None
+        //    immediately and NEVER fall through to scan GPRs (even with corrupted-looking RAX or GOLDEN_RATIO_64).
+        let modern_poison_with_gprs = "\
+[ 800.0] general protection fault, probably for non-canonical address 0xdead000000000100: 0000 [#1] PREEMPT SMP NOPTI
+[ 800.1] RIP: 0010:__list_del_entry_valid+0x28/0x60
+[ 800.2] RSP: 0018:ffffc90001234e00 EFLAGS: 00010246
+[ 800.3] RAX: 0000800012345678 RBX: 9e3779b97f4a7c15 RCX: ffef888123456780
+";
+        let rm = parse_software_faults("journal", modern_poison_with_gprs);
+        assert_eq!(rm.len(), 1);
+        assert!(!rm[0].suspected_hw_corruption);
+        assert_eq!(rm[0].hw_corruption_reason, None);
+
+        // 2. Expanded poison ranges (EL7 LIST_POISON1/2 + struct offsets + SLUB/0xcc fill) rejected.
+        for poison in [
+            "dead000000100100",
+            "dead000000200200",
+            "dead000000100148",
+            "6b6b6b6b6b6b6b83",
+            "5a5a5a5a5a5a5a72",
+            "cccccccccccccc40",
+        ] {
+            let modern_log = format!(
+                "[ 801.0] general protection fault, probably for non-canonical address 0x{poison}: 0000 [#1] SMP\n\
+                 [ 801.1] RIP: 0010:core_fn+0x10/0x40\n\
+                 [ 801.2] RAX: 0000800012345678\n"
+            );
+            let rp_modern = parse_software_faults("journal", &modern_log);
+            assert_eq!(rp_modern.len(), 1);
+            assert!(
+                !rp_modern[0].suspected_hw_corruption,
+                "modern GPF poison {poison} must NOT trigger SDC"
+            );
+
+            let legacy_log = format!(
+                "[ 802.0] general protection fault: 0000 [#1] SMP\n\
+                 [ 802.1] RIP: 0010:core_fn+0x10/0x40\n\
+                 [ 802.2] RAX: {poison} RBX: ffff888123456700\n"
+            );
+            let rp_legacy = parse_software_faults("journal", &legacy_log);
+            assert_eq!(rp_legacy.len(), 1);
+            assert!(
+                !rp_legacy[0].suspected_hw_corruption,
+                "legacy GPF poison {poison} must NOT trigger SDC"
+            );
+        }
+
+        // 3. Legacy GPF with arbitrary 64-bit hash (`GOLDEN_RATIO_64` 0x9e3779b97f4a7c15) -> rejected!
+        let legacy_hash = "\
+[ 803.0] general protection fault: 0000 [#1] SMP
+[ 803.1] RIP: 0010:core_hash_fn+0x10/0x40
+[ 803.2] RAX: 9e3779b97f4a7c15 RBX: ffff888123456700 RCX: 0000000000000001
+";
+        let rh = parse_software_faults("journal", legacy_hash);
+        assert_eq!(rh.len(), 1);
+        assert!(!rh[0].suspected_hw_corruption);
+        assert_eq!(rh[0].hw_corruption_reason, None);
+
+        // 4. Legacy GPF with plausible corrupted-pointer high-16 shape (`0x0000_8000_1234_5678`,
+        //    1-bit flip `0xffef_...`, 2-bit flip `0xfefd_...`) -> accepted as SDC!
+        for valid_corrupted in ["0000800012345678", "ffef888123456780", "fefd888123456780"] {
+            let legacy_sdc = format!(
+                "[ 804.0] general protection fault: 0000 [#1] SMP\n\
+                 [ 804.1] RIP: 0010:__schedule+0x20/0x200\n\
+                 [ 804.2] RAX: {valid_corrupted} RBX: ffff888123456700\n"
+            );
+            let rs = parse_software_faults("journal", &legacy_sdc);
+            assert_eq!(rs.len(), 1);
+            assert!(
+                rs[0].suspected_hw_corruption,
+                "legacy GPF corrupted ptr {valid_corrupted} must trigger SDC"
+            );
+            assert_eq!(
+                rs[0].hw_corruption_reason.as_deref(),
+                Some(SDC_REASON_NON_CANONICAL_GPF)
+            );
+        }
     }
 }

@@ -186,6 +186,16 @@
       "items": {
         "type": "string"
       }
+    },
+    "userspace_crashes": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/definitions/UserspaceCrashSummary"
+        }
+      ]
     }
   },
   "definitions": {
@@ -1306,6 +1316,65 @@
           "type": "boolean"
         },
         "flags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "UserspaceCrashSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "total_crashes",
+        "sigsegv_count",
+        "sigill_count",
+        "sigbus_count",
+        "pointer_anomaly_count",
+        "distinct_binaries",
+        "suspected_hw_storm",
+        "samples"
+      ],
+      "properties": {
+        "total_crashes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "sigsegv_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "sigill_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "sigbus_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "pointer_anomaly_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "distinct_binaries": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "suspected_hw_storm": {
+          "type": "boolean"
+        },
+        "storm_reason": {
+          "type": ["string", "null"]
+        },
+        "samples": {
           "type": "array",
           "items": {
             "type": "string"

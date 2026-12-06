@@ -2,12 +2,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use hwbox_os::{Clock, SysfsAccess};
+use hwbox_os::{Clock, OsError, SysfsAccess};
 use hwbox_proto::ingest::{
     IngestFrameV1, PRESENCE_CORE_MHZ_AVG, PRESENCE_CORE_MHZ_MAX, PRESENCE_CPU_BUSY,
     PRESENCE_CPU_TEMP, PRESENCE_DIMM_TEMP, PRESENCE_DRAM_POWER, PRESENCE_MEM_USED,
     PRESENCE_PKG_POWER, PRESENCE_PPT_LIMIT, PRESENCE_TJMAX, PRESENCE_VRM_TEMP,
 };
+
+const MIN_PPT_LIMIT_UW: u64 = 1_000;
+const MAX_PPT_LIMIT_UW: u64 = 5_000_000_000;
+const MAX_RAPL_POWER_MW: u64 = 5_000_000;
+const MIN_CPUFREQ_KHZ: u64 = 100_000;
+const MAX_CPUFREQ_KHZ: u64 = 15_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RaplDomainKind {
@@ -46,6 +52,25 @@ impl NativeLinuxProvider {
         Self::default()
     }
 
+    /// Backfill ONLY metrics absent from `frame` (`presence_mask` bit == 0) using
+    /// pure-Rust sysfs/procfs readers. Never overwrites any field already populated
+    /// by a higher-priority provider and never modifies `provider_kind` / `provider_state`.
+    pub fn backfill_missing_fields(
+        &mut self,
+        frame: &mut IngestFrameV1,
+        sysfs: &dyn SysfsAccess,
+        clock: &dyn Clock,
+    ) -> usize {
+        let mut populated = 0usize;
+        populated += self.sample_hwmon(frame, sysfs);
+        populated += self.sample_thermal_zones(frame, sysfs);
+        populated += self.sample_rapl(frame, sysfs, clock);
+        populated += self.sample_cpufreq(frame, sysfs);
+        populated += self.sample_cpu_busy(frame, sysfs);
+        populated += self.sample_meminfo(frame, sysfs);
+        populated
+    }
+
     /// Sample all available sysfs/procfs metrics into `frame` without overwriting
     /// metrics already populated by a higher-priority provider. Returns the count
     /// of newly populated fields.
@@ -55,16 +80,28 @@ impl NativeLinuxProvider {
         sysfs: &dyn SysfsAccess,
         clock: &dyn Clock,
     ) -> usize {
-        let mut populated = 0usize;
-        populated += self.sample_hwmon(frame, sysfs);
-        populated += self.sample_rapl(frame, sysfs, clock);
-        populated += self.sample_cpufreq(frame, sysfs);
-        populated += self.sample_cpu_busy(frame, sysfs);
-        populated += self.sample_meminfo(frame, sysfs);
-        populated
+        self.backfill_missing_fields(frame, sysfs, clock)
+    }
+
+    fn sample_thermal_zones(&self, frame: &mut IngestFrameV1, sysfs: &dyn SysfsAccess) -> usize {
+        if frame.has_presence(PRESENCE_CPU_TEMP) {
+            return 0;
+        }
+        let Some(mc) = read_thermal_zone_cpu_temp_mc(sysfs) else {
+            return 0;
+        };
+        frame.set_cpu_temp_max_mc(Some(mc));
+        1
     }
 
     fn sample_hwmon(&self, frame: &mut IngestFrameV1, sysfs: &dyn SysfsAccess) -> usize {
+        if frame.has_presence(PRESENCE_CPU_TEMP)
+            && frame.has_presence(PRESENCE_TJMAX)
+            && frame.has_presence(PRESENCE_DIMM_TEMP)
+            && frame.has_presence(PRESENCE_VRM_TEMP)
+        {
+            return 0;
+        }
         let Ok(entries) = sysfs.list_dir("sys/class/hwmon") else {
             return 0;
         };
@@ -237,7 +274,7 @@ impl NativeLinuxProvider {
                     sysfs.read_to_string(&format!("{rel_dir}/constraint_0_power_limit_uw"))
                 {
                     if let Ok(uw) = limit_raw.trim().parse::<u64>() {
-                        if uw > 0 {
+                        if (MIN_PPT_LIMIT_UW..=MAX_PPT_LIMIT_UW).contains(&uw) {
                             ppt_mw_total = ppt_mw_total.saturating_add(uw / 1000);
                             ppt_seen = true;
                         }
@@ -256,19 +293,21 @@ impl NativeLinuxProvider {
                     if let Some(duj) = delta_uj {
                         // Power(mW) = (delta_uj * 10^-6 J / (dt_ns * 10^-9 s)) * 1000
                         //           = (delta_uj * 1_000_000) / dt_ns
-                        let mw = ((duj.saturating_mul(1_000_000) + u128::from(dt_ns) / 2)
-                            / u128::from(dt_ns))
-                        .min(u128::from(u32::MAX)) as u64;
-                        match kind {
-                            RaplDomainKind::Package => {
-                                pkg_mw_total = pkg_mw_total.saturating_add(mw);
-                                pkg_seen = true;
+                        let mw_u128 = (duj.saturating_mul(1_000_000) + u128::from(dt_ns) / 2)
+                            / u128::from(dt_ns);
+                        if mw_u128 <= u128::from(MAX_RAPL_POWER_MW) {
+                            let mw = mw_u128 as u64;
+                            match kind {
+                                RaplDomainKind::Package => {
+                                    pkg_mw_total = pkg_mw_total.saturating_add(mw);
+                                    pkg_seen = true;
+                                }
+                                RaplDomainKind::Dram => {
+                                    dram_mw_total = dram_mw_total.saturating_add(mw);
+                                    dram_seen = true;
+                                }
+                                RaplDomainKind::Other => {}
                             }
-                            RaplDomainKind::Dram => {
-                                dram_mw_total = dram_mw_total.saturating_add(mw);
-                                dram_seen = true;
-                            }
-                            RaplDomainKind::Other => {}
                         }
                     }
                 }
@@ -288,22 +327,35 @@ impl NativeLinuxProvider {
         self.prev_rapl.retain(|k, _| seen_keys.contains(k));
 
         let mut count = 0usize;
-        if pkg_seen && !frame.has_presence(PRESENCE_PKG_POWER) {
-            frame.set_pkg_power_mw(Some(pkg_mw_total.min(u64::from(u32::MAX)) as u32));
+        if pkg_seen && pkg_mw_total <= MAX_RAPL_POWER_MW && !frame.has_presence(PRESENCE_PKG_POWER)
+        {
+            frame.set_pkg_power_mw(Some(pkg_mw_total as u32));
             count += 1;
         }
-        if dram_seen && !frame.has_presence(PRESENCE_DRAM_POWER) {
-            frame.set_dram_power_mw(Some(dram_mw_total.min(u64::from(u32::MAX)) as u32));
+        if dram_seen
+            && dram_mw_total <= MAX_RAPL_POWER_MW
+            && !frame.has_presence(PRESENCE_DRAM_POWER)
+        {
+            frame.set_dram_power_mw(Some(dram_mw_total as u32));
             count += 1;
         }
-        if ppt_seen && !frame.has_presence(PRESENCE_PPT_LIMIT) {
-            frame.set_ppt_limit_mw(Some(ppt_mw_total.min(u64::from(u32::MAX)) as u32));
+        if ppt_seen && ppt_mw_total <= MAX_RAPL_POWER_MW && !frame.has_presence(PRESENCE_PPT_LIMIT)
+        {
+            frame.set_ppt_limit_mw(Some(ppt_mw_total as u32));
             count += 1;
         }
         count
     }
 
     fn sample_cpufreq(&self, frame: &mut IngestFrameV1, sysfs: &dyn SysfsAccess) -> usize {
+        // If a primary provider already reported either core_mhz_avg or core_mhz_max
+        // (e.g. `turbostat` sets `core_mhz_avg` only), skip sysfs cpufreq entirely so
+        // native-linux never shadows the primary frequency in downstream consumers
+        // using `core_mhz_max_opt().or_else(|| core_mhz_avg_opt())`.
+        if frame.has_presence(PRESENCE_CORE_MHZ_AVG) || frame.has_presence(PRESENCE_CORE_MHZ_MAX) {
+            return 0;
+        }
+
         let Ok(entries) = sysfs.list_dir("sys/devices/system/cpu") else {
             return 0;
         };
@@ -326,7 +378,7 @@ impl NativeLinuxProvider {
             let Ok(khz) = raw.trim().parse::<u64>() else {
                 continue;
             };
-            if khz == 0 {
+            if !(MIN_CPUFREQ_KHZ..=MAX_CPUFREQ_KHZ).contains(&khz) {
                 continue;
             }
             sum_khz += u128::from(khz);
@@ -396,6 +448,200 @@ impl NativeLinuxProvider {
         frame.set_mem_used_bp(Some(bp));
         1
     }
+}
+
+/// Pure-Rust zero-subprocess probe summarizing native Linux sysfs telemetry sources
+/// (CPU temperature hwmon/thermal_zone chip, RAPL powercap availability, and cpufreq).
+pub fn probe_sysfs_sensor_summary(sysfs: &dyn SysfsAccess) -> String {
+    let hwmon_temp = probe_cpu_temp_source(sysfs);
+    let powercap = if probe_powercap_present(sysfs) {
+        "ok"
+    } else {
+        "absent"
+    };
+    let cpufreq = if probe_cpufreq_present(sysfs) {
+        "ok"
+    } else {
+        "absent"
+    };
+    format!("hwmon_temp={hwmon_temp}, powercap={powercap}, cpufreq={cpufreq}")
+}
+
+fn is_known_cpu_hwmon_chip(chip: &str) -> bool {
+    chip.contains("k10temp") || chip.contains("coretemp") || chip.contains("zenpower")
+}
+
+fn probe_cpu_temp_source(sysfs: &dyn SysfsAccess) -> String {
+    let mut cpu_chips: BTreeSet<String> = BTreeSet::new();
+    let mut saw_anonymous_hwmon = false;
+
+    if let Ok(entries) = sysfs.list_dir("sys/class/hwmon") {
+        for hwmon in entries {
+            if !hwmon.starts_with("hwmon") {
+                continue;
+            }
+            let base = format!("sys/class/hwmon/{hwmon}");
+            let chip_name = sysfs
+                .read_to_string(&format!("{base}/name"))
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+
+            let mut saw_any_temp_input = false;
+            let mut has_valid_cpu_temp = false;
+            let mut has_anon_temp = false;
+
+            if let Ok(files) = sysfs.list_dir(&base) {
+                for file in files {
+                    let Some(prefix) = file.strip_suffix("_input") else {
+                        continue;
+                    };
+                    if !prefix.starts_with("temp") {
+                        continue;
+                    }
+                    saw_any_temp_input = true;
+                    let valid = match sysfs.read_to_string(&format!("{base}/{file}")) {
+                        Ok(raw_val) => raw_val
+                            .trim()
+                            .parse::<i32>()
+                            .is_ok_and(|mc| (-50_000..=200_000).contains(&mc)),
+                        Err(OsError::PermissionDenied(_)) => true,
+                        Err(_) => false,
+                    };
+                    if !valid {
+                        continue;
+                    }
+                    let label = sysfs
+                        .read_to_string(&format!("{base}/{prefix}_label"))
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .unwrap_or_default();
+
+                    if is_hwmon_dimm(&chip_name, &label) || is_hwmon_vrm(&chip_name, &label) {
+                        continue;
+                    }
+                    if is_hwmon_cpu(&chip_name, &label) {
+                        has_valid_cpu_temp = true;
+                    } else if chip_name.is_empty() && label.is_empty() {
+                        has_anon_temp = true;
+                    }
+                }
+            }
+
+            if has_valid_cpu_temp || (!saw_any_temp_input && is_known_cpu_hwmon_chip(&chip_name)) {
+                if !chip_name.is_empty() {
+                    cpu_chips.insert(chip_name);
+                } else {
+                    saw_anonymous_hwmon = true;
+                }
+            } else if has_anon_temp {
+                saw_anonymous_hwmon = true;
+            }
+        }
+    }
+
+    if !cpu_chips.is_empty() {
+        return cpu_chips.into_iter().collect::<Vec<_>>().join("+");
+    }
+    if saw_anonymous_hwmon {
+        return "hwmon".to_string();
+    }
+    if read_thermal_zone_cpu_temp_mc(sysfs).is_some() {
+        return "thermal_zone".to_string();
+    }
+    "absent".to_string()
+}
+
+fn probe_powercap_present(sysfs: &dyn SysfsAccess) -> bool {
+    let Ok(entries) = sysfs.list_dir("sys/class/powercap") else {
+        return false;
+    };
+    entries.into_iter().any(|entry| {
+        entry.starts_with("intel-rapl:")
+            && sysfs.exists(&format!("sys/class/powercap/{entry}/energy_uj"))
+    })
+}
+
+fn probe_cpufreq_present(sysfs: &dyn SysfsAccess) -> bool {
+    let Ok(entries) = sysfs.list_dir("sys/devices/system/cpu") else {
+        return false;
+    };
+    for entry in entries {
+        let Some(rest) = entry.strip_prefix("cpu") else {
+            continue;
+        };
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let path = format!("sys/devices/system/cpu/{entry}/cpufreq/scaling_cur_freq");
+        match sysfs.read_to_string(&path) {
+            Ok(raw)
+                if raw
+                    .trim()
+                    .parse::<u64>()
+                    .is_ok_and(|khz| (MIN_CPUFREQ_KHZ..=MAX_CPUFREQ_KHZ).contains(&khz)) =>
+            {
+                return true;
+            }
+            Err(OsError::PermissionDenied(_)) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_thermal_zone_cpu_specific(zone_type: &str) -> bool {
+    zone_type.contains("x86_pkg_temp")
+        || zone_type.contains("k10temp")
+        || zone_type.contains("coretemp")
+        || zone_type.contains("zenpower")
+        || zone_type.contains("tcpu")
+        || zone_type.contains("cpu")
+        || zone_type.contains("package")
+        || zone_type.contains("pkg")
+        || zone_type.contains("soc")
+}
+
+fn is_thermal_zone_acpitz(zone_type: &str) -> bool {
+    zone_type.contains("acpitz")
+}
+
+fn read_thermal_zone_cpu_temp_mc(sysfs: &dyn SysfsAccess) -> Option<i32> {
+    let entries = sysfs.list_dir("sys/class/thermal").ok()?;
+    let mut specific_max: Option<i32> = None;
+    let mut acpitz_max: Option<i32> = None;
+
+    for zone in entries {
+        if !zone.starts_with("thermal_zone") {
+            continue;
+        }
+        let base = format!("sys/class/thermal/{zone}");
+        let Ok(raw_type) = sysfs.read_to_string(&format!("{base}/type")) else {
+            continue;
+        };
+        let zone_type = raw_type.trim().to_ascii_lowercase();
+        let is_specific = is_thermal_zone_cpu_specific(&zone_type);
+        let is_acpi = !is_specific && is_thermal_zone_acpitz(&zone_type);
+        if !is_specific && !is_acpi {
+            continue;
+        }
+
+        let Ok(raw_temp) = sysfs.read_to_string(&format!("{base}/temp")) else {
+            continue;
+        };
+        let Ok(mc) = raw_temp.trim().parse::<i32>() else {
+            continue;
+        };
+        if !(-50_000..=200_000).contains(&mc) {
+            continue;
+        }
+
+        if is_specific {
+            update_max_i32(&mut specific_max, mc);
+        } else {
+            update_max_i32(&mut acpitz_max, mc);
+        }
+    }
+
+    specific_max.or(acpitz_max)
 }
 
 /// Compute microjoule delta handling a single counter wraparound at `max_range_uj`.
@@ -698,5 +944,272 @@ mod tests {
         let count = prov.sample_into_frame(&mut frame, &empty, &clock);
         assert_eq!(count, 0);
         assert_eq!(frame.presence_mask, 0);
+    }
+
+    #[test]
+    fn amd_k10temp_and_intel_coretemp_safe_max_across_labels() {
+        let clock = MockClock::from_secs(1_700_000_000, 10);
+
+        // AMD k10temp: Tctl / Tdie / Tccd* with out-of-range bogus entries filtered out
+        let mut amd_sysfs = MemSysfs::default();
+        amd_sysfs.set("sys/class/hwmon/hwmon0/name", "k10temp\n");
+        amd_sysfs.set("sys/class/hwmon/hwmon0/temp1_label", "Tctl\n");
+        amd_sysfs.set("sys/class/hwmon/hwmon0/temp1_input", "76500\n");
+        amd_sysfs.set("sys/class/hwmon/hwmon0/temp2_label", "Tdie\n");
+        amd_sysfs.set("sys/class/hwmon/hwmon0/temp2_input", "74000\n");
+        amd_sysfs.set("sys/class/hwmon/hwmon0/temp3_label", "Tccd1\n");
+        amd_sysfs.set("sys/class/hwmon/hwmon0/temp3_input", "81250\n");
+        amd_sysfs.set("sys/class/hwmon/hwmon0/temp4_label", "Tccd2\n");
+        amd_sysfs.set("sys/class/hwmon/hwmon0/temp4_input", "79000\n");
+        amd_sysfs.set("sys/class/hwmon/hwmon0/temp5_label", "Tccd3\n");
+        amd_sysfs.set("sys/class/hwmon/hwmon0/temp5_input", "255000\n"); // out of range
+        amd_sysfs.set("sys/class/hwmon/hwmon0/temp6_label", "Tccd4\n");
+        amd_sysfs.set("sys/class/hwmon/hwmon0/temp6_input", "-100000\n"); // out of range
+
+        let mut prov = NativeLinuxProvider::new();
+        let mut f_amd = IngestFrameV1::new_telemetry(1, "boot-amd", 10, 20);
+        prov.sample_into_frame(&mut f_amd, &amd_sysfs, &clock);
+        assert_eq!(f_amd.cpu_temp_max_mc_opt(), Some(81_250));
+
+        // Intel coretemp: Package id 0 + Core * + crit TjMax
+        let mut intel_sysfs = MemSysfs::default();
+        intel_sysfs.set("sys/class/hwmon/hwmon0/name", "coretemp\n");
+        intel_sysfs.set("sys/class/hwmon/hwmon0/temp1_label", "Package id 0\n");
+        intel_sysfs.set("sys/class/hwmon/hwmon0/temp1_input", "78000\n");
+        intel_sysfs.set("sys/class/hwmon/hwmon0/temp1_crit", "100000\n");
+        intel_sysfs.set("sys/class/hwmon/hwmon0/temp2_label", "Core 0\n");
+        intel_sysfs.set("sys/class/hwmon/hwmon0/temp2_input", "84500\n");
+        intel_sysfs.set("sys/class/hwmon/hwmon0/temp3_label", "Core 1\n");
+        intel_sysfs.set("sys/class/hwmon/hwmon0/temp3_input", "80000\n");
+
+        let mut f_intel = IngestFrameV1::new_telemetry(2, "boot-intel", 20, 30);
+        prov.sample_into_frame(&mut f_intel, &intel_sysfs, &clock);
+        assert_eq!(f_intel.cpu_temp_max_mc_opt(), Some(84_500));
+        assert_eq!(f_intel.tjmax_mc_opt(), Some(100_000));
+    }
+
+    #[test]
+    fn thermal_zone_fallback_handles_types_bounds_and_hwmon_precedence() {
+        let clock = MockClock::from_secs(1_700_000_000, 10);
+        let mut prov = NativeLinuxProvider::new();
+
+        // 1. Non-CPU zones + out-of-range CPU zone -> stays absent
+        let mut sysfs = MemSysfs::default();
+        sysfs.set("sys/class/thermal/thermal_zone0/type", "iwlwifi_1\n");
+        sysfs.set("sys/class/thermal/thermal_zone0/temp", "49000\n");
+        sysfs.set("sys/class/thermal/thermal_zone1/type", "nvme\n");
+        sysfs.set("sys/class/thermal/thermal_zone1/temp", "43000\n");
+        sysfs.set("sys/class/thermal/thermal_zone2/type", "x86_pkg_temp\n");
+        sysfs.set("sys/class/thermal/thermal_zone2/temp", "200001\n");
+        sysfs.set("sys/class/thermal/thermal_zone3/type", "cpu-thermal\n");
+        sysfs.set("sys/class/thermal/thermal_zone3/temp", "-50001\n");
+
+        let mut f1 = IngestFrameV1::new_telemetry(1, "boot-tz", 10, 20);
+        prov.sample_into_frame(&mut f1, &sysfs, &clock);
+        assert_eq!(f1.cpu_temp_max_mc_opt(), None);
+
+        // 2. acpitz fallback when no dedicated CPU zone exists
+        sysfs.set("sys/class/thermal/thermal_zone4/type", "acpitz\n");
+        sysfs.set("sys/class/thermal/thermal_zone4/temp", "55000\n");
+        let mut f2 = IngestFrameV1::new_telemetry(2, "boot-tz", 20, 30);
+        prov.sample_into_frame(&mut f2, &sysfs, &clock);
+        assert_eq!(f2.cpu_temp_max_mc_opt(), Some(55_000));
+
+        // 3. Dedicated CPU/package/SoC/tcpu zones take precedence over acpitz (even if acpitz is higher)
+        sysfs.set("sys/class/thermal/thermal_zone4/temp", "85000\n");
+        sysfs.set("sys/class/thermal/thermal_zone5/type", "x86_pkg_temp\n");
+        sysfs.set("sys/class/thermal/thermal_zone5/temp", "67500\n");
+        sysfs.set("sys/class/thermal/thermal_zone6/type", "SoC-thermal\n");
+        sysfs.set("sys/class/thermal/thermal_zone6/temp", "69000\n");
+        sysfs.set("sys/class/thermal/thermal_zone7/type", "TCPU\n");
+        sysfs.set("sys/class/thermal/thermal_zone7/temp", "71250\n");
+        let mut f3 = IngestFrameV1::new_telemetry(3, "boot-tz", 30, 40);
+        prov.sample_into_frame(&mut f3, &sysfs, &clock);
+        assert_eq!(f3.cpu_temp_max_mc_opt(), Some(71_250));
+
+        // 4. hwmon CPU sensor wins over thermal_zone when both exist
+        sysfs.set("sys/class/hwmon/hwmon0/name", "k10temp\n");
+        sysfs.set("sys/class/hwmon/hwmon0/temp1_label", "Tctl\n");
+        sysfs.set("sys/class/hwmon/hwmon0/temp1_input", "64000\n");
+        let mut f4 = IngestFrameV1::new_telemetry(4, "boot-tz", 40, 50);
+        prov.sample_into_frame(&mut f4, &sysfs, &clock);
+        assert_eq!(f4.cpu_temp_max_mc_opt(), Some(64_000));
+    }
+
+    #[test]
+    fn cpufreq_guard_never_shadows_primary_core_frequency() {
+        let clock = MockClock::from_secs(1_700_000_000, 10);
+        let mut sysfs = MemSysfs::default();
+        sysfs.set(
+            "sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq",
+            "3200000\n",
+        );
+        sysfs.set(
+            "sys/devices/system/cpu/cpu1/cpufreq/scaling_cur_freq",
+            "3600000\n",
+        );
+        sysfs.set("sys/class/hwmon/hwmon0/name", "k10temp\n");
+        sysfs.set("sys/class/hwmon/hwmon0/temp1_input", "73000\n");
+        sysfs.set(
+            "proc/meminfo",
+            "MemTotal: 100000 kB\nMemAvailable: 70000 kB\n",
+        );
+
+        let mut prov = NativeLinuxProvider::new();
+
+        // Case 1: Primary (e.g. turbostat) populated core_mhz_avg=4800 only -> must NOT write core_mhz_max!
+        let mut f_avg = IngestFrameV1::new_telemetry(1, "boot-freq", 10, 20);
+        f_avg.set_core_mhz_avg(Some(4800));
+        let added_avg = prov.backfill_missing_fields(&mut f_avg, &sysfs, &clock);
+        assert_eq!(added_avg, 2); // cpu_temp + mem_used only
+        assert_eq!(f_avg.core_mhz_avg_opt(), Some(4800));
+        assert_eq!(f_avg.core_mhz_max_opt(), None);
+        assert_eq!(f_avg.cpu_temp_max_mc_opt(), Some(73_000));
+        assert_eq!(f_avg.mem_used_bp_opt(), Some(3000));
+
+        // Case 2: Primary populated core_mhz_max=5100 only -> must NOT write core_mhz_avg!
+        let mut f_max = IngestFrameV1::new_telemetry(2, "boot-freq", 20, 30);
+        f_max.set_core_mhz_max(Some(5100));
+        let added_max = prov.backfill_missing_fields(&mut f_max, &sysfs, &clock);
+        assert_eq!(added_max, 2);
+        assert_eq!(f_max.core_mhz_max_opt(), Some(5100));
+        assert_eq!(f_max.core_mhz_avg_opt(), None);
+
+        // Case 3: Neither frequency present -> cpufreq populates both avg and max
+        let mut f_none = IngestFrameV1::new_telemetry(3, "boot-freq", 30, 40);
+        let added_none = prov.backfill_missing_fields(&mut f_none, &sysfs, &clock);
+        assert_eq!(added_none, 4);
+        assert_eq!(f_none.core_mhz_avg_opt(), Some(3400));
+        assert_eq!(f_none.core_mhz_max_opt(), Some(3600));
+    }
+
+    #[test]
+    fn probe_sysfs_sensor_summary_reports_hwmon_thermal_powercap_cpufreq() {
+        let empty = MemSysfs::default();
+        assert_eq!(
+            probe_sysfs_sensor_summary(&empty),
+            "hwmon_temp=absent, powercap=absent, cpufreq=absent"
+        );
+
+        let mut amd = MemSysfs::default();
+        amd.set("sys/class/hwmon/hwmon0/name", "k10temp\n");
+        amd.set("sys/class/hwmon/hwmon0/temp1_label", "Tctl\n");
+        amd.set("sys/class/hwmon/hwmon0/temp1_input", "70000\n");
+        amd.set(
+            "sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq",
+            "4100000\n",
+        );
+        assert_eq!(
+            probe_sysfs_sensor_summary(&amd),
+            "hwmon_temp=k10temp, powercap=absent, cpufreq=ok"
+        );
+
+        let mut intel_2s = MemSysfs::default();
+        intel_2s.set("sys/class/hwmon/hwmon0/name", "coretemp\n");
+        intel_2s.set("sys/class/hwmon/hwmon0/temp1_input", "65000\n");
+        intel_2s.set("sys/class/hwmon/hwmon1/name", "coretemp\n");
+        intel_2s.set("sys/class/hwmon/hwmon1/temp1_input", "67000\n");
+        intel_2s.set("sys/class/powercap/intel-rapl:0/energy_uj", "123456\n");
+        intel_2s.set(
+            "sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq",
+            "3800000\n",
+        );
+        assert_eq!(
+            probe_sysfs_sensor_summary(&intel_2s),
+            "hwmon_temp=coretemp, powercap=ok, cpufreq=ok"
+        );
+
+        let mut tz_only = MemSysfs::default();
+        tz_only.set("sys/class/hwmon/hwmon0/name", "jc42\n");
+        tz_only.set("sys/class/hwmon/hwmon0/temp1_input", "42000\n");
+        tz_only.set("sys/class/thermal/thermal_zone0/type", "x86_pkg_temp\n");
+        tz_only.set("sys/class/thermal/thermal_zone0/temp", "61000\n");
+        assert_eq!(
+            probe_sysfs_sensor_summary(&tz_only),
+            "hwmon_temp=thermal_zone, powercap=absent, cpufreq=absent"
+        );
+    }
+
+    #[test]
+    fn rapl_ppt_and_cpufreq_enforce_physical_sanity_bounds() {
+        let clock = MockClock::from_secs(1_700_000_000, 100);
+        let mut prov = NativeLinuxProvider::new();
+
+        // 1. Out-of-range PPT limit (< 1000 uW and > 5000 W) and out-of-range cpufreq (< 100 MHz, > 15 GHz)
+        let mut sysfs = MemSysfs::default();
+        sysfs.set("sys/class/powercap/intel-rapl:0/name", "package-0\n");
+        sysfs.set("sys/class/powercap/intel-rapl:0/energy_uj", "10000000\n");
+        sysfs.set(
+            "sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw",
+            "999\n",
+        );
+        sysfs.set(
+            "sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq",
+            "99999\n",
+        );
+        sysfs.set(
+            "sys/devices/system/cpu/cpu1/cpufreq/scaling_cur_freq",
+            "15000001\n",
+        );
+
+        let mut f1 = IngestFrameV1::new_telemetry(1, "boot-bounds", clock.now_monotonic_ns(), 0);
+        prov.sample_into_frame(&mut f1, &sysfs, &clock);
+        assert_eq!(
+            f1.ppt_limit_mw_opt(),
+            None,
+            "999 uW must not truncate to 0 mW"
+        );
+        assert_eq!(f1.core_mhz_avg_opt(), None);
+        assert_eq!(f1.core_mhz_max_opt(), None);
+        assert_eq!(
+            probe_sysfs_sensor_summary(&sysfs),
+            "hwmon_temp=absent, powercap=ok, cpufreq=absent"
+        );
+
+        // 2. Implausible RAPL power spike (> 5000 W over tiny dt_ns) + > 5000 W PPT limit rejected
+        clock.advance_ms(1); // 1 ms
+        sysfs.set("sys/class/powercap/intel-rapl:0/energy_uj", "20000000\n"); // +10 J / 1 ms = 10,000 W > 5000 W!
+        sysfs.set(
+            "sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw",
+            "5000000001\n",
+        );
+        let mut f2 = IngestFrameV1::new_telemetry(2, "boot-bounds", clock.now_monotonic_ns(), 0);
+        prov.sample_into_frame(&mut f2, &sysfs, &clock);
+        assert_eq!(
+            f2.pkg_power_mw_opt(),
+            None,
+            "> 5000 W RAPL glitch must be discarded"
+        );
+        assert_eq!(
+            f2.ppt_limit_mw_opt(),
+            None,
+            "> 5000 W PPT limit must be discarded"
+        );
+
+        // 3. Exact boundary values (1000 uW = 1 mW, 5000 W RAPL, 100 MHz..15 GHz cpufreq) accepted
+        clock.advance_secs(1);
+        sysfs.set("sys/class/powercap/intel-rapl:0/energy_uj", "5020000000\n"); // +5000 J / 1 s = 5000 W
+        sysfs.set(
+            "sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw",
+            "5000000000\n",
+        );
+        sysfs.set(
+            "sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq",
+            "100000\n",
+        );
+        sysfs.set(
+            "sys/devices/system/cpu/cpu1/cpufreq/scaling_cur_freq",
+            "15000000\n",
+        );
+        let mut f3 = IngestFrameV1::new_telemetry(3, "boot-bounds", clock.now_monotonic_ns(), 0);
+        prov.sample_into_frame(&mut f3, &sysfs, &clock);
+        assert_eq!(f3.pkg_power_mw_opt(), Some(5_000_000));
+        assert_eq!(f3.ppt_limit_mw_opt(), Some(5_000_000));
+        assert_eq!(f3.core_mhz_avg_opt(), Some(7550));
+        assert_eq!(f3.core_mhz_max_opt(), Some(15_000));
+        assert_eq!(
+            probe_sysfs_sensor_summary(&sysfs),
+            "hwmon_temp=absent, powercap=ok, cpufreq=ok"
+        );
     }
 }

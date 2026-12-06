@@ -5,7 +5,7 @@
 English | [简体中文](README.zh-CN.md)
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Version: 0.4.1](https://img.shields.io/badge/Version-0.4.1-brightgreen.svg)](CHANGELOG.md)
+[![Version: 0.5.0](https://img.shields.io/badge/Version-0.5.0-brightgreen.svg)](CHANGELOG.md)
 
 `hwbox` is a single static Rust binary for Linux servers and workstations. It runs continuously with minimal overhead to record pre-crash power, thermal, clock, voltage, and throttle telemetry into a fixed-size local ring buffer (and optional remote authenticated UDP mirrors), automatically harvests multi-source firmware and kernel evidence on the next boot, classifies why a machine rebooted across a deterministic **P0–P4** hierarchy, and produces a one-command triage report or redacted support bundle.
 
@@ -41,7 +41,7 @@ When a Linux server suddenly resets under load, critical clues are scattered acr
 | **Safe IPMI & NVMe Probing** | `/dev/ipmi0` disables unsolicited event queuing (`IPMICTL_SET_GETS_EVENTS_CMD(0)`) and sends only 6 read-only commands (`2 s` per command, `15 s` total session deadline). NVMe opens `/dev/nvme*` with `O_RDONLY \| O_CLOEXEC` and sets `RAE=1` (bit 15 of CDW10) so SMART/Error Log alerts are never cleared. |
 | **Memory-Safety Boundary** | `#![forbid(unsafe_code)]` enforced on `hwbox-proto`, `hwbox-decode`, `hwbox-cli`, and `examples/`. Only `hwbox-os` contains audited OS/ioctl `unsafe` wrappers (`0` `transmute`, `0` inline `asm!`). |
 | **Zero Heavy Runtime Dependencies** | Single statically linked `x86_64-unknown-linux-musl` ELF64 binary (`lto = "fat"`, `panic = "abort"`). No async runtime (`tokio`/`async-std`), no SQLite, no shared library (`glibc`) dependencies. |
-| **Bounded Resource Footprint** | `hwbox-watch.service` enforces `MemoryMax=64M`, `CPUQuota=5%`, `ProtectSystem=strict`, `ProtectHome=true`, `PrivateTmp=true`, and `NoNewPrivileges=true`. `hwbox-receiver.service` adds `PrivateDevices=true`, `LockPersonality=true`, `CapabilityBoundingSet=`, `RestrictAddressFamilies=AF_INET AF_INET6`, and `MemoryMax=128M`. |
+| **Bounded Resource Footprint** | Base units (`hwbox-{watch,collect,receiver}.service`) use strictly universal `systemd 219–256` directives (`ProtectSystem=full`, `ProtectHome=true`, `PrivateTmp=true`, `NoNewPrivileges=true`, `CPUQuota=5%`, `RuntimeDirectory=hwbox`; receiver adds `PrivateDevices=true`, `CapabilityBoundingSet=`, `RestrictAddressFamilies=AF_INET AF_INET6`). Post-install automatically deploys version-conditional `10-hwbox-hardening.conf` drop-ins from `/usr/share/hwbox/systemd/`: full hardening (`MemoryMax=64M/128M`, `ProtectSystem=strict`, `StateDirectory`, `ReadWritePaths`, `LockPersonality=true`, `AmbientCapabilities=`) on `systemd >= 235`, and EL7-clean `MemoryLimit=64M/128M` on `systemd < 235` (zero CentOS 7.9 unit parse warnings). |
 | **Cross-Distro Compatibility** | Verified in CI across **8 distributions** (`tests/distro_smoke.sh`): CentOS 7.9, Rocky Linux 8, Rocky Linux 9, Rocky Linux 10 (RPM with `w2.xzdio` payload and `AutoReqProv: no`), Debian 12, Ubuntu 22.04, Ubuntu 24.04, and Ubuntu 26.04 (DEB with `-Zxz`). |
 
 ---
@@ -113,11 +113,14 @@ While the `P0`–`P4` `Verdict` tells you *what* triggered the reset, `hwbox v0.
 - **Reading `hwbox triage` Attribution Output**:
   - **`[1/6] VERDICT & CONFLICTS`** prints `Attribution: <class> (confidence=<level>, scores: sw=.. oc=.. stock=.. ops=..)`, `Attr Reason:`, and the top 5 signed `Attr Evidence` rules (`+35 oc_posture_active`, `+25 oc_load_waveform`, `-45 oc_contradicted_by_peripheral`, etc.).
   - **`[2/6] BOOT CONTINUITY`** appends cross-boot `History Pattern:` (bounded scan of up to `10` stored incidents, deduplicated per crash boot).
-  - **`[3/6] HARDWARE RESET & BMC`** appends `OC Posture:` (status + signals; normal Turbo/PBO boost alone never marks `overclocked`), `Hardware Health:` (`ECC | NVMe | PCIe | PSU | ThermalMargin`), plus `MCA Faults:` and `Software Faults:` summaries when present.
+  - **`[3/6] HARDWARE RESET & BMC`** appends `OC Posture:` (status + signals; normal Turbo/PBO boost alone never marks `overclocked`), `Hardware Health:` (`ECC | NVMe | PCIe | PSU | ThermalMargin`), plus `MCA Faults:`, `Software Faults:`, and `Userspace Crashes:` (`v0.5.0+`) summaries when present.
   - **`[4/6] PRE-DEATH BLACKBOX`** shows `{slope_window_s}s dPkg Power` / `dCPU Busy` and `Load Waveform:`.
 
-### Key Forensic Precision Guarantees (v0.4.1)
+### Key Forensic Precision Guarantees (v0.5.0)
 
+- **Userspace Crash Storm Detection & Core-Kernel GPF / Invalid-Opcode SDC (`v0.5.0`)**:
+  - **Userspace Crash Storm (`report.userspace_crashes`)**: Scans kernel-emitted `SIGSEGV` (`segfault at ...`), `SIGILL` (`trap invalid opcode` / `unhandled signal 4`), and `SIGBUS` (`unhandled signal 7` / `trap bus error`) lines across overlapping log sources (deduplicating identical lines across sources without suppressing within-source repetitions). Excludes NULL-pointer dereferences (`addr < 0x10000`) from `pointer_anomaly_count` and sets `suspected_hw_storm = true` strictly when: (1) `>= 2` distinct binaries crash (`multi_binary_crash_storm`), (2) `sigill_count >= 2` (`repeated_invalid_opcode`), or (3) `total_crashes >= 3 && pointer_anomaly_count >= 1` (`repeated_crash_with_pointer_anomaly`). Single-binary NULL-deref bugs never trigger a false hardware storm. Confirmed storms add `+20 oc_userspace_crash_storm` and `+15 stock_userspace_crash_storm` (when no peripheral/thermal defect is present) without overriding P1/P2/P3 verdicts.
+  - **Core-Kernel GPF & Isolated Invalid-Opcode SDC**: Expands `software_fault.rs` pure core-kernel SDC (`culprit_module == None`) with `non_canonical_gpf_core_kernel` (inspects `CR2` and `RAX`..`R15` GPRs on kernel-mode `general protection fault:`, strictly excluding userspace `traps: ... general protection fault`) and `invalid_opcode_core_kernel` (isolated kernel-mode `invalid opcode: 0000` with a strict **`±10`-line `BUG()` / `WARN_ON()` / `cut here` `UD2` exclusion** so intentional kernel software assertions never false-trigger hardware SDC).
 - **Core Kernel Pointer SDC Heuristic & 2-Tier Module Attribution (`v0.4.1`)**: Parses both `RIP:` and legacy EL7 `IP:` lines across a 40-line Oops window and resolves `culprit_module` strictly from the faulting IP line or `Call Trace:` (never falling back to `Modules linked in:`; pure core-kernel crashes display `module=core_kernel`). On pure core-kernel Oops (`culprit_module == None`, canonical high-half stack `RSP >= 0xffff_8000_0000_0000`) while strictly excluding NULL-pointer dereferences (`CR2 < 0x10000`), `hwbox` detects upper-32-bit zeroing (`upper_32bit_zeroed_stack_ptr`) and single-bit pointer flips (`single_bit_flip_kernel_ptr`), flags `suspected_hw_corruption = true` (`[SUSPECTED_HW_SDC: ...]`), and replaces the `+70` software-only weight with balanced split weights (`+25 sw / +25 oc / +20 stock`) so hardware Vmin/SDC instability is never misattributed as `software_kernel (high)`.
 - **Stale `/var/crash` Kdump Anti-Reuse (`v0.4.1`)**: Combines a bounded cross-boot ownership ledger (`<state_dir>/kdump_ownership.json`, `<= 16 KiB`, 32 entries LRU, `0644`) with a temporal causality filter against `boot_continuity` (`prev_boot_start_s` / `prev_boot_end_s`). Historical `/var/crash` directories left on disk from earlier boots (or predating `prev_boot_start_s` by `> 60 s` / `prev_boot_end_s` by `> 10 min`) are excluded full-chain so they never poison subsequent unrelated reboots with false `P3` verdicts, while being audited in `report.stale_kdump_ignored` and `Stale Kdump:` (`collect --force` on the same boot keeps current-boot entries valid).
 - **Low-Latency Kernel Boot Parameters, Partial Stock Baseline & Marker-Skipping Status (`v0.4.1`)**: Safely probes `/proc/cmdline` (`<= 8 KiB`) for `idle=poll`, `mce=ignore_ce`, `nmi_watchdog=0`, `nosoftlockup`, and `noht` (surfaced in `report.kernel_cmdline_flags`, zero-subprocess `hwbox doctor`, and `triage`). When `idle=poll` is active and real `pkg_power_w` telemetry is absent, prevents pinned `~100%` CPU utilization from triggering a false `steady_high_load` waveform; when power/RAPL telemetry is absent on older kernels such as EL7 (`OcPosture.power_baseline_observed == false`), softens stock attribution weights (`-10 / +10` instead of full-stock `-30 / +25`); aligns APEI/HEST Firmware-First `pcie_aer` detection across `doctor` and `collect`; and skips trailing lifecycle marker frames when resolving `active_provider_kind`/`provider_state` in `api status` and `analyze --ring`.
@@ -146,9 +149,9 @@ For deeper internals, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs
 ## 3. Installation
 
 Pre-built release assets are published for `x86_64` Linux along with `SHA256SUMS`:
-- RPM: `hwbox-0.4.1-1.x86_64.rpm` (CentOS 7.9, Rocky Linux 8/9/10, RHEL 7–10, AlmaLinux)
-- DEB: `hwbox_0.4.1-1_amd64.deb` (Debian 12+, Ubuntu 22.04 / 24.04 / 26.04)
-- Static tarball: `hwbox-0.4.1-x86_64-unknown-linux-musl.tar.gz` (any Linux `x86_64` kernel, zero glibc dependency)
+- RPM: `hwbox-0.5.0-1.x86_64.rpm` (CentOS 7.9, Rocky Linux 8/9/10, RHEL 7–10, AlmaLinux)
+- DEB: `hwbox_0.5.0-1_amd64.deb` (Debian 12+, Ubuntu 22.04 / 24.04 / 26.04)
+- Static tarball: `hwbox-0.5.0-x86_64-unknown-linux-musl.tar.gz` (any Linux `x86_64` kernel, zero glibc dependency)
 
 Always verify checksums first:
 
@@ -160,27 +163,28 @@ sha256sum -c SHA256SUMS --ignore-missing
 
 ```bash
 # Rocky Linux 8/9/10 or RHEL 8+
-sudo dnf install ./hwbox-0.4.1-1.x86_64.rpm
+sudo dnf install ./hwbox-0.5.0-1.x86_64.rpm
 
 # CentOS 7.9
-sudo yum localinstall ./hwbox-0.4.1-1.x86_64.rpm
+sudo yum localinstall ./hwbox-0.5.0-1.x86_64.rpm
 ```
 
 ### Option B: DEB Package (Debian 12 / Ubuntu 22.04–26.04)
 
 ```bash
-sudo apt install ./hwbox_0.4.1-1_amd64.deb
+sudo apt install ./hwbox_0.5.0-1_amd64.deb
 # Or with dpkg directly (zero external runtime dependencies):
-sudo dpkg -i ./hwbox_0.4.1-1_amd64.deb
+sudo dpkg -i ./hwbox_0.5.0-1_amd64.deb
 ```
 
 ### Option C: Static musl Tarball (`install.sh` / `uninstall.sh`)
 
 ```bash
-tar -xzf hwbox-0.4.1-x86_64-unknown-linux-musl.tar.gz
-cd hwbox-0.4.1-x86_64-unknown-linux-musl
+tar -xzf hwbox-0.5.0-x86_64-unknown-linux-musl.tar.gz
+cd hwbox-0.5.0-x86_64-unknown-linux-musl
 
-# Install /usr/bin/hwbox, /etc/hwbox examples, state dirs, and systemd units
+# Install /usr/bin/hwbox, /etc/hwbox examples, state dirs, systemd units,
+# version-conditional hardening drop-ins, and 85-hwbox.preset.
 # Add --enable to immediately enable hwbox-collect.service and start hwbox-watch.service
 sudo ./deploy/packaging/install.sh --enable
 ```
@@ -188,13 +192,13 @@ sudo ./deploy/packaging/install.sh --enable
 `install.sh` flags:
 - `--bin PATH`: path to `hwbox` binary (auto-detected from tarball root or `target/`)
 - `--prefix DIR`: installation prefix (default `/usr`)
-- `--enable`: enable `hwbox-collect.service` and enable + start `hwbox-watch.service` (`hwbox-receiver.service` remains disabled by default)
+- `--enable`: apply `85-hwbox.preset` (or enable `hwbox-collect.service` & `hwbox-watch.service`) and start `hwbox-watch.service` (`hwbox-receiver.service` remains disabled by default)
 - `--no-systemd`: skip installing systemd unit files and calling `systemctl`
 
 To uninstall a tarball installation:
 
 ```bash
-sudo ./deploy/packaging/uninstall.sh          # preserves /etc/hwbox and /var/lib/hwbox
+sudo ./deploy/packaging/uninstall.sh          # preserves /etc/hwbox, /var/lib/hwbox, and custom drop-ins
 sudo ./deploy/packaging/uninstall.sh --purge  # also removes /etc/hwbox and /var/lib/hwbox
 ```
 
@@ -210,22 +214,28 @@ rustup target add x86_64-unknown-linux-musl
 cargo build --release --locked --target x86_64-unknown-linux-musl -p hwbox-cli
 ```
 
-### Enable Core Services (RPM / DEB Installs)
+### Systemd Hardening Drop-ins & Auto-Enable Preset (`v0.5.0+`)
 
-RPM and DEB packages install the systemd units without auto-enabling services so you can inspect `/etc/hwbox/hwbox.toml.example` first. To activate continuous blackbox recording and early-boot forensic collection:
+RPM and DEB packages ship **EL7 `systemd 219`-clean** base unit files plus version-conditional hardening templates under `/usr/share/hwbox/systemd/*.conf` and `/usr/lib/systemd/system-preset/85-hwbox.preset`:
+
+- **Automatic Version-Conditional Drop-ins**: Post-install inspects `systemctl --version` and writes `/etc/systemd/system/hwbox-{watch,collect,receiver}.service.d/10-hwbox-hardening.conf` (`*.hardening.conf` with `MemoryMax` / `ProtectSystem=strict` / `StateDirectory` / `ReadWritePaths` on `systemd >= 235`; `*.el7.conf` with `MemoryLimit` on EL7 `systemd < 235`). Clean uninstall removes **only** `10-hwbox-hardening.conf` and empty `.service.d` directories, preserving any custom user drop-ins (`override.conf`, etc.).
+- **Fresh-Install-Only Auto-Enable (`85-hwbox.preset`)**: On a **fresh** RPM/DEB install on a live systemd host, `systemctl preset hwbox-watch.service hwbox-collect.service` (falling back to `systemctl enable`) enables `hwbox-watch.service` and `hwbox-collect.service` automatically while keeping `hwbox-receiver.service` disabled. **Upgrades never alter your enabled or running service state.**
+- Start `hwbox-watch.service` right after fresh installation (or verify/customize `/etc/hwbox/hwbox.toml` first):
 
 ```bash
 # Optional: create a custom configuration file
 sudo cp /etc/hwbox/hwbox.toml.example /etc/hwbox/hwbox.toml
 
-# Enable early-boot forensic collection (runs automatically on next reboot)
-sudo systemctl enable hwbox-collect.service
+# Start continuous 1 Hz telemetry blackbox recorder immediately
+sudo systemctl start hwbox-watch.service
 
-# Enable and start continuous 1 Hz telemetry blackbox recorder
+# If installed in a non-systemd image or preset-overridden host, enable both explicitly:
+sudo systemctl enable hwbox-collect.service
 sudo systemctl enable --now hwbox-watch.service
 
-# Verify service health
+# Verify service health and zero-subprocess doctor readiness
 systemctl status hwbox-watch.service
+sudo hwbox doctor
 ```
 
 > **Note**: `hwbox-receiver.service` is only needed on a central collection host receiving remote UDP mirrors (see [Section 7](#7-remote-udp-mirroring--central-receiver-hwbox-receiverservice)). Leave it disabled on regular compute nodes.
@@ -267,7 +277,7 @@ sudo hwbox bundle --redact
 ```
 
 - `hwbox triage` auto-collects once if the current boot has not yet been collected (otherwise strictly read-only) and prints the verdict, boot continuity, hardware reset/BMC findings, pre-death last-10-second blackbox summary, previous-boot log tail, and doctor warnings.
-- `hwbox bundle --redact` packages `SUMMARY.txt`, `report.json`, bounded `raw/` snapshots, `doctor.json`, `api_status.json`, and redacted configs into a deterministic `.tar.gz` archive (e.g. `hwbox-bundle-redacted-host-<incident_id>.tar.gz`) and prints its SHA-256 checksum plus an inspection command.
+- `hwbox bundle --redact` packages `SUMMARY.txt`, `report.json`, bounded `raw/` snapshots, `doctor.json`, `api_status.json`, and redacted configs into a deterministic `.tar.gz` archive (e.g. `hwbox-bundle-redacted-host-<incident_id>.tar.gz`) and prints its SHA-256 checksum plus an inspection command. For recurring multi-reboot crashes or a live unstable host that has not rebooted yet, use `sudo hwbox bundle --last 5 --redact` or `sudo hwbox bundle --live --redact` (see [Section 5.2](#52-hwbox-bundle--full-scenario-one-click-support-archive)).
 
 ---
 
@@ -296,41 +306,53 @@ sudo hwbox triage [OPTIONS]
 - Renders 6 structured blocks:
   1. **Verdict & Conflicts**: Priority (`P0`–`P4`), category, confidence, `recovered_via`, evidence conflicts, `Stale Kdump:` audit notes (`v0.4.1+`, when historical `/var/crash` entries are ignored), plus `v0.4.0+` **Attribution** (`primary`, confidence, 4-way scores, `Attr Reason`, and Top 5 signed `Attr Evidence`).
   2. **Boot Continuity**: Previous boot ID, current boot ID, previous-boot last-seen timestamp, current-boot start timestamp, estimated outage gap, plus cross-boot **History Pattern** when historical boots exist.
-  3. **Hardware Reset & BMC**: Chipset reset status (AMD FCH `S5_RESET_STATUS` / Intel PCH / watchdog), BMC SEL summary (including dual-clock flag if detected), OOB `ipmi_si` hint when `/dev/ipmi0` is absent, `Kernel Cmdline:` diagnostic flags (`v0.4.1+`), plus **OC Posture**, **Hardware Health**, **MCA Faults**, and **Software Faults** (displaying `module=core_kernel` and `[SUSPECTED_HW_SDC: <reason>]` when triggered).
+  3. **Hardware Reset & BMC**: Chipset reset status (AMD FCH `S5_RESET_STATUS` / Intel PCH / watchdog), BMC SEL summary (including dual-clock flag if detected), OOB `ipmi_si` hint when `/dev/ipmi0` is absent, `Kernel Cmdline:` diagnostic flags (`v0.4.1+`), plus **OC Posture**, **Hardware Health**, **MCA Faults**, **Software Faults** (displaying `module=core_kernel` and `[SUSPECTED_HW_SDC: <reason>]` when triggered), and **Userspace Crashes** (`v0.5.0+`, showing signal counts, distinct binaries, and `[SUSPECTED_HW_SDC: <storm_reason>]` on hardware crash storms).
   4. **Pre-Death Blackbox (Last 10s)**: Peak/average power, CPU/DIMM/VRM temperatures, clocks, voltage, utilization, adaptive `{slope_window_s}s` power/CPU deltas, **Load Waveform**, throttle flags (`(none)` vs `(not reported by provider)`), missing metrics list, plus an optional frame-by-frame table when `--frames [N]` is given.
   5. **Prev Boot Last Words**: Condensed previous-boot kernel/journal tail with repetitive spam-line folding.
   6. **Doctor Warnings**: Zero-subprocess host readiness warnings affecting forensic coverage.
 
 ---
 
-### 5.2 `hwbox bundle` — Self-Contained Support Archive
+### 5.2 `hwbox bundle` — Full-Scenario One-Click Support Archive
 
 ```bash
 sudo hwbox bundle [latest|<incident_id>] [OPTIONS]
 ```
 
+#### Full-Scenario Quick Reference (`v0.5.0+`)
+
+| Scenario | Recommended Command | Archive Root & Key Contents |
+| :--- | :--- | :--- |
+| **Single crash (default)** | `sudo hwbox bundle --redact` | `<incident_id>/`: `SUMMARY.txt`, `report.json`, `raw/*`, `doctor.json`, `api_status.json`, redacted configs |
+| **Specific historical incident** | `sudo hwbox bundle --incident <ID> --redact` | `<incident_id>/`: read-only export of a specific stored incident |
+| **Multi-reboot crash series** | `sudo hwbox bundle --last 5 --redact` | `hwbox-bundle-last{N}-{YYYYMMDDTHHMMSSZ}/`: `INDEX.txt`, `index.json` (`BundleIndexV1`), unified cross-incident redaction, `incidents/<id>/{SUMMARY.txt, report.json, raw/*}` |
+| **Live unstable host (no reboot)** | `sudo hwbox bundle --live --redact` | `hwbox-live-{YYYYMMDDTHHMMSSZ}-{boot8}/`: **strictly read-only** (zero writes to `incidents/` / `kdump_ownership.json` / `last_boot_id`), `LIVE_SUMMARY.txt`, `live_report.json` (`LiveSnapshotV1`), `raw/live_kernel_tail.log` (`<= 256 KiB`), `raw/mcelog_tail.log`, `raw/blackbox_live_tail.ring` |
+| **Include complete multi-boot ring** | `sudo hwbox bundle --last 3 --full-ring --redact` | Adds `raw/blackbox_full.ring` (`<= 16 MiB` regular non-symlink) and `raw/blackbox_boots.txt` to any of the above modes |
+
+#### All Options
+
 | Option | Description |
 | :--- | :--- |
-| `[latest\|<incident_id>]` | Target incident (default: `latest`). Auto-collects once if current boot is uncollected unless `--no-collect` or an explicit `<incident_id>` is provided. |
-| `-o`, `--output <PATH>` | Explicit destination `.tar.gz` path. When omitted, defaults to `./hwbox-bundle-redacted-host-<id>.tar.gz` (with `--redact`) or `./hwbox-bundle-<host>-<id>.tar.gz` (with `--raw-id`), falling back to `/tmp/` if the current directory is not writable. |
-| `--redact` | **Default (safe-by-default)**. Redacts hostnames (`REDACTED-HOST`), serial numbers, and sensitive identifiers inside `report.json`, `SUMMARY.txt`, `raw/`, and configs. |
+| `[latest\|<incident_id>]` | Target incident (default: `latest`). Auto-collects once if current boot is uncollected unless `--no-collect` or an explicit `<incident_id>` is provided. Mutually exclusive with `--last` and `--live`. |
+| `--incident <ID>` | Explicit incident ID selector (equivalent to positional `<incident_id>`; mutually exclusive with `--last` and `--live`). |
+| `--last <1..=10>` | Package the newest up to `N` stored incidents (`1`–`10`) into a unified cross-boot archive with `INDEX.txt` and `index.json` (`BundleIndexV1`). Auto-collects current boot once unless `--no-collect` is set. Mutually exclusive with `--live` and explicit incident IDs. |
+| `--live` | Capture a **strictly read-only** live-host diagnostic snapshot without modifying `incidents/`, `kdump_ownership.json`, or `last_boot_id`. Ideal when a machine exhibits live userspace segfault storms, MCE/EDAC warnings, or thermal throttling before rebooting. Mutually exclusive with `--last` and explicit incident IDs. |
+| `--full-ring` | Embed the full `<state_dir>/blackbox.ring` (`<= 16 MiB`, regular non-symlink enforced) as `raw/blackbox_full.ring` plus a boot inventory in `raw/blackbox_boots.txt`. Combinable with single-incident, `--last <N>`, or `--live`. |
+| `-o`, `--output <PATH>` | Explicit destination `.tar.gz` path. When omitted, writes an auto-named archive in cwd (falling back to `/tmp/` if cwd is not writable). |
+| `--redact` | **Default (safe-by-default)**. Scrubs hostnames (`REDACTED-HOST`), serial numbers (across JSON, logs, `INDEX.txt`, `LIVE_SUMMARY.txt`, and `blackbox_boots.txt`), and binary serial dumps (`REDACTION_NOTICE.txt`). |
 | `--raw-id` | Preserve hostnames and hardware serial numbers for internal fleet debugging (mutually exclusive with `--redact`). |
 | `--no-collect` | Never trigger auto-collection; bundle only existing stored incidents. |
 | `--config <PATH>` | Override `/etc/hwbox/hwbox.toml`. |
 | `--state-dir <DIR>` | Override `/var/lib/hwbox`. |
 
-**Archive Layout (Deterministic `mtime=0`, `uid=0`, `gid=0`, rooted under `<incident_id>/`)**:
-- `SUMMARY.txt` — Human-readable triage summary for immediate review without JSON tooling.
-- `report.json` — Full incident report conforming to [schemas/report-v1.schema.json](schemas/report-v1.schema.json).
-- `raw/*` — Bounded raw evidence snapshots collected with the incident (`blackbox_prev_tail.ring`, `prev_boot_journal_tail.log`, `prev_boot_kernel_err.log`, `curr_boot_kernel_head.log`, `wtmp_recent.json`, `hwmon_snapshot.txt`).
-- `doctor.json` — Zero-subprocess doctor check snapshot.
-- `api_status.json` — Live ring and provider status snapshot.
-- `config_redacted.toml` — Effective `hwbox.toml` with sensitive targets/paths redacted.
-- `providers_redacted/*.toml` — Loaded drop-in provider configs with sensitive arguments redacted.
+**Archive Layouts (Deterministic `mtime=0`, `uid=0`, `gid=0`)**:
+- **Single-Incident (`<incident_id>/`)**: `SUMMARY.txt`, `report.json` ([schemas/report-v1.schema.json](schemas/report-v1.schema.json)), `raw/*` (6 bounded snapshots), `doctor.json`, `api_status.json`, `config_redacted.toml`, `providers_redacted/*.toml` (plus `raw/blackbox_full.ring` & `raw/blackbox_boots.txt` when `--full-ring` is passed).
+- **Multi-Incident (`hwbox-bundle-last{N}-{YYYYMMDDTHHMMSSZ}/`)**: `INDEX.txt` (cross-incident timeline table `Seq | Incident ID | Boot ID | Verdict | Attribution | OC Posture | SDC | Summary` + history pattern + doctor warnings), `index.json` (`BundleIndexV1`), shared `doctor.json` / `api_status.json` / `config_redacted.toml` / `providers_redacted/*.toml`, per-incident `incidents/<id>/{SUMMARY.txt, report.json, raw/*}`, plus optional `raw/blackbox_full.ring` & `raw/blackbox_boots.txt`.
+- **Live Snapshot (`hwbox-live-{YYYYMMDDTHHMMSSZ}-{boot8}/`)**: `LIVE_SUMMARY.txt` (6 diagnostic blocks: Host & Uptime, Live Kernel & Userspace SDC, Hardware Health & OC Posture, Live Blackbox Tail, Doctor Warnings, Cmdline Flags), `live_report.json` (`LiveSnapshotV1`), `doctor.json`, `api_status.json`, `config_redacted.toml`, `providers_redacted/*.toml`, `raw/live_kernel_tail.log` (`<= 256 KiB`), `raw/mcelog_tail.log` (`<= 64 KiB`, if present), `raw/blackbox_live_tail.ring` (current-boot last ~5 min / up to 600 frames), plus optional `raw/blackbox_full.ring` & `raw/blackbox_boots.txt`.
 
-> **Absolute Zero-Read PSK Defense**: Under **every** flag combination—including `--raw-id`—`hwbox bundle` **never** opens or reads `remote_udp.psk_file`. Both `config_redacted.toml` and `doctor.json` inspect the PSK file via `symlink_metadata()` only (recording file existence and permission bits such as `0600`), making accidental PSK leakage structurally impossible.
+> **Absolute Zero-Read PSK Defense**: Under **every** mode and flag combination—including `--last`, `--live`, `--full-ring`, and `--raw-id`—`hwbox bundle` **never** opens or reads `remote_udp.psk_file`. Both `config_redacted.toml` and `doctor.json` inspect the PSK file via `symlink_metadata()` only (recording file existence and permission bits such as `0600`), making accidental PSK leakage structurally impossible.
 
-After creation, `hwbox bundle` prints the archive path, byte size, SHA-256 digest, and a ready-to-run verification command (`tar -tzf <path> && tar -xOzf <path> <incident_id>/SUMMARY.txt`).
+After creation, `hwbox bundle` prints the archive path, byte size, SHA-256 digest, and a ready-to-run verification command (`tar -tzf <path> && tar -xOzf <path> <root>/<SUMMARY|INDEX|LIVE_SUMMARY>.txt`).
 
 ---
 
@@ -344,7 +366,7 @@ After creation, `hwbox bundle` prints the archive path, byte size, SHA-256 diges
 sudo hwbox analyze [latest|<incident_id>] [--state-dir DIR] [--config PATH] [--json]
 ```
 
-Prints the full verdict, confidence, conflicts, cross-source correlations, chronological timeline, primary/secondary evidence entries, `blackbox_tail_summary`, and `SilentResetSummary` (when applicable). Pass `--json` to emit the structured JSON report.
+Prints the full verdict, confidence, conflicts, cross-source correlations, chronological timeline, primary/secondary evidence entries, `Userspace Crashes:` (`v0.5.0+`, when present), `blackbox_tail_summary`, and `SilentResetSummary` (when applicable). Pass `--json` to emit the structured JSON report.
 
 #### Mode 2: Offline Blackbox Ring Inspection (`--ring`)
 
@@ -369,12 +391,15 @@ sudo hwbox analyze --ring /var/lib/hwbox/blackbox.ring --boot-hash 0x1a2b3c4d5e6
 | `--boot-hash <HEX>` | Select a specific boot by hex hash (with or without `0x` prefix). |
 | `--tail-sec <1..300>` | Tail window length in seconds for summary statistics (default `10`). |
 | `--dump-frames [N]` | Print a tabular dump of the last `N` frames in the selected boot (default `15`, max `120`). |
+| `--idle-poll` | Explicitly apply the `idle=poll` load-waveform guard to an offline `.ring` file (requires `--ring`). |
+| `--no-host-cmdline` | Disable automatic host `/proc/cmdline` `idle=poll` detection when analyzing the local host's default `<state_dir>/blackbox.ring` (requires `--ring`). |
 | `--json` | Output structured JSON instead of formatted text. |
 
 **Output Interpretation Notes**:
 - Metrics that were not populated by the active provider (`presence_mask` bit `0`) are rendered as `-` (never fabricated as `0`).
 - `Throttle Flags` explicitly distinguishes `0x00000000 (none)` (provider reported throttle telemetry and no flags were active) from `0x00000000 (not reported by provider)` (`PRESENCE_THROTTLE` bit was unset).
 - `Missing Metrics` lists every metric absent from the selected tail window so operators immediately see telemetry coverage gaps.
+- **Host `/proc/cmdline` `idle=poll` Auto-Guard (`v0.5.0+`)**: When `--ring` points to the local host's active `<state_dir>/blackbox.ring` and neither `--idle-poll` nor `--no-host-cmdline` is passed, `hwbox` reads local `/proc/cmdline` and automatically applies the `idle=poll` guard if active, annotating `Load Waveform:` with `(host /proc/cmdline idle=poll applied)` (and setting `idle_poll_applied` / `host_cmdline_idle_poll_applied` in JSON). Third-party offline `.ring` files are never affected by the local host's cmdline unless `--idle-poll` is passed explicitly.
 
 ---
 
@@ -417,7 +442,7 @@ sudo hwbox doctor [--config PATH] [--json] [--state-dir DIR] [--test-providers]
 | `--config <PATH>` | Override `/etc/hwbox/hwbox.toml`. |
 | `--state-dir <DIR>` | Override `/var/lib/hwbox`. |
 
-- **Zero-subprocess default**: Without `--test-providers`, `hwbox doctor` spawns **zero** external subprocesses and safely inspects `/dev/ipmi0`, ACPI `BERT`/`data/BERT`, `pstore`, `kdump`, persistent `journald`, EDAC, PCIe AER (automatically downgrading missing kernel AER sysfs counters to `info` when APEI/HEST Firmware-First handling is active, sharing the same helpers as `collect`), `watchdog`, `lockdown`, `kernel_cmdline` (`v0.4.1+`: flags low-latency / diagnostic-suppressing boot parameters `idle=poll`, `mce=ignore_ce`, `nmi_watchdog=0`, `nosoftlockup`, `noht` as `info`), `blackbox_ring`, `remote_udp` (standalone `hwbox doctor` checks `0600` permissions and `>= 16`-byte PSK length, whereas `hwbox bundle` uses a strictly metadata-only check with zero `open()`/`read()` syscalls on `psk_file`), and provider registration status.
+- **Zero-subprocess default**: Without `--test-providers`, `hwbox doctor` spawns **zero** external subprocesses and safely inspects `/dev/ipmi0`, ACPI `BERT`/`data/BERT`, `pstore`, `kdump`, persistent `journald`, EDAC, PCIe AER (automatically downgrading missing kernel AER sysfs counters to `info` when APEI/HEST Firmware-First handling is active, sharing the same helpers as `collect`), `watchdog`, `lockdown`, `kernel_cmdline` (`v0.4.1+`: flags low-latency / diagnostic-suppressing boot parameters `idle=poll`, `mce=ignore_ce`, `nmi_watchdog=0`, `nosoftlockup`, `noht` as `info`), `systemd_units` (`v0.5.0+`: pure sysfs/filesystem check reporting `info` if units are not installed, `ok` when both `hwbox-watch.service` and `hwbox-collect.service` are enabled in `multi-user.target.wants`, or `warn` with an exact `systemctl enable` hint if either is missing), `blackbox_ring`, `remote_udp` (standalone `hwbox doctor` checks `0600` permissions and `>= 16`-byte PSK length, whereas `hwbox bundle` uses a strictly metadata-only check with zero `open()`/`read()` syscalls on `psk_file`), and provider registration status (including live `native-linux` sysfs sensor inventory `hwmon_temp=...`, `powercap=...`, `cpufreq=...`, and `backfill_from_native_linux=enabled|disabled`).
 - **Latency & cadence checks (`--test-providers`)**: Warns whenever a drop-in provider consumes `>= 55%` of `timeout_ms` or leaves `< 1500 ms` of headroom (with a recommended `timeout_ms`), and emits a cadence note when probe execution takes `>= 1400 ms`.
 
 ---
@@ -514,7 +539,21 @@ sudo hwbox receiver [OPTIONS]
 | **2** | `PROVIDER_EXEC_JSON` | `/etc/hwbox/providers.d/*.toml` & `/usr/lib/hwbox/providers.d/*.toml` | Trusted root-owned CLI probes returning JSON on stdout (Channel A). Sorted by ascending `priority` (lower value = higher priority). |
 | **3** | `PROVIDER_TURBOSTAT` | Resident `turbostat --Summary --quiet` | Auto-enabled when `turbostat` is in `PATH` and `enable_turbostat = true`. |
 | **4** | `PROVIDER_SENSORS` | `sensors -j` | Non-overwriting supplement filling any missing CPU/DIMM/VRM temperatures when `enable_sensors = true`. |
-| **5** | `PROVIDER_NATIVE` | Pure-Rust `/sys/class/hwmon`, `powercap`, `cpufreq`, `/proc/stat`, `/proc/meminfo` | Always-available zero-dependency fallback. |
+| **5** | `PROVIDER_NATIVE` | Pure-Rust `/sys/class/hwmon` (`k10temp`/`coretemp`), `thermal_zone*` CPU fallback, `powercap`, `cpufreq`, `/proc/stat`, `/proc/meminfo` | Always-available zero-dependency fallback and field-level backfill source (`v0.5.0+`). |
+
+### Field-Level Native Linux Telemetry Backfill (`v0.5.0+`)
+
+When a higher-priority provider (`PROVIDER_INGEST`, `PROVIDER_EXEC_JSON`, or `PROVIDER_TURBOSTAT`) succeeds but omits certain channels (leaving their `presence_mask` bits at `0`), `hwbox watch` automatically fills ONLY the missing fields from pure-Rust `native_linux` (`hwmon` `k10temp`/`coretemp`, `sys/class/thermal/thermal_zone*` CPU fallback, `intel-rapl`, `cpufreq`, `/proc/stat`, `/proc/meminfo`):
+
+```toml
+# /etc/hwbox/hwbox.toml (default: true; omit [telemetry] to keep enabled)
+[telemetry]
+backfill_from_native_linux = true
+```
+
+- **Strict non-overwrite guarantee**: Primary provider values are NEVER overwritten; if the primary provider already reports either `core_mhz_avg` or `core_mhz_max`, `native_linux` skips `cpufreq` completely so primary frequencies are never shadowed.
+- **Preserved identity & clean `SIGTERM`**: `provider_kind` and `provider_state` always reflect the primary provider (never fabricated as `fallback`), and pending `SIGTERM`/`SIGINT` immediately skips backfill.
+- **Opt-out & inspection**: Set `backfill_from_native_linux = false` to disable backfill after Level 1–3 succeeds; run `sudo hwbox doctor` to inspect `native-linux` sysfs sensor inventory and active backfill state.
 
 ### Ready-to-Copy Drop-In Example (`/etc/hwbox/providers.d/10-monitor.toml`)
 
@@ -758,7 +797,7 @@ sudo hwbox analyze --ring /var/lib/hwbox/receiver/node-01/blackbox.ring --tail-s
 ### SELinux & CentOS 7.9 (EL7) Notes
 
 - **SELinux**: Because `hwbox` installs under standard FHS locations (`/usr/bin/hwbox`, `/etc/hwbox`, `/var/lib/hwbox`, `/run/hwbox`) and uses only read-only sysfs/procfs/device reads, default `targeted` SELinux policy on Rocky Linux 8/9/10 works out of the box. If you place a custom drop-in binary outside `/usr/local/bin` or `/usr/bin`, ensure it has an executable label (`bin_t`, e.g. `chcon -t bin_t /path/to/probe` or `semanage fcontext` + `restorecon`).
-- **CentOS 7.9 (EL7)**: The release RPM is built with EL7-compatible `w2.xzdio` payload compression (`AutoReqProv: no`, zero `rpmlib(PayloadIsZstd)` / `rpmlib(LargeFiles)` requirements) and ships a statically linked musl binary requiring no modern `glibc`. Note that kernels older than Linux `5.10` may expose `/sys/firmware/acpi/tables/BERT` without `/sys/firmware/acpi/tables/data/BERT`; `hwbox` flags this cleanly as `bert_data_unavailable_old_kernel` without ever touching `/dev/mem`. In `v0.4.1+`, EL7 `3.10` `IP:`/`RIP:` Oops traces are parsed natively, and hosts lacking RAPL sysfs power telemetry automatically record `OcPosture.power_baseline_observed = false` (`partial_baseline_no_power_telemetry`) with reduced partial-stock attribution weights.
+- **CentOS 7.9 (EL7)**: The release RPM is built with EL7-compatible `w2.xzdio` payload compression (`AutoReqProv: no`, zero `rpmlib(PayloadIsZstd)` / `rpmlib(LargeFiles)` requirements) and ships a statically linked musl binary requiring no modern `glibc`. In `v0.5.0+`, all three base systemd units contain strictly universal `systemd 219`-clean directives (`ProtectSystem=full`, zero `MemoryMax`/`StateDirectory` parse warnings), while post-install deploys `*.el7.conf` (`MemoryLimit=64M/128M`) into `10-hwbox-hardening.conf` and applies `85-hwbox.preset` on fresh installs. Note that kernels older than Linux `5.10` may expose `/sys/firmware/acpi/tables/BERT` without `/sys/firmware/acpi/tables/data/BERT`; `hwbox` flags this cleanly as `bert_data_unavailable_old_kernel` without ever touching `/dev/mem`. EL7 `3.10` `IP:`/`RIP:` Oops traces are parsed natively, and hosts lacking RAPL sysfs power telemetry automatically record `OcPosture.power_baseline_observed = false` (`partial_baseline_no_power_telemetry`) with reduced partial-stock attribution weights.
 
 ---
 

@@ -448,6 +448,7 @@ mod tests {
             history_pattern: None,
             kernel_cmdline_flags: None,
             stale_kdump_ignored: Vec::new(),
+            userspace_crashes: None,
         }
     }
 

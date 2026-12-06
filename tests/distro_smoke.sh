@@ -10,7 +10,7 @@ if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
 fi
 
 PKG="$1"
-EXPECTED_VERSION="${2:-0.4.1}"
+EXPECTED_VERSION="${2:-0.5.0}"
 
 if [ ! -f "$PKG" ]; then
     echo "error: package file not found: $PKG" >&2
@@ -82,6 +82,19 @@ for unit in \
     fi
 done
 
+for tpl_file in \
+    /usr/share/hwbox/systemd/hwbox-watch.hardening.conf \
+    /usr/share/hwbox/systemd/hwbox-watch.el7.conf \
+    /usr/share/hwbox/systemd/hwbox-collect.hardening.conf \
+    /usr/share/hwbox/systemd/hwbox-receiver.hardening.conf \
+    /usr/share/hwbox/systemd/hwbox-receiver.el7.conf \
+    /usr/lib/systemd/system-preset/85-hwbox.preset; do
+    if [ ! -f "$tpl_file" ]; then
+        echo "error: missing systemd hardening/preset file: $tpl_file" >&2
+        exit 1
+    fi
+done
+
 echo "[smoke] Running offline doctor/collect/analyze/triage/api checks in temporary state dir"
 TMP_STATE="$(mktemp -d /tmp/hwbox-smoke.XXXXXX)"
 
@@ -137,5 +150,15 @@ if [ -e /usr/bin/hwbox ]; then
     echo "error: /usr/bin/hwbox still exists after uninstall" >&2
     exit 1
 fi
+
+for dropin in \
+    /etc/systemd/system/hwbox-watch.service.d/10-hwbox-hardening.conf \
+    /etc/systemd/system/hwbox-collect.service.d/10-hwbox-hardening.conf \
+    /etc/systemd/system/hwbox-receiver.service.d/10-hwbox-hardening.conf; do
+    if [ -e "$dropin" ]; then
+        echo "error: managed drop-in still exists after uninstall: $dropin" >&2
+        exit 1
+    fi
+done
 
 echo "[smoke] PASS (${PKG_TYPE}, hwbox ${EXPECTED_VERSION})"

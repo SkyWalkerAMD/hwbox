@@ -3,30 +3,62 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::{Compression, GzBuilder};
-use hwbox_decode::smbios::parse_smbios_dmi;
-use hwbox_os::fs_atomic::write_file_atomic;
-use hwbox_os::sysfs::RealSysfs;
-use hwbox_os::{Clock, MockClock, SystemClock};
-use hwbox_proto::hash::sha256_hex;
-use hwbox_proto::report::IncidentReport;
+use hwbox_decode::classifier::{
+    build_hardware_health, compute_blackbox_tail_summary_with_idle_poll, HardwareHealthInput,
+};
+use hwbox_decode::mca::{dedup_mca_faults, parse_mca_from_text};
+use hwbox_decode::oc_posture::{evaluate_oc_posture, OcPostureInput};
+use hwbox_decode::smbios::{parse_smbios_dmi, summarize_dimm_speeds, SmbiosTable};
+use hwbox_decode::software_fault::{parse_software_faults, parse_userspace_crashes};
+use hwbox_os::fs_atomic::write_file_atomic_mode;
+use hwbox_os::pstore_kdump::{
+    probe_host_power_freq_baseline, probe_kernel_cmdline, read_mcelog_tail,
+};
+use hwbox_os::sysfs::{count_sysfs_pcie_aer_devices, has_acpi_hest, RealSysfs};
+use hwbox_os::{
+    read_live_kmsg_tail, read_regular_file_bounded, Clock, MockClock, SysfsAccess, SystemClock,
+};
+use hwbox_proto::hash::{boot_id_hash, sha256_hex};
+use hwbox_proto::ingest::IngestFrameV1;
+use hwbox_proto::report::{
+    BundleIndexEntry, BundleIndexV1, IncidentReport, LiveSnapshotV1, BUNDLE_INDEX_SCHEMA_VERSION,
+    LIVE_SNAPSHOT_SCHEMA_VERSION,
+};
+use hwbox_proto::PRODUCT_VERSION;
 use serde_json::Value;
 
+use crate::commands::analyze::{
+    decode_valid_frames_from_bytes, format_duration_human, format_kernel_cmdline_flags,
+    format_software_fault_line, format_userspace_crashes_line, list_ring_boots_from_bytes,
+    render_blackbox_tail_summary, render_ring_boots_list,
+};
 use crate::commands::api::handle_status_with_clock;
-use crate::commands::collect::{read_boot_id, run_collect_with, CollectOutcome};
-use crate::commands::doctor::run_doctor_no_secret_read;
+use crate::commands::collect::{
+    collect_edac, collect_nvme_and_block, collect_pcie_aer, detect_psu_redundancy_reported,
+    read_boot_id, read_host_summary, run_collect_with, slice_blackbox_tail_ring_bytes,
+    CollectOutcome,
+};
+use crate::commands::doctor::{run_doctor_no_secret_read, DoctorCheck, DoctorReport};
 use crate::commands::triage::{render_triage_report, TriageContext};
 use crate::config::{discover_all_dropin_providers, HwboxConfig};
-use crate::store::IncidentStore;
+use crate::oc_baseline::lookup_boot_oc_metadata;
+use crate::store::{format_utc_iso8601, format_utc_timestamp, IncidentStore};
 
 const MAX_ZLIB_REDACT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PROVIDER_TOML_BUNDLE_BYTES: u64 = 64 * 1024;
+const MAX_BUNDLE_REPORT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_BUNDLE_RAW_FILE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_FULL_RING_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_LIVE_KMSG_TAIL_BYTES: usize = 256 * 1024;
+const MIN_LAST_N: usize = 1;
+const MAX_LAST_N: usize = 10;
 const SENTINEL_HOST: &str = "\u{E000}";
 const SENTINEL_SERIAL: &str = "\u{E001}";
 
@@ -37,6 +69,9 @@ pub struct BundleOptions {
     pub out_path: Option<PathBuf>,
     pub redact: bool,
     pub auto_collect: bool,
+    pub last_n: Option<usize>,
+    pub full_ring: bool,
+    pub live: bool,
 }
 
 impl Default for BundleOptions {
@@ -46,6 +81,9 @@ impl Default for BundleOptions {
             out_path: None,
             redact: true,
             auto_collect: true,
+            last_n: None,
+            full_ring: false,
+            live: false,
         }
     }
 }
@@ -58,6 +96,11 @@ pub struct BundleResult {
     pub size_bytes: u64,
     pub sha256_hex: String,
     pub redact: bool,
+    pub archive_root: String,
+    pub summary_entry: String,
+    pub mode: String,
+    pub full_ring_included: bool,
+    pub incident_count: usize,
 }
 
 /// Collected sensitive strings (hostnames and hardware serial numbers) to scrub under `--redact`.
@@ -73,19 +116,31 @@ impl RedactionContext {
         original_hostname: &str,
         extra_serials: &[String],
     ) -> Self {
+        Self::from_multiple(&[report], &[original_hostname.to_string()], extra_serials)
+    }
+
+    fn from_multiple(
+        values: &[&Value],
+        original_hostnames: &[String],
+        extra_serials: &[String],
+    ) -> Self {
         let mut host_set: BTreeSet<String> = BTreeSet::new();
-        let trimmed_host = original_hostname.trim();
-        if is_redactable_hostname(trimmed_host) {
-            host_set.insert(trimmed_host.to_string());
-            if let Some((short, _rest)) = trimmed_host.split_once('.') {
-                if short.len() >= 2 && is_redactable_hostname(short) {
-                    host_set.insert(short.to_string());
+        for raw_host in original_hostnames {
+            let trimmed_host = raw_host.trim();
+            if is_redactable_hostname(trimmed_host) {
+                host_set.insert(trimmed_host.to_string());
+                if let Some((short, _rest)) = trimmed_host.split_once('.') {
+                    if short.len() >= 2 && is_redactable_hostname(short) {
+                        host_set.insert(short.to_string());
+                    }
                 }
             }
         }
 
         let mut serial_set: BTreeSet<String> = BTreeSet::new();
-        collect_serials_from_json(report, &mut serial_set);
+        for val in values {
+            collect_serials_from_json(val, &mut serial_set);
+        }
         for s in extra_serials {
             let trimmed = s.trim();
             if is_redactable_serial(trimmed) {
@@ -127,13 +182,42 @@ impl RedactionContext {
     }
 }
 
-pub fn run(args: &[String]) -> i32 {
+#[derive(Debug, Clone)]
+struct ParsedBundleArgs {
+    target: String,
+    target_set: bool,
+    out_path: Option<PathBuf>,
+    redact: bool,
+    no_collect: bool,
+    last_n: Option<usize>,
+    full_ring: bool,
+    live: bool,
+    state_dir: Option<PathBuf>,
+    config_path: Option<PathBuf>,
+}
+
+fn parse_last_n(raw: &str) -> Result<usize, String> {
+    let n = raw.trim().parse::<usize>().map_err(|_| {
+        format!("invalid --last value '{raw}' (expected integer {MIN_LAST_N}..={MAX_LAST_N})")
+    })?;
+    if !(MIN_LAST_N..=MAX_LAST_N).contains(&n) {
+        return Err(format!(
+            "--last must be between {MIN_LAST_N} and {MAX_LAST_N} (got {n})"
+        ));
+    }
+    Ok(n)
+}
+
+fn parse_bundle_args(args: &[String]) -> Result<Option<ParsedBundleArgs>, String> {
     let mut target = "latest".to_string();
     let mut target_set = false;
     let mut out_path: Option<PathBuf> = None;
     let mut redact_flag = false;
     let mut raw_id_flag = false;
     let mut no_collect = false;
+    let mut last_n: Option<usize> = None;
+    let mut full_ring = false;
+    let mut live = false;
     let mut state_dir: Option<PathBuf> = None;
     let mut config_path: Option<PathBuf> = None;
 
@@ -142,10 +226,11 @@ pub fn run(args: &[String]) -> i32 {
         let arg = args[i].as_str();
         if arg == "-h" || arg == "--help" {
             println!(
-                "Usage: hwbox bundle [latest|<incident_id>] [-o <out.tar.gz>] [--redact | --raw-id]\n\
+                "Usage: hwbox bundle [latest|<incident_id> | --incident <ID> | --last <1..10> | --live]\n\
+                 \x20                   [--full-ring] [-o <out.tar.gz>] [--redact | --raw-id]\n\
                  \x20                   [--no-collect] [--state-dir DIR] [--config PATH]"
             );
-            return 0;
+            return Ok(None);
         }
         if arg == "--redact" {
             redact_flag = true;
@@ -153,67 +238,135 @@ pub fn run(args: &[String]) -> i32 {
             raw_id_flag = true;
         } else if arg == "--no-collect" {
             no_collect = true;
+        } else if arg == "--full-ring" {
+            full_ring = true;
+        } else if arg == "--live" {
+            live = true;
+        } else if let Some(val) = arg.strip_prefix("--incident=") {
+            if val.trim().is_empty() {
+                return Err("--incident requires a non-empty <ID>".to_string());
+            }
+            if target_set {
+                return Err("incident target specified more than once".to_string());
+            }
+            target = val.to_string();
+            target_set = true;
+        } else if arg == "--incident" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| "--incident requires <ID>".to_string())?;
+            if val.trim().is_empty() || val.starts_with('-') {
+                return Err("--incident requires <ID>".to_string());
+            }
+            if target_set {
+                return Err("incident target specified more than once".to_string());
+            }
+            target = val.clone();
+            target_set = true;
+        } else if let Some(val) = arg.strip_prefix("--last=") {
+            last_n = Some(parse_last_n(val)?);
+        } else if arg == "--last" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| format!("--last requires <{MIN_LAST_N}..{MAX_LAST_N}>"))?;
+            last_n = Some(parse_last_n(val)?);
         } else if let Some(val) = arg.strip_prefix("--output=") {
             out_path = Some(PathBuf::from(val));
         } else if arg == "-o" || arg == "--output" {
             i += 1;
-            let Some(val) = args.get(i) else {
-                eprintln!("error: {arg} requires <out.tar.gz>");
-                return 1;
-            };
+            let val = args
+                .get(i)
+                .ok_or_else(|| format!("{arg} requires <out.tar.gz>"))?;
             out_path = Some(PathBuf::from(val));
         } else if let Some(val) = arg.strip_prefix("--state-dir=") {
             state_dir = Some(PathBuf::from(val));
         } else if arg == "--state-dir" {
             i += 1;
-            let Some(val) = args.get(i) else {
-                eprintln!("error: --state-dir requires <DIR>");
-                return 1;
-            };
+            let val = args
+                .get(i)
+                .ok_or_else(|| "--state-dir requires <DIR>".to_string())?;
             state_dir = Some(PathBuf::from(val));
         } else if let Some(val) = arg.strip_prefix("--config=") {
             config_path = Some(PathBuf::from(val));
         } else if arg == "--config" {
             i += 1;
-            let Some(val) = args.get(i) else {
-                eprintln!("error: --config requires <PATH>");
-                return 1;
-            };
+            let val = args
+                .get(i)
+                .ok_or_else(|| "--config requires <PATH>".to_string())?;
             config_path = Some(PathBuf::from(val));
         } else if arg.starts_with('-') {
-            eprintln!("error: unknown option '{arg}' for bundle");
-            return 1;
+            return Err(format!("unknown option '{arg}' for bundle"));
         } else if !target_set {
             target = arg.to_string();
             target_set = true;
         } else {
-            eprintln!("error: unexpected positional argument '{arg}'");
-            return 1;
+            return Err(format!("unexpected positional argument '{arg}'"));
         }
         i += 1;
     }
 
     if redact_flag && raw_id_flag {
-        eprintln!("error: --redact and --raw-id are mutually exclusive");
-        return 1;
+        return Err("--redact and --raw-id are mutually exclusive".to_string());
+    }
+    if live && last_n.is_some() {
+        return Err("--live cannot be combined with --last".to_string());
+    }
+    if live && target_set {
+        return Err(
+            "--live cannot be combined with --incident or positional incident target".to_string(),
+        );
+    }
+    if last_n.is_some() && target_set {
+        return Err(
+            "--last cannot be combined with --incident or positional incident target".to_string(),
+        );
     }
 
-    let mut cfg = match HwboxConfig::load(config_path.as_deref()) {
+    Ok(Some(ParsedBundleArgs {
+        target,
+        target_set,
+        out_path,
+        redact: !raw_id_flag,
+        no_collect,
+        last_n,
+        full_ring,
+        live,
+        state_dir,
+        config_path,
+    }))
+}
+
+pub fn run(args: &[String]) -> i32 {
+    let parsed = match parse_bundle_args(args) {
+        Ok(Some(p)) => p,
+        Ok(None) => return 0,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return 1;
+        }
+    };
+
+    let mut cfg = match HwboxConfig::load(parsed.config_path.as_deref()) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("error: failed to load config: {e}");
             return 1;
         }
     };
-    if let Some(dir) = state_dir {
+    if let Some(dir) = parsed.state_dir {
         cfg.state_dir = dir;
     }
 
     let opts = BundleOptions {
-        incident_id: target,
-        out_path,
-        redact: !raw_id_flag,
-        auto_collect: !no_collect && !target_set,
+        incident_id: parsed.target,
+        out_path: parsed.out_path,
+        redact: parsed.redact,
+        auto_collect: !parsed.no_collect && !parsed.target_set && !parsed.live,
+        last_n: parsed.last_n,
+        full_ring: parsed.full_ring,
+        live: parsed.live,
     };
 
     let sysfs = RealSysfs::from_env();
@@ -234,15 +387,36 @@ pub fn run(args: &[String]) -> i32 {
 /// Print concise archive metadata and a copy-paste inspection command.
 pub fn print_bundle_summary(res: &BundleResult) {
     let display_path = res.out_path.display();
-    println!(
-        "bundle created: {display_path} (incident={}, redact={})",
-        res.incident_id, res.redact
-    );
+    let ring_tag = if res.full_ring_included {
+        ", full_ring=true"
+    } else {
+        ""
+    };
+    match res.mode.as_str() {
+        "multi_incident" => {
+            println!(
+                "bundle created: {display_path} (mode=multi_incident, incidents={}, redact={}{ring_tag})",
+                res.incident_count, res.redact
+            );
+        }
+        "live" => {
+            println!(
+                "bundle created: {display_path} (mode=live, root={}, redact={}{ring_tag})",
+                res.archive_root, res.redact
+            );
+        }
+        _ => {
+            println!(
+                "bundle created: {display_path} (incident={}, redact={}{ring_tag})",
+                res.incident_id, res.redact
+            );
+        }
+    }
     println!("  size:    {} bytes", res.size_bytes);
     println!("  sha256:  {}", res.sha256_hex);
     println!(
-        "  inspect: tar -tzf '{display_path}' && tar -xOzf '{display_path}' '{}/SUMMARY.txt'",
-        res.incident_id
+        "  inspect: tar -tzf '{display_path}' && tar -xOzf '{display_path}' '{}/{}'",
+        res.archive_root, res.summary_entry
     );
 }
 
@@ -267,36 +441,118 @@ pub fn create_bundle(
         out_path: Some(out_path.to_path_buf()),
         redact,
         auto_collect: false,
+        ..BundleOptions::default()
     };
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let res = create_bundle_with_options(&cfg, &sysfs, clock, &opts)?;
     Ok(res.incident_id)
 }
 
-/// Build a self-contained deterministic `.tar.gz` support archive containing:
-/// `SUMMARY.txt`, `report.json`, `raw/*`, `doctor.json`, `api_status.json`,
-/// `config_redacted.toml`, and `providers_redacted/*.toml` — with ZERO PSK leakage under ALL flags.
-pub fn create_bundle_with_options(
-    cfg: &HwboxConfig,
-    sysfs: &RealSysfs,
-    clock: Arc<dyn Clock>,
-    opts: &BundleOptions,
-) -> Result<BundleResult, String> {
-    let store = IncidentStore::new(cfg.state_dir.clone(), cfg.retention_max_incidents);
+struct FullRingArtifacts {
+    raw_bytes: Vec<u8>,
+    boots_txt: String,
+}
 
-    // Minimalist default: auto-collect once if current boot has not been collected yet.
-    if opts.auto_collect && opts.incident_id == "latest" {
-        let curr_boot = read_boot_id(sysfs, clock.as_ref());
-        let already = store.read_last_boot_id().as_deref() == Some(curr_boot.as_str())
-            && store.try_load_incident("latest")?.is_some();
-        if !already {
-            match run_collect_with(cfg, sysfs, clock.clone(), false)? {
-                CollectOutcome::Saved { .. } | CollectOutcome::SkippedAlreadyCollected { .. } => {}
-            }
+fn load_full_ring_if_requested(
+    state_dir: &Path,
+    requested: bool,
+) -> Result<Option<FullRingArtifacts>, String> {
+    if !requested {
+        return Ok(None);
+    }
+    let ring_path = state_dir.join("blackbox.ring");
+    let meta = match fs::symlink_metadata(&ring_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "failed to inspect blackbox ring {}: {e}",
+                ring_path.display()
+            ))
         }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing to bundle symlink blackbox ring: {}",
+            ring_path.display()
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "blackbox ring is not a regular file: {}",
+            ring_path.display()
+        ));
+    }
+    if meta.len() > MAX_FULL_RING_BUNDLE_BYTES as u64 {
+        return Err(format!(
+            "blackbox ring {} exceeds 16 MiB bundle limit ({} bytes)",
+            ring_path.display(),
+            meta.len()
+        ));
+    }
+    let raw_bytes =
+        read_regular_file_bounded(&ring_path, MAX_FULL_RING_BUNDLE_BYTES).ok_or_else(|| {
+            format!(
+                "failed to safely read blackbox ring {} (bounded <= 16 MiB)",
+                ring_path.display()
+            )
+        })?;
+    let boots_report = list_ring_boots_from_bytes(&ring_path, &raw_bytes);
+    let boots_txt = render_ring_boots_list(&boots_report);
+    Ok(Some(FullRingArtifacts {
+        raw_bytes,
+        boots_txt,
+    }))
+}
+
+fn append_full_ring_entries(
+    archive_root: &str,
+    full_ring: Option<FullRingArtifacts>,
+    redact: bool,
+    redact_ctx: &RedactionContext,
+    entries: &mut Vec<(String, Vec<u8>)>,
+) -> bool {
+    let Some(fr) = full_ring else {
+        return false;
+    };
+    let boots_text = if redact {
+        redact_text_lines(&fr.boots_txt, redact_ctx)
+    } else {
+        fr.boots_txt
+    };
+    let ring_entry = format!("{archive_root}/raw/blackbox_full.ring");
+    let boots_entry = format!("{archive_root}/raw/blackbox_boots.txt");
+    entries.retain(|(p, _)| p != &ring_entry && p != &boots_entry);
+    entries.push((ring_entry, fr.raw_bytes));
+    entries.push((boots_entry, boots_text.into_bytes()));
+    true
+}
+
+struct LoadedIncidentBundleInput {
+    incident_id: String,
+    inc_dir: PathBuf,
+    report_typed: IncidentReport,
+    report_val: Value,
+    report_text: String,
+    raw_paths: Vec<(String, PathBuf)>,
+}
+
+fn load_incident_bundle_input(inc_dir: &Path) -> Result<LoadedIncidentBundleInput, String> {
+    let inc_meta = fs::symlink_metadata(inc_dir)
+        .map_err(|e| format!("failed to stat incident dir {}: {e}", inc_dir.display()))?;
+    if inc_meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing to follow symlink incident dir: {}",
+            inc_dir.display()
+        ));
+    }
+    if !inc_meta.file_type().is_dir() {
+        return Err(format!(
+            "incident path is not a directory: {}",
+            inc_dir.display()
+        ));
     }
 
-    let inc_dir = store.incident_dir(&opts.incident_id)?;
     let incident_id = inc_dir
         .file_name()
         .and_then(|s| s.to_str())
@@ -304,128 +560,161 @@ pub fn create_bundle_with_options(
         .to_string();
 
     let report_path = inc_dir.join("report.json");
-    let report_text = fs::read_to_string(&report_path)
-        .map_err(|e| format!("failed to read {}: {e}", report_path.display()))?;
+    let rep_meta = fs::symlink_metadata(&report_path)
+        .map_err(|e| format!("failed to stat {}: {e}", report_path.display()))?;
+    if rep_meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing to follow symlink report: {}",
+            report_path.display()
+        ));
+    }
+    if !rep_meta.file_type().is_file() {
+        return Err(format!(
+            "report {} is not a regular file",
+            report_path.display()
+        ));
+    }
+    if rep_meta.len() > MAX_BUNDLE_REPORT_BYTES as u64 {
+        return Err(format!(
+            "report {} exceeds 4 MiB bundle limit ({} bytes)",
+            report_path.display(),
+            rep_meta.len()
+        ));
+    }
+    let report_bytes = read_regular_file_bounded(&report_path, MAX_BUNDLE_REPORT_BYTES)
+        .ok_or_else(|| {
+            format!(
+                "failed to safely read {} (bounded <= 4 MiB, O_NOFOLLOW)",
+                report_path.display()
+            )
+        })?;
+    let report_text = String::from_utf8(report_bytes)
+        .map_err(|e| format!("report {} is not valid UTF-8: {e}", report_path.display()))?;
     let report_typed: IncidentReport = serde_json::from_str(&report_text)
         .map_err(|e| format!("failed to parse {}: {e}", report_path.display()))?;
-    let mut report_val: Value = serde_json::from_str(&report_text)
+    let report_val: Value = serde_json::from_str(&report_text)
         .map_err(|e| format!("failed to parse {}: {e}", report_path.display()))?;
-
-    let original_hostname = report_typed.host.hostname.clone();
 
     let raw_dir = inc_dir.join("raw");
     let mut raw_paths = Vec::new();
-    if raw_dir.is_dir() {
-        collect_files_sorted(&raw_dir, &raw_dir, &mut raw_paths)?;
-    }
-
-    // Before redacting, harvest any hardware serials from raw DMI / NVMe Identify binaries
-    // so text summaries, configs, and logs cannot leak them even if absent from event details.
-    let mut extra_serials = Vec::new();
-    if opts.redact {
-        for (rel_slash, full_path) in &raw_paths {
-            if is_binary_serial_artifact(rel_slash) {
-                if let Ok(bytes) = fs::read(full_path) {
-                    harvest_serials_from_raw_binary(rel_slash, &bytes, &mut extra_serials);
-                }
-            }
+    match fs::symlink_metadata(&raw_dir) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!("failed to stat raw dir {}: {e}", raw_dir.display()));
+        }
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "refusing to follow symlink raw dir: {}",
+                raw_dir.display()
+            ));
+        }
+        Ok(meta) if meta.file_type().is_dir() => {
+            collect_files_sorted(&raw_dir, &raw_dir, &mut raw_paths)?;
+        }
+        Ok(_) => {
+            return Err(format!(
+                "incident raw path is not a directory: {}",
+                raw_dir.display()
+            ));
         }
     }
 
-    let redact_ctx =
-        RedactionContext::from_report_and_extra(&report_val, &original_hostname, &extra_serials);
+    Ok(LoadedIncidentBundleInput {
+        incident_id,
+        inc_dir: inc_dir.to_path_buf(),
+        report_typed,
+        report_val,
+        report_text,
+        raw_paths,
+    })
+}
 
-    // 1. report.json
-    let report_bytes = if opts.redact {
-        redact_report_json_with_ctx(&mut report_val, &redact_ctx);
-        let mut bytes = serde_json::to_vec_pretty(&report_val)
+fn harvest_incident_binary_serials(raw_paths: &[(String, PathBuf)], out: &mut Vec<String>) {
+    for (rel_slash, full_path) in raw_paths {
+        if is_binary_serial_artifact(rel_slash) {
+            if let Some(bytes) = read_regular_file_bounded(full_path, MAX_BUNDLE_RAW_FILE_BYTES) {
+                harvest_serials_from_raw_binary(rel_slash, &bytes, out);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_incident_entries(
+    prefix: &str,
+    mut inc: LoadedIncidentBundleInput,
+    doc_report: &DoctorReport,
+    state_dir: &Path,
+    redact: bool,
+    redact_ctx: &RedactionContext,
+    entries: &mut Vec<(String, Vec<u8>)>,
+) -> Result<(), String> {
+    let report_bytes = if redact {
+        redact_report_json_with_ctx(&mut inc.report_val, redact_ctx);
+        let mut bytes = serde_json::to_vec_pretty(&inc.report_val)
             .map_err(|e| format!("failed to serialize redacted report: {e}"))?;
         bytes.push(b'\n');
         bytes
     } else {
-        report_text.into_bytes()
+        inc.report_text.into_bytes()
     };
+    entries.push((format!("{prefix}/report.json"), report_bytes));
 
-    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
-    entries.push((format!("{incident_id}/report.json"), report_bytes));
-
-    // 2. doctor.json (strictly zero-subprocess AND zero-secret-read: never opens psk_file)
-    let doc_report = run_doctor_no_secret_read(cfg, sysfs);
-    let mut doc_val = serde_json::to_value(&doc_report)
-        .map_err(|e| format!("failed to serialize doctor report: {e}"))?;
-    if opts.redact {
-        redact_json_recursive(&mut doc_val, &redact_ctx);
-    }
-    let mut doc_bytes = serde_json::to_vec_pretty(&doc_val)
-        .map_err(|e| format!("failed to format doctor.json: {e}"))?;
-    doc_bytes.push(b'\n');
-    entries.push((format!("{incident_id}/doctor.json"), doc_bytes));
-
-    // 3. api_status.json (deterministic clock anchored to report.created_at_s)
-    let status_clock = MockClock::from_secs(report_typed.created_at_s, 0);
-    let (api_env, _rc) = handle_status_with_clock(&store, &status_clock, None);
-    let mut api_val = serde_json::to_value(&api_env)
-        .map_err(|e| format!("failed to serialize api_status.json: {e}"))?;
-    if opts.redact {
-        redact_json_recursive(&mut api_val, &redact_ctx);
-    }
-    let mut api_bytes = serde_json::to_vec_pretty(&api_val)
-        .map_err(|e| format!("failed to format api_status.json: {e}"))?;
-    api_bytes.push(b'\n');
-    entries.push((format!("{incident_id}/api_status.json"), api_bytes));
-
-    // 4. SUMMARY.txt (rendered 6-block triage report)
     let summary_raw = render_triage_report(&TriageContext {
-        report: &report_typed,
-        inc_dir: Some(&inc_dir),
-        state_dir: store.state_dir(),
-        doctor_report: &doc_report,
+        report: &inc.report_typed,
+        inc_dir: Some(&inc.inc_dir),
+        state_dir,
+        doctor_report: doc_report,
         show_frames: Some(15),
     });
-    let summary_text = if opts.redact {
-        redact_text_lines(&summary_raw, &redact_ctx)
+    let summary_text = if redact {
+        redact_text_lines(&summary_raw, redact_ctx)
     } else {
         summary_raw
     };
-    entries.push((
-        format!("{incident_id}/SUMMARY.txt"),
-        summary_text.into_bytes(),
-    ));
+    entries.push((format!("{prefix}/SUMMARY.txt"), summary_text.into_bytes()));
 
-    // 5. config_redacted.toml (ABSOLUTE ZERO-PSK RULE: NEVER reads or embeds psk_file contents!)
-    let config_toml = render_sanitized_config_toml(cfg, opts.redact, &redact_ctx);
-    entries.push((
-        format!("{incident_id}/config_redacted.toml"),
-        config_toml.into_bytes(),
-    ));
-
-    // 6. providers_redacted/*.toml (NEVER reads psk_file; scrubs secrets always & host/serial under --redact)
-    for (fname, content) in collect_sanitized_provider_tomls(cfg, opts.redact, &redact_ctx) {
-        entries.push((
-            format!("{incident_id}/providers_redacted/{fname}"),
-            content.into_bytes(),
-        ));
-    }
-
-    // 7. raw/* (preserving all existing redaction & binary serial omission rules)
     let mut omitted_raw_paths: Vec<String> = Vec::new();
-    for (rel_slash, full_path) in raw_paths {
-        if opts.redact && is_binary_serial_artifact(&rel_slash) {
+    for (rel_slash, full_path) in inc.raw_paths {
+        if redact && is_binary_serial_artifact(&rel_slash) {
             omitted_raw_paths.push(format!("raw/{rel_slash}"));
             continue;
         }
-        let mut data = fs::read(&full_path)
-            .map_err(|e| format!("failed to read raw file {}: {e}", full_path.display()))?;
-        if opts.redact {
-            data = redact_raw_artifact(&rel_slash, &data, &redact_ctx);
+        let meta = fs::symlink_metadata(&full_path)
+            .map_err(|e| format!("failed to stat raw file {}: {e}", full_path.display()))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
         }
-        entries.push((format!("{incident_id}/raw/{rel_slash}"), data));
+        if meta.len() > MAX_BUNDLE_RAW_FILE_BYTES as u64 {
+            return Err(format!(
+                "raw file {} exceeds 16 MiB bundle limit ({} bytes)",
+                full_path.display(),
+                meta.len()
+            ));
+        }
+        let mut data = read_regular_file_bounded(&full_path, MAX_BUNDLE_RAW_FILE_BYTES)
+            .ok_or_else(|| {
+                format!(
+                    "failed to safely read raw file {} (bounded <= 16 MiB, O_NOFOLLOW)",
+                    full_path.display()
+                )
+            })?;
+        if redact {
+            match redact_raw_artifact(&rel_slash, &data, redact_ctx) {
+                Some(redacted) => data = redacted,
+                None => {
+                    omitted_raw_paths.push(format!("raw/{rel_slash}"));
+                    continue;
+                }
+            }
+        }
+        entries.push((format!("{prefix}/raw/{rel_slash}"), data));
     }
 
-    if opts.redact && !omitted_raw_paths.is_empty() {
+    if redact && !omitted_raw_paths.is_empty() {
         omitted_raw_paths.sort();
         let mut notice = String::from(
-            "hwbox bundle --redact omitted raw binary artifacts that embed plaintext hardware serial numbers:\n",
+            "hwbox bundle --redact omitted raw artifacts that embed plaintext hardware serial numbers or could not be safely decompressed/redacted:\n",
         );
         for p in &omitted_raw_paths {
             notice.push_str("- ");
@@ -433,11 +722,68 @@ pub fn create_bundle_with_options(
             notice.push('\n');
         }
         entries.push((
-            format!("{incident_id}/REDACTION_NOTICE.txt"),
+            format!("{prefix}/REDACTION_NOTICE.txt"),
             notice.into_bytes(),
         ));
     }
 
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_common_support_entries(
+    archive_root: &str,
+    cfg: &HwboxConfig,
+    store: &IncidentStore,
+    doc_report: &DoctorReport,
+    status_ts_s: i64,
+    redact: bool,
+    redact_ctx: &RedactionContext,
+    entries: &mut Vec<(String, Vec<u8>)>,
+) -> Result<(), String> {
+    // doctor.json (strictly zero-subprocess AND zero-secret-read: never opens psk_file)
+    let mut doc_val = serde_json::to_value(doc_report)
+        .map_err(|e| format!("failed to serialize doctor report: {e}"))?;
+    if redact {
+        redact_json_recursive(&mut doc_val, redact_ctx);
+    }
+    let mut doc_bytes = serde_json::to_vec_pretty(&doc_val)
+        .map_err(|e| format!("failed to format doctor.json: {e}"))?;
+    doc_bytes.push(b'\n');
+    entries.push((format!("{archive_root}/doctor.json"), doc_bytes));
+
+    // api_status.json (deterministic clock anchored to caller-supplied timestamp)
+    let status_clock = MockClock::from_secs(status_ts_s, 0);
+    let (api_env, _rc) = handle_status_with_clock(store, &status_clock, None);
+    let mut api_val = serde_json::to_value(&api_env)
+        .map_err(|e| format!("failed to serialize api_status.json: {e}"))?;
+    if redact {
+        redact_json_recursive(&mut api_val, redact_ctx);
+    }
+    let mut api_bytes = serde_json::to_vec_pretty(&api_val)
+        .map_err(|e| format!("failed to format api_status.json: {e}"))?;
+    api_bytes.push(b'\n');
+    entries.push((format!("{archive_root}/api_status.json"), api_bytes));
+
+    // config_redacted.toml (ABSOLUTE ZERO-PSK RULE: NEVER reads or embeds psk_file contents!)
+    let config_toml = render_sanitized_config_toml(cfg, redact, redact_ctx);
+    entries.push((
+        format!("{archive_root}/config_redacted.toml"),
+        config_toml.into_bytes(),
+    ));
+
+    // providers_redacted/*.toml (NEVER reads psk_file; scrubs secrets always & host/serial under --redact)
+    for (fname, content) in collect_sanitized_provider_tomls(cfg, redact, redact_ctx) {
+        entries.push((
+            format!("{archive_root}/providers_redacted/{fname}"),
+            content.into_bytes(),
+        ));
+    }
+
+    Ok(())
+}
+
+fn build_deterministic_tar_gz(mut entries: Vec<(String, Vec<u8>)>) -> Result<Vec<u8>, String> {
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
     let gz_encoder = GzBuilder::new()
@@ -464,27 +810,1029 @@ pub fn create_bundle_with_options(
     let gz_encoder = tar_builder
         .into_inner()
         .map_err(|e| format!("failed to finalize tar stream: {e}"))?;
-    let archive_bytes = gz_encoder
+    gz_encoder
         .finish()
-        .map_err(|e| format!("failed to finalize gzip stream: {e}"))?;
+        .map_err(|e| format!("failed to finalize gzip stream: {e}"))
+}
 
+fn collect_doctor_warnings(doc_report: &DoctorReport) -> Vec<&DoctorCheck> {
+    doc_report
+        .checks
+        .iter()
+        .filter(|c| {
+            matches!(
+                c.status.to_ascii_lowercase().as_str(),
+                "warn" | "err" | "error"
+            )
+        })
+        .collect()
+}
+
+fn incident_sdc_label(report: &IncidentReport) -> &'static str {
+    let kernel_sdc = report
+        .software_faults
+        .iter()
+        .any(|sw| sw.suspected_hw_corruption);
+    let user_sdc = report
+        .userspace_crashes
+        .as_ref()
+        .is_some_and(|u| u.suspected_hw_storm);
+    match (kernel_sdc, user_sdc) {
+        (true, true) => "yes(kernel+userspace)",
+        (true, false) => "yes(kernel)",
+        (false, true) => "yes(userspace)",
+        (false, false) => "none",
+    }
+}
+
+fn sanitize_single_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn sanitize_boot8(boot_id: &str) -> String {
+    let clean: String = boot_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if clean.is_empty() {
+        "noboot".to_string()
+    } else {
+        clean
+    }
+}
+
+fn parse_proc_uptime_secs(raw: &str) -> Option<u64> {
+    let first = raw.split_ascii_whitespace().next()?;
+    let secs = first.parse::<f64>().ok()?;
+    if secs.is_finite() && secs >= 0.0 {
+        Some(secs.floor() as u64)
+    } else {
+        None
+    }
+}
+
+/// Build a self-contained deterministic `.tar.gz` support archive in single-incident,
+/// multi-incident (`--last <N>`), or strictly read-only `--live` mode — with ZERO PSK leakage
+/// under ALL flags.
+pub fn create_bundle_with_options(
+    cfg: &HwboxConfig,
+    sysfs: &RealSysfs,
+    clock: Arc<dyn Clock>,
+    opts: &BundleOptions,
+) -> Result<BundleResult, String> {
+    if opts.live && opts.last_n.is_some() {
+        return Err("--live cannot be combined with --last".to_string());
+    }
+    if let Some(n) = opts.last_n {
+        if !(MIN_LAST_N..=MAX_LAST_N).contains(&n) {
+            return Err(format!(
+                "--last must be between {MIN_LAST_N} and {MAX_LAST_N} (got {n})"
+            ));
+        }
+    }
+
+    if opts.live {
+        return create_live_bundle(cfg, sysfs, clock, opts);
+    }
+    if let Some(last_n) = opts.last_n {
+        return create_multi_incident_bundle(cfg, sysfs, clock, opts, last_n);
+    }
+    create_single_incident_bundle(cfg, sysfs, clock, opts)
+}
+
+fn extra_hostnames_for_redaction(cfg: &HwboxConfig, sysfs: &RealSysfs) -> Vec<String> {
+    let mut hosts = Vec::new();
+    let live_host = read_host_summary(sysfs);
+    if !live_host.hostname.trim().is_empty() {
+        hosts.push(live_host.hostname);
+    }
+    if let Some(ref ov) = cfg.remote_udp.hostname_override {
+        if !ov.trim().is_empty() {
+            hosts.push(ov.clone());
+        }
+    }
+    hosts
+}
+
+fn create_single_incident_bundle(
+    cfg: &HwboxConfig,
+    sysfs: &RealSysfs,
+    clock: Arc<dyn Clock>,
+    opts: &BundleOptions,
+) -> Result<BundleResult, String> {
+    let store = IncidentStore::new(cfg.state_dir.clone(), cfg.retention_max_incidents);
+
+    // Minimalist default: auto-collect once if current boot has not been collected yet.
+    if opts.auto_collect && opts.incident_id == "latest" {
+        let curr_boot = read_boot_id(sysfs, clock.as_ref());
+        let already = store.read_last_boot_id().as_deref() == Some(curr_boot.as_str())
+            && store.try_load_incident("latest")?.is_some();
+        if !already {
+            match run_collect_with(cfg, sysfs, clock.clone(), false)? {
+                CollectOutcome::Saved { .. } | CollectOutcome::SkippedAlreadyCollected { .. } => {}
+            }
+        }
+    }
+
+    let full_ring = load_full_ring_if_requested(&cfg.state_dir, opts.full_ring)?;
+
+    let inc_dir = store.incident_dir(&opts.incident_id)?;
+    let inc = load_incident_bundle_input(&inc_dir)?;
+    let incident_id = inc.incident_id.clone();
+    let original_hostname = inc.report_typed.host.hostname.clone();
+    let created_at_s = inc.report_typed.created_at_s;
+
+    // Before redacting, harvest any hardware serials from raw DMI / NVMe Identify binaries
+    // so text summaries, configs, and logs cannot leak them even if absent from event details.
+    let mut extra_serials = Vec::new();
+    if opts.redact {
+        harvest_incident_binary_serials(&inc.raw_paths, &mut extra_serials);
+    }
+
+    let mut all_hostnames = vec![original_hostname.clone()];
+    all_hostnames.extend(extra_hostnames_for_redaction(cfg, sysfs));
+    let redact_ctx =
+        RedactionContext::from_multiple(&[&inc.report_val], &all_hostnames, &extra_serials);
+
+    let doc_report = run_doctor_no_secret_read(cfg, sysfs);
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+
+    append_incident_entries(
+        &incident_id,
+        inc,
+        &doc_report,
+        store.state_dir(),
+        opts.redact,
+        &redact_ctx,
+        &mut entries,
+    )?;
+    append_common_support_entries(
+        &incident_id,
+        cfg,
+        &store,
+        &doc_report,
+        created_at_s,
+        opts.redact,
+        &redact_ctx,
+        &mut entries,
+    )?;
+    let full_ring_included = append_full_ring_entries(
+        &incident_id,
+        full_ring,
+        opts.redact,
+        &redact_ctx,
+        &mut entries,
+    );
+
+    let archive_bytes = build_deterministic_tar_gz(entries)?;
     let digest = sha256_hex(&archive_bytes);
     let size_bytes = archive_bytes.len() as u64;
-    let final_path = write_bundle_archive(
+    let default_name = default_bundle_filename(&original_hostname, &incident_id, opts.redact);
+    let final_path = write_bundle_archive_named(
         &archive_bytes,
         opts.out_path.as_deref(),
-        &original_hostname,
-        &incident_id,
+        &default_name,
         opts.redact,
     )?;
 
     Ok(BundleResult {
-        incident_id,
+        incident_id: incident_id.clone(),
         out_path: final_path,
         size_bytes,
         sha256_hex: digest,
         redact: opts.redact,
+        archive_root: incident_id,
+        summary_entry: "SUMMARY.txt".to_string(),
+        mode: "single".to_string(),
+        full_ring_included,
+        incident_count: 1,
     })
+}
+
+fn create_multi_incident_bundle(
+    cfg: &HwboxConfig,
+    sysfs: &RealSysfs,
+    clock: Arc<dyn Clock>,
+    opts: &BundleOptions,
+    last_n: usize,
+) -> Result<BundleResult, String> {
+    let store = IncidentStore::new(cfg.state_dir.clone(), cfg.retention_max_incidents);
+
+    if opts.auto_collect {
+        let curr_boot = read_boot_id(sysfs, clock.as_ref());
+        let already = store.read_last_boot_id().as_deref() == Some(curr_boot.as_str())
+            && store.try_load_incident("latest")?.is_some();
+        if !already {
+            match run_collect_with(cfg, sysfs, clock.clone(), false)? {
+                CollectOutcome::Saved { .. } | CollectOutcome::SkippedAlreadyCollected { .. } => {}
+            }
+        }
+    }
+
+    let full_ring = load_full_ring_if_requested(&cfg.state_dir, opts.full_ring)?;
+
+    let all_ids = store.list_incidents()?;
+    let mut loaded: Vec<LoadedIncidentBundleInput> = Vec::new();
+    for id in all_ids {
+        if loaded.len() >= last_n {
+            break;
+        }
+        let Ok(inc_dir) = store.incident_dir(&id) else {
+            continue;
+        };
+        if let Ok(item) = load_incident_bundle_input(&inc_dir) {
+            loaded.push(item);
+        }
+    }
+    if loaded.is_empty() {
+        return Err(format!(
+            "no valid incidents found in {}",
+            store.incidents_dir().display()
+        ));
+    }
+
+    let count = loaded.len();
+    let newest_ts_s = loaded[0].report_typed.created_at_s;
+    let newest_host = loaded[0].report_typed.host.clone();
+    let newest_history_pattern = loaded[0].report_typed.history_pattern.clone();
+    let ts_compact = format_utc_timestamp(newest_ts_s);
+    let generated_at_utc = format_utc_iso8601(newest_ts_s);
+    let archive_root = format!("hwbox-bundle-last{count}-{ts_compact}");
+
+    // Build unified RedactionContext across ALL selected incidents (all hostnames + live host +
+    // hostname_override + JSON & binary serials).
+    let mut all_hostnames: Vec<String> = loaded
+        .iter()
+        .map(|i| i.report_typed.host.hostname.clone())
+        .collect();
+    all_hostnames.extend(extra_hostnames_for_redaction(cfg, sysfs));
+
+    let mut extra_serials = Vec::new();
+    if opts.redact {
+        for item in &loaded {
+            harvest_incident_binary_serials(&item.raw_paths, &mut extra_serials);
+        }
+    }
+    let json_refs: Vec<&Value> = loaded.iter().map(|i| &i.report_val).collect();
+    let redact_ctx = RedactionContext::from_multiple(&json_refs, &all_hostnames, &extra_serials);
+
+    let doc_report = run_doctor_no_secret_read(cfg, sysfs);
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+
+    // Build index entries + INDEX.txt before consuming `loaded`
+    let mut index_entries: Vec<BundleIndexEntry> = Vec::with_capacity(count);
+    let mut sdc_incident_count = 0usize;
+    let mut table_rows: Vec<String> = Vec::with_capacity(count);
+
+    for (idx, item) in loaded.iter().enumerate() {
+        let r = &item.report_typed;
+        let attr_str = r.attribution.as_ref().map(|a| a.primary.as_str());
+        let oc_str = r.oc_posture.as_ref().map(|o| o.status.as_str());
+        let sdc_label = incident_sdc_label(r);
+        if sdc_label != "none" {
+            sdc_incident_count += 1;
+        }
+        let clean_summary = sanitize_single_line(&r.verdict.summary);
+
+        table_rows.push(format!(
+            "{:>3} | {} | {} | {} {} | {} | {} | {} | {}\n",
+            idx + 1,
+            r.incident_id,
+            r.boot_id,
+            r.verdict.priority.as_str(),
+            r.verdict.category.as_str(),
+            attr_str.unwrap_or("-"),
+            oc_str.unwrap_or("-"),
+            sdc_label,
+            clean_summary,
+        ));
+
+        index_entries.push(BundleIndexEntry {
+            incident_id: r.incident_id.clone(),
+            boot_id: r.boot_id.clone(),
+            generated_at_utc: format_utc_iso8601(r.created_at_s),
+            priority: r.verdict.priority.as_str().to_string(),
+            category: r.verdict.category.as_str().to_string(),
+            attribution: attr_str.map(str::to_string),
+            oc_posture: oc_str.map(str::to_string),
+            summary: clean_summary,
+            relative_dir: format!("incidents/{}", r.incident_id),
+        });
+    }
+
+    let full_ring_included = append_full_ring_entries(
+        &archive_root,
+        full_ring,
+        opts.redact,
+        &redact_ctx,
+        &mut entries,
+    );
+
+    // 1. index.json (`BundleIndexV1`)
+    let bundle_index = BundleIndexV1 {
+        schema_version: BUNDLE_INDEX_SCHEMA_VERSION,
+        hwbox_version: PRODUCT_VERSION.to_string(),
+        generated_at_utc: generated_at_utc.clone(),
+        mode: "multi_incident".to_string(),
+        host_hostname: if opts.redact {
+            "REDACTED-HOST".to_string()
+        } else {
+            newest_host.hostname.clone()
+        },
+        redacted: opts.redact,
+        full_ring_included,
+        incident_count: count as u32,
+        incidents: index_entries,
+    };
+    let mut index_val = serde_json::to_value(&bundle_index)
+        .map_err(|e| format!("failed to serialize index.json: {e}"))?;
+    if opts.redact {
+        redact_json_recursive(&mut index_val, &redact_ctx);
+        if let Some(obj) = index_val.as_object_mut() {
+            obj.insert(
+                "host_hostname".to_string(),
+                Value::String("REDACTED-HOST".to_string()),
+            );
+        }
+    }
+    let mut index_json_bytes = serde_json::to_vec_pretty(&index_val)
+        .map_err(|e| format!("failed to format index.json: {e}"))?;
+    index_json_bytes.push(b'\n');
+    entries.push((format!("{archive_root}/index.json"), index_json_bytes));
+
+    // 2. INDEX.txt
+    let mut index_txt = String::new();
+    let display_host = if opts.redact {
+        "REDACTED-HOST"
+    } else {
+        newest_host.hostname.as_str()
+    };
+    index_txt.push_str("=== HWBOX MULTI-INCIDENT SUPPORT BUNDLE INDEX ===\n");
+    index_txt.push_str(&format!("Bundle Root:  {archive_root}\n"));
+    index_txt.push_str(&format!("Generated:    {generated_at_utc}\n"));
+    index_txt.push_str(&format!("Version:      {PRODUCT_VERSION}\n"));
+    index_txt.push_str(&format!("Incidents:    {count} (requested <= {last_n})\n"));
+    index_txt.push_str(&format!("Redacted:     {}\n", opts.redact));
+    index_txt.push_str(&format!("Full Ring:    {full_ring_included}\n"));
+    index_txt.push_str(&format!(
+        "Host:         {display_host} (kernel={}, arch={}, lockdown={}, secure_boot={})\n",
+        newest_host.kernel,
+        newest_host.arch,
+        newest_host.lockdown,
+        match newest_host.secure_boot {
+            Some(true) => "enabled",
+            Some(false) => "disabled",
+            None => "unknown",
+        }
+    ));
+
+    index_txt.push_str("\n=== CROSS-INCIDENT TIMELINE ===\n");
+    index_txt.push_str(
+        "Seq | Incident ID | Boot ID | Verdict | Attribution | OC Posture | SDC | Summary\n",
+    );
+    index_txt.push_str(
+        "----+-------------+---------+---------+-------------+------------+-----+--------\n",
+    );
+    for row in table_rows {
+        index_txt.push_str(&row);
+    }
+
+    index_txt.push_str("\n=== HISTORY PATTERN SUMMARY ===\n");
+    index_txt.push_str(&format!(
+        "Bundled Incidents: {count} (suspected_hw_sdc={sdc_incident_count})\n"
+    ));
+    if let Some(ref hp) = newest_history_pattern {
+        if hp.examined_incidents > 0 {
+            index_txt.push_str(&format!("History Pattern:   {}\n", hp.summary));
+        } else {
+            index_txt.push_str("History Pattern:   no prior historical incidents recorded\n");
+        }
+    } else {
+        index_txt.push_str("History Pattern:   unavailable\n");
+    }
+
+    index_txt.push_str("\n=== DOCTOR WARNINGS ===\n");
+    let warnings = collect_doctor_warnings(&doc_report);
+    if warnings.is_empty() {
+        index_txt.push_str("none\n");
+    } else {
+        for w in warnings {
+            index_txt.push_str(&format!(
+                "  [{}] {}: {}\n",
+                w.status.to_ascii_uppercase(),
+                w.name,
+                w.detail
+            ));
+            if let Some(ref hint) = w.hint {
+                index_txt.push_str(&format!("         hint: {hint}\n"));
+            }
+        }
+    }
+    let index_txt_final = if opts.redact {
+        redact_text_lines(&index_txt, &redact_ctx)
+    } else {
+        index_txt
+    };
+    entries.push((
+        format!("{archive_root}/INDEX.txt"),
+        index_txt_final.into_bytes(),
+    ));
+
+    // 3. Common support files at root
+    append_common_support_entries(
+        &archive_root,
+        cfg,
+        &store,
+        &doc_report,
+        newest_ts_s,
+        opts.redact,
+        &redact_ctx,
+        &mut entries,
+    )?;
+
+    // 4. Individual incidents under <root>/incidents/<id>/
+    for item in loaded {
+        let inc_prefix = format!("{archive_root}/incidents/{}", item.incident_id);
+        append_incident_entries(
+            &inc_prefix,
+            item,
+            &doc_report,
+            store.state_dir(),
+            opts.redact,
+            &redact_ctx,
+            &mut entries,
+        )?;
+    }
+
+    let archive_bytes = build_deterministic_tar_gz(entries)?;
+    let digest = sha256_hex(&archive_bytes);
+    let size_bytes = archive_bytes.len() as u64;
+    let safe_host = if opts.redact {
+        "redacted-host".to_string()
+    } else {
+        sanitize_filename_component(&newest_host.hostname)
+    };
+    let default_name = format!("hwbox-bundle-{safe_host}-last{count}-{ts_compact}.tar.gz");
+    let final_path = write_bundle_archive_named(
+        &archive_bytes,
+        opts.out_path.as_deref(),
+        &default_name,
+        opts.redact,
+    )?;
+
+    Ok(BundleResult {
+        incident_id: archive_root.clone(),
+        out_path: final_path,
+        size_bytes,
+        sha256_hex: digest,
+        redact: opts.redact,
+        archive_root,
+        summary_entry: "INDEX.txt".to_string(),
+        mode: "multi_incident".to_string(),
+        full_ring_included,
+        incident_count: count,
+    })
+}
+
+fn create_live_bundle(
+    cfg: &HwboxConfig,
+    sysfs: &RealSysfs,
+    clock: Arc<dyn Clock>,
+    opts: &BundleOptions,
+) -> Result<BundleResult, String> {
+    // STRICTLY READ-ONLY: NEVER touch incidents/, kdump_ownership.json, last_boot_id, or psk_file!
+    let full_ring = load_full_ring_if_requested(&cfg.state_dir, opts.full_ring)?;
+
+    let now_s = clock.now_realtime_s();
+    let captured_at_utc = format_utc_iso8601(now_s);
+    let ts_compact = format_utc_timestamp(now_s);
+    let boot_id = read_boot_id(sysfs, clock.as_ref());
+    let boot8 = sanitize_boot8(&boot_id);
+    let archive_root = format!("hwbox-live-{ts_compact}-{boot8}");
+
+    let host = read_host_summary(sysfs);
+    let original_hostname = host.hostname.clone();
+    let cmdline_flags = probe_kernel_cmdline(sysfs);
+    let uptime_s = sysfs
+        .read_to_string("proc/uptime")
+        .ok()
+        .and_then(|s| parse_proc_uptime_secs(&s));
+
+    // Read-only SMBIOS DMI probe (DIMM speeds + serial harvesting for redaction)
+    let smbios_table: SmbiosTable = sysfs
+        .read_bytes("sys/firmware/dmi/tables/DMI")
+        .ok()
+        .and_then(|b| parse_smbios_dmi(&b).ok())
+        .unwrap_or_default();
+
+    let host_baseline = probe_host_power_freq_baseline(sysfs);
+    let cur_boot_hash = boot_id_hash(&boot_id);
+    let provider_meta = lookup_boot_oc_metadata(&cfg.state_dir, cur_boot_hash);
+
+    // Bounded live kernel log tail (<= 256 KiB) & mcelog tail (<= 64 KiB)
+    let live_kmsg_tail = read_live_kmsg_tail(sysfs, MAX_LIVE_KMSG_TAIL_BYTES)
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let mcelog_tail = read_mcelog_tail(sysfs).filter(|s| !s.trim().is_empty());
+
+    let software_faults = live_kmsg_tail
+        .as_deref()
+        .map(|txt| parse_software_faults("live_kmsg", txt))
+        .unwrap_or_default();
+    let userspace_crashes = live_kmsg_tail.as_deref().and_then(parse_userspace_crashes);
+
+    let vendor_hint = host_baseline.cpu_vendor.as_deref();
+    let mut raw_mca = Vec::new();
+    if let Some(ref txt) = live_kmsg_tail {
+        raw_mca.extend(parse_mca_from_text("live_kmsg", txt, vendor_hint));
+    }
+    if let Some(ref txt) = mcelog_tail {
+        raw_mca.extend(parse_mca_from_text("mcelog", txt, vendor_hint));
+    }
+    let mca_faults = dedup_mca_faults(raw_mca);
+
+    // Read-only blackbox ring inspection filtered to current boot (strictly bounded <= 16 MiB,
+    // zero symlink follow, zero unbounded fallback).
+    let mut live_ring_warning: Option<String> = None;
+    let all_ring_frames: Vec<IngestFrameV1> = if let Some(ref fr) = full_ring {
+        decode_valid_frames_from_bytes(&fr.raw_bytes)
+    } else {
+        let ring_path = cfg.state_dir.join("blackbox.ring");
+        match fs::symlink_metadata(&ring_path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                live_ring_warning = Some(format!(
+                    "[WARN] blackbox_ring: refused to read symlink ring {}",
+                    ring_path.display()
+                ));
+                Vec::new()
+            }
+            Ok(meta) if !meta.file_type().is_file() => {
+                live_ring_warning = Some(format!(
+                    "[WARN] blackbox_ring: skipped non-regular ring {}",
+                    ring_path.display()
+                ));
+                Vec::new()
+            }
+            Ok(meta) if meta.len() > MAX_FULL_RING_BUNDLE_BYTES as u64 => {
+                live_ring_warning = Some(format!(
+                    "[WARN] blackbox_ring: skipped ring exceeding 16 MiB cap ({} bytes)",
+                    meta.len()
+                ));
+                Vec::new()
+            }
+            Ok(_) => read_regular_file_bounded(&ring_path, MAX_FULL_RING_BUNDLE_BYTES)
+                .map(|bytes| decode_valid_frames_from_bytes(&bytes))
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
+    };
+    let cur_boot_frames: Vec<IngestFrameV1> = all_ring_frames
+        .into_iter()
+        .filter(|f| f.boot_id_hash == cur_boot_hash)
+        .collect();
+    let (live_tail_ring_bytes, live_tail_ring_frames) =
+        slice_blackbox_tail_ring_bytes(&cur_boot_frames);
+    let cur_refs: Vec<&IngestFrameV1> = cur_boot_frames.iter().collect();
+    let blackbox_tail =
+        compute_blackbox_tail_summary_with_idle_poll(&[], &cur_refs, 10, cmdline_flags.idle_poll);
+
+    // Evaluate OC posture (read-only)
+    let (mem_rated_mts, mem_configured_mts) = summarize_dimm_speeds(&smbios_table.dimms);
+    let base_freq_mhz = host_baseline.base_freq_mhz.or_else(|| {
+        smbios_table
+            .processors
+            .iter()
+            .filter_map(|p| p.current_speed_mhz)
+            .max()
+    });
+    let peak_observed_pkg_w = blackbox_tail
+        .as_ref()
+        .and_then(|b| b.pkg_power_w)
+        .map(|w| w as f32);
+    let peak_observed_freq_mhz = blackbox_tail.as_ref().and_then(|b| b.core_freq_mhz);
+    let oc_posture = Some(evaluate_oc_posture(&OcPostureInput {
+        spec_tdp_w: host_baseline.spec_tdp_w,
+        pl1_w: host_baseline.pl1_w,
+        pl2_w: host_baseline.pl2_w,
+        peak_observed_pkg_w,
+        mem_rated_mts,
+        mem_configured_mts,
+        base_freq_mhz,
+        peak_observed_freq_mhz,
+        provider_meta,
+    }));
+
+    // Read-only hardware health inspection (HEST/AER/EDAC/NVMe)
+    let mut live_events = Vec::new();
+    let mut live_collectors = Vec::new();
+    let mut nvme_raw_tmp = Vec::new();
+    collect_edac(
+        sysfs,
+        &smbios_table.dimms,
+        &mut live_events,
+        &mut live_collectors,
+    );
+    collect_pcie_aer(sysfs, &mut live_events, &mut live_collectors);
+    collect_nvme_and_block(
+        sysfs,
+        &mut live_events,
+        &mut nvme_raw_tmp,
+        &mut live_collectors,
+    );
+
+    let has_acpi_hest_flag = has_acpi_hest(sysfs);
+    let pcie_aer_sysfs_devices = Some(count_sysfs_pcie_aer_devices(sysfs));
+    let psu_redundancy_ok_reported = detect_psu_redundancy_reported(&cur_boot_frames, false);
+    let hardware_health = Some(build_hardware_health(&HardwareHealthInput {
+        events: &live_events,
+        mca_faults: &mca_faults,
+        collectors_status: &live_collectors,
+        blackbox_frames: &cur_boot_frames,
+        blackbox_tail: blackbox_tail.as_ref(),
+        has_acpi_hest: has_acpi_hest_flag,
+        psu_redundancy_ok_reported,
+        pcie_aer_sysfs_devices,
+    }));
+
+    let doc_report = run_doctor_no_secret_read(cfg, sysfs);
+    let doc_warnings = collect_doctor_warnings(&doc_report);
+    let mut warnings: Vec<String> = doc_warnings
+        .iter()
+        .map(|w| {
+            format!(
+                "[{}] {}: {}",
+                w.status.to_ascii_uppercase(),
+                w.name,
+                w.detail
+            )
+        })
+        .collect();
+    if let Some(ref rw) = live_ring_warning {
+        warnings.push(rw.clone());
+    }
+
+    let mut summary_lines = Vec::new();
+    summary_lines.push(format!(
+        "host={} kernel={} uptime_s={}",
+        host.hostname,
+        host.kernel,
+        uptime_s
+            .map(|u| u.to_string())
+            .unwrap_or_else(|| "unknown".to_string())
+    ));
+    if let Some(ref oc) = oc_posture {
+        summary_lines.push(format!("oc_posture={}", oc.status.as_str()));
+    }
+    if let Some(ref hh) = hardware_health {
+        summary_lines.push(format!("hardware_health={}", hh.summary_line));
+    }
+    summary_lines.push(format!(
+        "live_faults: software={} mca={} userspace_crashes={} doctor_warnings={}",
+        software_faults.len(),
+        mca_faults.len(),
+        userspace_crashes.as_ref().map_or(0, |u| u.total_crashes),
+        warnings.len()
+    ));
+
+    let snapshot = LiveSnapshotV1 {
+        schema_version: LIVE_SNAPSHOT_SCHEMA_VERSION,
+        hwbox_version: PRODUCT_VERSION.to_string(),
+        captured_at_utc: captured_at_utc.clone(),
+        host: host.clone(),
+        boot_id: boot_id.clone(),
+        uptime_s,
+        kernel_cmdline_flags: cmdline_flags
+            .has_diagnostic_flags()
+            .then_some(cmdline_flags.clone()),
+        oc_posture,
+        hardware_health,
+        software_faults,
+        mca_faults,
+        userspace_crashes,
+        blackbox_tail,
+        warnings,
+        summary_lines,
+    };
+
+    let mut live_val = serde_json::to_value(&snapshot)
+        .map_err(|e| format!("failed to serialize live_report.json: {e}"))?;
+
+    // Harvest serials from SMBIOS DIMMs, NVMe identify fixtures, and live_events/snapshot JSON.
+    let mut extra_serials = Vec::new();
+    if opts.redact {
+        for dimm in &smbios_table.dimms {
+            let trimmed = dimm.serial.trim();
+            if is_redactable_serial(trimmed) {
+                extra_serials.push(trimmed.to_string());
+            }
+        }
+        for (rel_slash, bytes) in &nvme_raw_tmp {
+            if is_binary_serial_artifact(rel_slash) {
+                harvest_serials_from_raw_binary(rel_slash, bytes, &mut extra_serials);
+            }
+        }
+    }
+    let live_events_val = serde_json::to_value(&live_events).unwrap_or(Value::Null);
+    let mut live_hostnames = vec![original_hostname.clone()];
+    if let Some(ref ov) = cfg.remote_udp.hostname_override {
+        if !ov.trim().is_empty() {
+            live_hostnames.push(ov.clone());
+        }
+    }
+    let redact_ctx = RedactionContext::from_multiple(
+        &[&live_val, &live_events_val],
+        &live_hostnames,
+        &extra_serials,
+    );
+
+    if opts.redact {
+        redact_json_recursive(&mut live_val, &redact_ctx);
+        if let Some(host_obj) = live_val.get_mut("host").and_then(Value::as_object_mut) {
+            host_obj.insert(
+                "hostname".to_string(),
+                Value::String("REDACTED-HOST".to_string()),
+            );
+        }
+    }
+    let mut live_report_bytes = serde_json::to_vec_pretty(&live_val)
+        .map_err(|e| format!("failed to format live_report.json: {e}"))?;
+    live_report_bytes.push(b'\n');
+
+    let live_summary_raw = render_live_summary(
+        &archive_root,
+        &snapshot,
+        live_kmsg_tail.as_deref().map(str::len),
+        mcelog_tail.as_deref().map(str::len),
+        live_tail_ring_frames,
+        &doc_warnings,
+        live_ring_warning.as_deref(),
+    );
+    let live_summary = if opts.redact {
+        redact_text_lines(&live_summary_raw, &redact_ctx)
+    } else {
+        live_summary_raw
+    };
+
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    entries.push((
+        format!("{archive_root}/LIVE_SUMMARY.txt"),
+        live_summary.into_bytes(),
+    ));
+    entries.push((
+        format!("{archive_root}/live_report.json"),
+        live_report_bytes,
+    ));
+
+    if let Some(ref kmsg_txt) = live_kmsg_tail {
+        let data = if opts.redact {
+            redact_text_lines(kmsg_txt, &redact_ctx).into_bytes()
+        } else {
+            kmsg_txt.as_bytes().to_vec()
+        };
+        entries.push((format!("{archive_root}/raw/live_kernel_tail.log"), data));
+    }
+    if let Some(ref mce_txt) = mcelog_tail {
+        let data = if opts.redact {
+            redact_text_lines(mce_txt, &redact_ctx).into_bytes()
+        } else {
+            mce_txt.as_bytes().to_vec()
+        };
+        entries.push((format!("{archive_root}/raw/mcelog_tail.log"), data));
+    }
+    if !live_tail_ring_bytes.is_empty() {
+        entries.push((
+            format!("{archive_root}/raw/blackbox_live_tail.ring"),
+            live_tail_ring_bytes,
+        ));
+    }
+
+    let store = IncidentStore::new(cfg.state_dir.clone(), cfg.retention_max_incidents);
+    append_common_support_entries(
+        &archive_root,
+        cfg,
+        &store,
+        &doc_report,
+        now_s,
+        opts.redact,
+        &redact_ctx,
+        &mut entries,
+    )?;
+    let full_ring_included = append_full_ring_entries(
+        &archive_root,
+        full_ring,
+        opts.redact,
+        &redact_ctx,
+        &mut entries,
+    );
+
+    let archive_bytes = build_deterministic_tar_gz(entries)?;
+    let digest = sha256_hex(&archive_bytes);
+    let size_bytes = archive_bytes.len() as u64;
+    let safe_host = if opts.redact {
+        "redacted-host".to_string()
+    } else {
+        sanitize_filename_component(&original_hostname)
+    };
+    let default_name = format!("hwbox-live-{safe_host}-{ts_compact}-{boot8}.tar.gz");
+    let final_path = write_bundle_archive_named(
+        &archive_bytes,
+        opts.out_path.as_deref(),
+        &default_name,
+        opts.redact,
+    )?;
+
+    Ok(BundleResult {
+        incident_id: archive_root.clone(),
+        out_path: final_path,
+        size_bytes,
+        sha256_hex: digest,
+        redact: opts.redact,
+        archive_root,
+        summary_entry: "LIVE_SUMMARY.txt".to_string(),
+        mode: "live".to_string(),
+        full_ring_included,
+        incident_count: 0,
+    })
+}
+
+fn render_live_summary(
+    archive_root: &str,
+    snapshot: &LiveSnapshotV1,
+    live_kmsg_bytes: Option<usize>,
+    mcelog_bytes: Option<usize>,
+    live_tail_ring_frames: usize,
+    doc_warnings: &[&DoctorCheck],
+    live_ring_warning: Option<&str>,
+) -> String {
+    let mut out = String::new();
+
+    // Block 1: Host & Uptime
+    out.push_str("=== [1/6] HOST & UPTIME ===\n");
+    out.push_str(&format!("Snapshot:        {archive_root}\n"));
+    out.push_str(&format!("Captured:        {}\n", snapshot.captured_at_utc));
+    out.push_str(&format!("Version:         {}\n", snapshot.hwbox_version));
+    out.push_str(&format!(
+        "Host:            {} (kernel={}, arch={}, lockdown={}, secure_boot={})\n",
+        snapshot.host.hostname,
+        snapshot.host.kernel,
+        snapshot.host.arch,
+        snapshot.host.lockdown,
+        match snapshot.host.secure_boot {
+            Some(true) => "enabled",
+            Some(false) => "disabled",
+            None => "unknown",
+        }
+    ));
+    out.push_str(&format!("Boot ID:         {}\n", snapshot.boot_id));
+    match snapshot.uptime_s {
+        Some(up) => out.push_str(&format!(
+            "Uptime:          {} ({up}s)\n",
+            format_duration_human(up as i64)
+        )),
+        None => out.push_str("Uptime:          unavailable\n"),
+    }
+
+    // Block 2: Live Kernel & Userspace SDC
+    out.push_str("\n=== [2/6] LIVE KERNEL & USERSPACE SDC ===\n");
+    match live_kmsg_bytes {
+        Some(n) => out.push_str(&format!("Live Kmsg Tail:  captured ({n} bytes)\n")),
+        None => out.push_str("Live Kmsg Tail:  unavailable\n"),
+    }
+    match mcelog_bytes {
+        Some(n) => out.push_str(&format!("Mcelog Tail:     captured ({n} bytes)\n")),
+        None => out.push_str("Mcelog Tail:     unavailable\n"),
+    }
+    if snapshot.software_faults.is_empty() {
+        out.push_str("Software Faults: none\n");
+    } else {
+        out.push_str(&format!(
+            "Software Faults: {} record(s)\n",
+            snapshot.software_faults.len()
+        ));
+        for sw in snapshot.software_faults.iter().take(5) {
+            out.push_str(&format_software_fault_line(sw));
+        }
+    }
+    if snapshot.mca_faults.is_empty() {
+        out.push_str("MCA Faults:      none\n");
+    } else {
+        out.push_str(&format!(
+            "MCA Faults:      {} record(s)\n",
+            snapshot.mca_faults.len()
+        ));
+        for mca in snapshot.mca_faults.iter().take(5) {
+            let mut meta = Vec::new();
+            meta.push(mca.vendor.clone());
+            if let Some(bank) = mca.bank {
+                meta.push(format!("bank={bank}"));
+            }
+            if let Some(ref st) = mca.status_hex {
+                meta.push(format!("status={st}"));
+            }
+            if let Some(cpu) = mca.cpu_id {
+                meta.push(format!("cpu={cpu}"));
+            }
+            let sev = if mca.uncorrected { "UE" } else { "CE" };
+            out.push_str(&format!(
+                "  - [{}|{}] {} ({})\n",
+                mca.domain.as_str(),
+                sev,
+                meta.join(" "),
+                mca.source
+            ));
+        }
+    }
+    if let Some(ref u) = snapshot.userspace_crashes {
+        if u.total_crashes > 0 {
+            out.push_str(&format_userspace_crashes_line(u));
+        } else {
+            out.push_str("Userspace Crashes: none\n");
+        }
+    } else {
+        out.push_str("Userspace Crashes: none\n");
+    }
+
+    // Block 3: Hardware Health & OC Posture
+    out.push_str("\n=== [3/6] HARDWARE HEALTH & OC POSTURE ===\n");
+    if let Some(ref oc) = snapshot.oc_posture {
+        let signals_str = if oc.signals.is_empty() {
+            "none".to_string()
+        } else {
+            oc.signals.join(", ")
+        };
+        out.push_str(&format!(
+            "OC Posture:      {} (signals={signals_str})\n",
+            oc.status.as_str()
+        ));
+    } else {
+        out.push_str("OC Posture:      unavailable\n");
+    }
+    if let Some(ref hh) = snapshot.hardware_health {
+        out.push_str(&format!("Hardware Health: {}\n", hh.summary_line));
+    } else {
+        out.push_str("Hardware Health: unavailable\n");
+    }
+
+    // Block 4: Live Blackbox Tail
+    out.push_str("\n=== [4/6] LIVE BLACKBOX TAIL ===\n");
+    if let Some(ref bts) = snapshot.blackbox_tail {
+        let mut buf = String::new();
+        render_blackbox_tail_summary(&mut buf, bts);
+        for line in buf
+            .lines()
+            .skip_while(|l| l.trim().is_empty() || l.starts_with("==="))
+        {
+            out.push_str(line);
+            out.push('\n');
+        }
+        if live_tail_ring_frames > 0 {
+            out.push_str(&format!(
+                "Live Tail Ring:  {live_tail_ring_frames} frame(s) captured in raw/blackbox_live_tail.ring\n"
+            ));
+        }
+    } else {
+        out.push_str("unavailable (no current-boot frames in blackbox.ring)\n");
+    }
+
+    // Block 5: Doctor Warnings
+    out.push_str("\n=== [5/6] DOCTOR WARNINGS ===\n");
+    if doc_warnings.is_empty() && live_ring_warning.is_none() {
+        out.push_str("none\n");
+    } else {
+        for w in doc_warnings {
+            out.push_str(&format!(
+                "  [{}] {}: {}\n",
+                w.status.to_ascii_uppercase(),
+                w.name,
+                w.detail
+            ));
+            if let Some(ref hint) = w.hint {
+                out.push_str(&format!("         hint: {hint}\n"));
+            }
+        }
+        if let Some(rw) = live_ring_warning {
+            out.push_str(&format!("  {rw}\n"));
+        }
+    }
+
+    // Block 6: Cmdline Flags
+    out.push_str("\n=== [6/6] CMDLINE FLAGS ===\n");
+    if let Some(ref cmd) = snapshot.kernel_cmdline_flags {
+        if cmd.has_diagnostic_flags() {
+            out.push_str(&format!(
+                "Kernel Cmdline:  {}\n",
+                format_kernel_cmdline_flags(cmd)
+            ));
+        } else {
+            out.push_str("none\n");
+        }
+    } else {
+        out.push_str("none\n");
+    }
+
+    out
 }
 
 fn default_bundle_filename(hostname: &str, incident_id: &str, redact: bool) -> String {
@@ -497,14 +1845,30 @@ fn default_bundle_filename(hostname: &str, incident_id: &str, redact: bool) -> S
     format!("hwbox-bundle-{safe_host}-{safe_inc}.tar.gz")
 }
 
-fn write_bundle_archive(
+fn reject_existing_symlink_output(path: &Path) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to overwrite symlink output path: {}",
+                path.display()
+            ));
+        }
+        if meta.file_type().is_dir() {
+            return Err(format!("output path is a directory: {}", path.display()));
+        }
+    }
+    Ok(())
+}
+
+fn write_bundle_archive_named(
     archive_bytes: &[u8],
     explicit_out: Option<&Path>,
-    hostname: &str,
-    incident_id: &str,
+    default_filename: &str,
     redact: bool,
 ) -> Result<PathBuf, String> {
+    let explicit_mode = (!redact).then_some(0o600);
     if let Some(out_path) = explicit_out {
+        reject_existing_symlink_output(out_path)?;
         if let Some(parent) = out_path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent).map_err(|e| {
@@ -515,22 +1879,23 @@ fn write_bundle_archive(
                 })?;
             }
         }
-        write_file_atomic(out_path, archive_bytes)
+        write_file_atomic_mode(out_path, archive_bytes, explicit_mode)
             .map_err(|e| format!("failed to write bundle {}: {e}", out_path.display()))?;
         return Ok(out_path.to_path_buf());
     }
 
-    let filename = default_bundle_filename(hostname, incident_id, redact);
-
     if let Ok(cwd) = std::env::current_dir() {
-        let candidate = cwd.join(&filename);
-        if write_file_atomic(&candidate, archive_bytes).is_ok() {
+        let candidate = cwd.join(default_filename);
+        if reject_existing_symlink_output(&candidate).is_ok()
+            && write_file_atomic_mode(&candidate, archive_bytes, explicit_mode).is_ok()
+        {
             return Ok(candidate);
         }
     }
 
-    let fallback = default_fallback_temp_dir().join(&filename);
-    write_file_atomic(&fallback, archive_bytes).map_err(|e| {
+    let fallback = default_fallback_temp_dir().join(default_filename);
+    reject_existing_symlink_output(&fallback)?;
+    write_file_atomic_mode(&fallback, archive_bytes, Some(0o600)).map_err(|e| {
         format!(
             "failed to write bundle to fallback {}: {e}",
             fallback.display()
@@ -663,9 +2028,12 @@ fn collect_sanitized_provider_tomls(
         if meta.len() > MAX_PROVIDER_TOML_BUNDLE_BYTES {
             continue;
         }
-        let Ok(raw) = fs::read_to_string(&item.path) else {
+        let Some(raw_bytes) =
+            read_regular_file_bounded(&item.path, MAX_PROVIDER_TOML_BUNDLE_BYTES as usize)
+        else {
             continue;
         };
+        let raw = String::from_utf8_lossy(&raw_bytes);
         let mut clean = scrub_secret_toml_lines(&raw);
         if redact {
             clean = redact_text_lines(&clean, ctx);
@@ -678,16 +2046,48 @@ fn collect_sanitized_provider_tomls(
     out
 }
 
+fn contains_unescaped_triple_double_quote(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn scrub_secret_toml_lines(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
+    let mut active_multiline: Option<&'static str> = None;
+
     for chunk in text.split_inclusive('\n') {
         let (line, nl) = match chunk.strip_suffix('\n') {
             Some(l) => (l, "\n"),
             None => (chunk, ""),
         };
-        let trimmed = line.trim_start();
+        let line_no_cr = line.strip_suffix('\r').unwrap_or(line);
+
+        if let Some(delim) = active_multiline {
+            let closes = if delim == "\"\"\"" {
+                contains_unescaped_triple_double_quote(line_no_cr)
+            } else {
+                line_no_cr.contains("'''")
+            };
+            if closes {
+                active_multiline = None;
+            }
+            continue;
+        }
+
+        let trimmed = line_no_cr.trim_start();
         if !trimmed.starts_with('#') {
-            if let Some((lhs, _rhs)) = line.split_once('=') {
+            if let Some((lhs, rhs)) = line_no_cr.split_once('=') {
                 let key = lhs.trim().to_ascii_lowercase();
                 let is_secret_key = key != "psk_file"
                     && (key.contains("password")
@@ -701,6 +2101,16 @@ fn scrub_secret_toml_lines(text: &str) -> String {
                     out.push_str(lhs.trim_end());
                     out.push_str(" = \"REDACTED\"");
                     out.push_str(nl);
+                    let rhs_trimmed = rhs.trim_start();
+                    if let Some(after) = rhs_trimmed.strip_prefix("\"\"\"") {
+                        if !contains_unescaped_triple_double_quote(after) {
+                            active_multiline = Some("\"\"\"");
+                        }
+                    } else if let Some(after) = rhs_trimmed.strip_prefix("'''") {
+                        if !after.contains("'''") {
+                            active_multiline = Some("'''");
+                        }
+                    }
                     continue;
                 }
             }
@@ -831,7 +2241,7 @@ fn harvest_serials_from_raw_binary(rel_slash: &str, bytes: &[u8], out: &mut Vec<
     }
 }
 
-fn redact_raw_artifact(rel_path: &str, data: &[u8], ctx: &RedactionContext) -> Vec<u8> {
+fn redact_raw_artifact(rel_path: &str, data: &[u8], ctx: &RedactionContext) -> Option<Vec<u8>> {
     let lower = rel_path.to_ascii_lowercase();
     let is_pstore_text =
         lower.contains("pstore/") && (lower.contains("dmesg-") || lower.contains("console-"));
@@ -843,10 +2253,10 @@ fn redact_raw_artifact(rel_path: &str, data: &[u8], ctx: &RedactionContext) -> V
 
     if is_plain_text {
         let text = String::from_utf8_lossy(data);
-        return redact_text_lines(&text, ctx).into_bytes();
+        return Some(redact_text_lines(&text, ctx).into_bytes());
     }
 
-    if is_pstore_text && (lower.ends_with(".enc.z") || lower.ends_with(".z")) {
+    if lower.ends_with(".enc.z") || lower.ends_with(".z") {
         let mut decoder = ZlibDecoder::new(data).take((MAX_ZLIB_REDACT_BYTES as u64) + 1);
         let mut decompressed = Vec::new();
         if decoder.read_to_end(&mut decompressed).is_ok()
@@ -857,13 +2267,15 @@ fn redact_raw_artifact(rel_path: &str, data: &[u8], ctx: &RedactionContext) -> V
             let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
             if enc.write_all(redacted.as_bytes()).is_ok() {
                 if let Ok(recompressed) = enc.finish() {
-                    return recompressed;
+                    return Some(recompressed);
                 }
             }
         }
+        // Fail-closed: never emit corrupt or oversized compressed artifacts unredacted.
+        return None;
     }
 
-    data.to_vec()
+    Some(data.to_vec())
 }
 
 fn redact_text_lines(text: &str, ctx: &RedactionContext) -> String {
@@ -920,6 +2332,7 @@ fn collect_files_sorted(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blackbox::ring::RingBuffer;
     use crate::config::RemoteUdpConfig;
     use flate2::read::GzDecoder;
     use hwbox_proto::fault::{CorrelationKey, FaultEvent, Severity, Subsystem};
@@ -1026,6 +2439,7 @@ mod tests {
             history_pattern: None,
             kernel_cmdline_flags: None,
             stale_kdump_ignored: Vec::new(),
+            userspace_crashes: None,
         };
 
         // Include raw text with invalid UTF-8 byte (0xFF), compressed .enc.z, and binary serial artifacts
@@ -1233,6 +2647,7 @@ mod tests {
                     out_path: Some(out_path.clone()),
                     redact,
                     auto_collect: true,
+                    ..BundleOptions::default()
                 },
             )
             .expect("create bundle");
@@ -1467,6 +2882,7 @@ mod tests {
             }),
             kernel_cmdline_flags: None,
             stale_kdump_ignored: Vec::new(),
+            userspace_crashes: None,
         };
         store.save_incident(&report, &[]).expect("save v040 report");
 
@@ -1505,6 +2921,7 @@ mod tests {
                 out_path: Some(out_path.clone()),
                 redact: true,
                 auto_collect: false,
+                ..BundleOptions::default()
             },
         )
         .expect("create v040 bundle");
@@ -1698,6 +3115,7 @@ mod tests {
                 "node-sim-el7-2026-12-01-SN-EL7-9001".to_string(),
                 "192.0.2.10-2026-11-29".to_string(),
             ],
+            userspace_crashes: None,
         };
         store.save_incident(&report, &[]).expect("save v041 report");
 
@@ -1736,6 +3154,7 @@ mod tests {
                 out_path: Some(out_path.clone()),
                 redact: true,
                 auto_collect: false,
+                ..BundleOptions::default()
             },
         )
         .expect("create v041 bundle");
@@ -1819,6 +3238,1133 @@ mod tests {
             }
         }
         assert!(saw_summary && saw_report && saw_doctor && saw_api);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn build_smbios_dmi_with_dimm_serial(serial: &str, rated_mts: u16, cfg_mts: u16) -> Vec<u8> {
+        let mut out = vec![0u8; 34];
+        out[0] = 17; // Type 17 Memory Device
+        out[1] = 34; // Formatted length
+        out[2..4].copy_from_slice(&0x0011u16.to_le_bytes());
+        out[12..14].copy_from_slice(&0x7FFFu16.to_le_bytes());
+        out[16] = 1; // device_locator
+        out[17] = 2; // bank_locator
+        out[21..23].copy_from_slice(&rated_mts.to_le_bytes());
+        out[23] = 3; // manufacturer
+        out[24] = 4; // serial
+        out[26] = 5; // part_number
+        out[28..32].copy_from_slice(&65_536u32.to_le_bytes());
+        out[32..34].copy_from_slice(&cfg_mts.to_le_bytes());
+        for s in ["DIMM_A1", "BANK_0", "SimMem", serial, "SIM-DDR5-64G"] {
+            out.extend_from_slice(s.as_bytes());
+            out.push(0);
+        }
+        out.push(0);
+        out.extend_from_slice(&[127, 4, 0xFE, 0x00, 0x00, 0x00]);
+        out
+    }
+
+    fn make_simple_incident(
+        inc_id: &str,
+        created_at_s: i64,
+        boot_id: &str,
+        hostname: &str,
+        summary: &str,
+    ) -> IncidentReport {
+        IncidentReport {
+            schema_version: REPORT_SCHEMA_VERSION,
+            incident_id: inc_id.to_string(),
+            kind: IncidentKind::BootCollect,
+            created_at_s,
+            boot_id: boot_id.to_string(),
+            prev_boot_id: None,
+            host: HostSummary {
+                hostname: hostname.to_string(),
+                kernel: "6.8.0-sim".to_string(),
+                arch: "x86_64".to_string(),
+                lockdown: "none".to_string(),
+                secure_boot: Some(false),
+            },
+            verdict: Verdict {
+                priority: VerdictPriority::P4,
+                category: RebootCategory::SilentHardReset,
+                confidence: Confidence::Low,
+                summary: summary.to_string(),
+                primary_evidence_ids: Vec::new(),
+                secondary_evidence_ids: Vec::new(),
+                conflicts: Vec::new(),
+                recovered_via: None,
+            },
+            bmc_clock: BmcClockInfo::default(),
+            silent_reset_summary: None,
+            blackbox_tail_summary: None,
+            same_boot_force: false,
+            boot_continuity: None,
+            raw_snapshots: Vec::new(),
+            baseline_snapshot: None,
+            correlations: Vec::new(),
+            timeline: Vec::new(),
+            events: Vec::new(),
+            collectors_status: Vec::new(),
+            attribution: None,
+            software_faults: Vec::new(),
+            mca_faults: Vec::new(),
+            oc_posture: None,
+            hardware_health: None,
+            history_pattern: None,
+            kernel_cmdline_flags: None,
+            stale_kdump_ignored: Vec::new(),
+            userspace_crashes: None,
+        }
+    }
+
+    #[test]
+    fn bundle_cli_arg_validation_covers_incident_last_full_ring_and_live() {
+        let s = |arr: &[&str]| arr.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+
+        // Valid forms
+        let p_inc = parse_bundle_args(&s(&["--incident", "inc-001", "--full-ring"]))
+            .expect("ok")
+            .expect("some");
+        assert_eq!(p_inc.target, "inc-001");
+        assert!(p_inc.target_set);
+        assert!(p_inc.full_ring);
+
+        let p_inc_eq = parse_bundle_args(&s(&["--incident=inc-002"]))
+            .expect("ok")
+            .expect("some");
+        assert_eq!(p_inc_eq.target, "inc-002");
+        assert!(p_inc_eq.target_set);
+
+        let p_last = parse_bundle_args(&s(&["--last", "5", "--full-ring", "--no-collect"]))
+            .expect("ok")
+            .expect("some");
+        assert_eq!(p_last.last_n, Some(5));
+        assert!(p_last.full_ring);
+        assert!(p_last.no_collect);
+
+        let p_last_eq = parse_bundle_args(&s(&["--last=10"]))
+            .expect("ok")
+            .expect("some");
+        assert_eq!(p_last_eq.last_n, Some(10));
+
+        let p_live = parse_bundle_args(&s(&["--live", "--full-ring", "--raw-id"]))
+            .expect("ok")
+            .expect("some");
+        assert!(p_live.live);
+        assert!(p_live.full_ring);
+        assert!(!p_live.redact);
+
+        // Invalid --last bounds
+        assert!(parse_bundle_args(&s(&["--last", "0"])).is_err());
+        assert!(parse_bundle_args(&s(&["--last", "11"])).is_err());
+        assert!(parse_bundle_args(&s(&["--last=0"])).is_err());
+        assert!(parse_bundle_args(&s(&["--last=abc"])).is_err());
+
+        // Mutual exclusions
+        assert!(parse_bundle_args(&s(&["--live", "--last", "2"])).is_err());
+        assert!(parse_bundle_args(&s(&["--live", "--incident", "inc-1"])).is_err());
+        assert!(parse_bundle_args(&s(&["--live", "latest"])).is_err());
+        assert!(parse_bundle_args(&s(&["--last", "3", "--incident", "inc-1"])).is_err());
+        assert!(parse_bundle_args(&s(&["--last", "3", "latest"])).is_err());
+        assert!(parse_bundle_args(&s(&["--redact", "--raw-id"])).is_err());
+    }
+
+    #[test]
+    fn bundle_full_ring_includes_ring_and_boots_and_enforces_size_and_symlink_guards() {
+        use hwbox_proto::ingest::{FRAME_SIZE, PROVIDER_NATIVE, PROVIDER_STATE_OK};
+
+        let dir = temp_dir("full-ring");
+        let sysroot = dir.join("sysroot");
+        let state_dir = dir.join("node-sim-ring-state");
+        fs::create_dir_all(&sysroot).expect("mkdir sysroot");
+        fs::create_dir_all(&state_dir).expect("mkdir state");
+
+        let store = IncidentStore::new(state_dir.clone(), 10);
+        let inc_id = store.allocate_incident_id(1_796_550_000, "1111aaaa");
+        let rep = make_simple_incident(
+            &inc_id,
+            1_796_550_000,
+            "1111aaaa",
+            "node-sim-ring.corp.example",
+            "Test ring bundle",
+        );
+        store.save_incident(&rep, &[]).expect("save inc");
+
+        // Write multi-boot blackbox.ring
+        let ring_path = state_dir.join("blackbox.ring");
+        {
+            let mut ring = RingBuffer::open_or_create(&ring_path, FRAME_SIZE * 8).expect("ring");
+            for (seq, boot, ts) in [
+                (1u64, "0000bbbb", 1_796_549_000i64),
+                (2u64, "1111aaaa", 1_796_549_990i64),
+            ] {
+                let mut f = IngestFrameV1::new_telemetry(
+                    seq,
+                    boot,
+                    seq * 1_000_000_000,
+                    ts * 1_000_000_000,
+                );
+                f.provider_kind = PROVIDER_NATIVE;
+                f.provider_state = PROVIDER_STATE_OK;
+                ring.write_frame(&f).expect("write frame");
+            }
+        }
+        let expected_ring_bytes = fs::read(&ring_path).expect("read ring");
+
+        let cfg = HwboxConfig {
+            state_dir: state_dir.clone(),
+            providers_dirs: Vec::new(),
+            enable_turbostat: false,
+            enable_sensors: false,
+            ..HwboxConfig::default()
+        };
+        let sysfs = RealSysfs::with_root(&sysroot);
+        let clock: Arc<dyn Clock> = Arc::new(MockClock::from_secs(1_796_550_000, 10));
+        let out_path = dir.join("single-full-ring.tar.gz");
+        let res = create_bundle_with_options(
+            &cfg,
+            &sysfs,
+            clock.clone(),
+            &BundleOptions {
+                incident_id: inc_id.clone(),
+                out_path: Some(out_path.clone()),
+                redact: true,
+                auto_collect: false,
+                full_ring: true,
+                ..BundleOptions::default()
+            },
+        )
+        .expect("single + full_ring");
+        assert!(res.full_ring_included);
+
+        let raw_gz = fs::read(&out_path).expect("read gz");
+        let mut archive = tar::Archive::new(GzDecoder::new(raw_gz.as_slice()));
+        let mut saw_full = false;
+        let mut saw_boots = false;
+        for entry in archive.entries().expect("entries") {
+            let mut entry = entry.expect("entry");
+            let path = entry.path().expect("path").to_string_lossy().to_string();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).expect("read");
+            if path == format!("{inc_id}/raw/blackbox_full.ring") {
+                saw_full = true;
+                assert_eq!(data, expected_ring_bytes);
+            } else if path == format!("{inc_id}/raw/blackbox_boots.txt") {
+                saw_boots = true;
+                let txt = String::from_utf8(data).expect("utf8 boots");
+                assert!(txt.contains("2 valid frames across 2 boot(s)"));
+                assert!(
+                    !txt.contains("node-sim-ring"),
+                    "blackbox_boots.txt must redact hostname in ring path:\n{txt}"
+                );
+            }
+        }
+        assert!(saw_full && saw_boots);
+
+        // Oversized ring (> 16 MiB) must return Err
+        let big_file = fs::File::create(&ring_path).expect("create big ring");
+        big_file
+            .set_len((MAX_FULL_RING_BUNDLE_BYTES as u64) + 256)
+            .expect("set_len > 16MiB");
+        drop(big_file);
+        let big_err = create_bundle_with_options(
+            &cfg,
+            &sysfs,
+            clock.clone(),
+            &BundleOptions {
+                incident_id: inc_id.clone(),
+                out_path: Some(dir.join("big-fail.tar.gz")),
+                redact: true,
+                auto_collect: false,
+                full_ring: true,
+                ..BundleOptions::default()
+            },
+        )
+        .expect_err("oversized ring must fail");
+        assert!(big_err.contains("16 MiB"), "unexpected err: {big_err}");
+
+        // Symlink ring must return Err on Unix
+        #[cfg(unix)]
+        {
+            let target_ring = dir.join("target.ring");
+            fs::write(&target_ring, &expected_ring_bytes).expect("write target");
+            fs::remove_file(&ring_path).expect("rm big ring");
+            std::os::unix::fs::symlink(&target_ring, &ring_path).expect("symlink ring");
+            let sym_err = create_bundle_with_options(
+                &cfg,
+                &sysfs,
+                clock,
+                &BundleOptions {
+                    incident_id: inc_id,
+                    out_path: Some(dir.join("sym-fail.tar.gz")),
+                    redact: true,
+                    auto_collect: false,
+                    full_ring: true,
+                    ..BundleOptions::default()
+                },
+            )
+            .expect_err("symlink ring must fail");
+            assert!(sym_err.contains("symlink"), "unexpected err: {sym_err}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundle_last_n_creates_deterministic_multi_incident_archive_with_unified_redaction_and_zero_psk(
+    ) {
+        use hwbox_proto::ingest::{FRAME_SIZE, PROVIDER_NATIVE, PROVIDER_STATE_OK};
+        use hwbox_proto::report::{
+            HistoryPattern, OcPosture, OcPostureStatus, SoftwareFaultKind, SoftwareFaultRecord,
+            UserspaceCrashSummary,
+        };
+
+        let dir = temp_dir("multi-last-n");
+        let sysroot = dir.join("sysroot");
+        let state_dir = dir.join("state");
+        let providers_dir = dir.join("providers.d");
+        fs::create_dir_all(sysroot.join("proc/sys/kernel/random")).expect("mkdir proc");
+        fs::create_dir_all(&providers_dir).expect("mkdir providers");
+        fs::write(
+            sysroot.join("proc/sys/kernel/hostname"),
+            "node-sim-multi.corp.example\n",
+        )
+        .expect("write host");
+        fs::write(
+            sysroot.join("proc/sys/kernel/random/boot_id"),
+            "33333333-0000-0000-0000-000000000003\n",
+        )
+        .expect("write boot_id");
+
+        let psk_secret = "CANARY_MULTI_BUNDLE_PSK_ZERO_READ_77665544";
+        let psk_path = dir.join("multi.psk");
+        fs::write(&psk_path, format!("{psk_secret}\n")).expect("write psk");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&psk_path, fs::Permissions::from_mode(0o600))
+                .expect("chmod 600 multi.psk");
+        }
+        fs::write(
+            providers_dir.join("10-sim.toml"),
+            "name = \"sim-mon\"\npriority = 10\nenabled = true\ncommand = [\"/usr/bin/sim-mon\"]\nsecret_token = \"PROVIDER_CANARY_TOKEN\"\n",
+        )
+        .expect("write provider");
+
+        let store = IncidentStore::new(state_dir.clone(), 10);
+
+        // Incident 1 (oldest, should be excluded by --last 2)
+        let id1 = store.allocate_incident_id(1_796_540_000, "11111111");
+        let r1 = make_simple_incident(
+            &id1,
+            1_796_540_000,
+            "11111111",
+            "node-sim-old.corp.example",
+            "Oldest incident excluded",
+        );
+        store.save_incident(&r1, &[]).expect("save r1");
+
+        // Incident 2 (middle, included in --last 2, carries DMI binary with serial SN-CROSS-8899)
+        let id2 = store.allocate_incident_id(1_796_545_000, "22222222");
+        let mut r2 = make_simple_incident(
+            &id2,
+            1_796_545_000,
+            "22222222",
+            "node-sim-multi.corp.example",
+            "Kernel SDC on node-sim-multi with SN-CROSS-8899",
+        );
+        r2.software_faults.push(SoftwareFaultRecord {
+            kind: SoftwareFaultKind::KernelOopsBug,
+            culprit_module: None,
+            rip_symbol: Some("schedule+0x10/0x40".to_string()),
+            cpu_id: Some(3),
+            task_comm: Some("worker".to_string()),
+            source: "kdump".to_string(),
+            raw_excerpt: "general protection fault".to_string(),
+            suspected_hw_corruption: true,
+            hw_corruption_reason: Some("core_kernel_gpf_non_canonical".to_string()),
+            cr2_hex: None,
+            rsp_hex: None,
+        });
+        let dmi_bytes = build_smbios_dmi_with_dimm_serial("SN-CROSS-8899", 4800, 5600);
+        store
+            .save_incident(&r2, &[("smbios_dmi.bin".to_string(), dmi_bytes)])
+            .expect("save r2");
+
+        // Incident 3 (newest, included in --last 2, references SN-CROSS-8899 in summary without own DMI!)
+        let id3 = store.allocate_incident_id(1_796_550_000, "33333333");
+        let mut r3 = make_simple_incident(
+            &id3,
+            1_796_550_000,
+            "33333333",
+            "node-sim-multi.corp.example",
+            "Userspace crash storm on node-sim-multi referencing SN-CROSS-8899",
+        );
+        r3.userspace_crashes = Some(UserspaceCrashSummary {
+            total_crashes: 4,
+            sigsegv_count: 2,
+            sigill_count: 2,
+            sigbus_count: 0,
+            pointer_anomaly_count: 1,
+            distinct_binaries: vec!["bin_a".to_string(), "bin_b".to_string()],
+            suspected_hw_storm: true,
+            storm_reason: Some("multi_binary_crash_storm".to_string()),
+            samples: vec!["node-sim-multi bin_a[10]: segfault SN-CROSS-8899".to_string()],
+        });
+        r3.oc_posture = Some(OcPosture {
+            status: OcPostureStatus::Overclocked,
+            signals: vec!["mem_overclocked".to_string()],
+            spec_tdp_w: None,
+            pl1_w: None,
+            pl2_w: None,
+            peak_observed_pkg_w: None,
+            mem_rated_mts: Some(4800),
+            mem_configured_mts: Some(5600),
+            base_freq_mhz: None,
+            peak_observed_freq_mhz: None,
+            provider_meta: None,
+            power_baseline_observed: None,
+        });
+        r3.history_pattern = Some(HistoryPattern {
+            examined_incidents: 2,
+            same_category_count: 2,
+            high_load_crash_count: 1,
+            low_load_crash_count: 0,
+            pinned_hardware_target: None,
+            random_core_or_mixed_oc_pattern: true,
+            recurring_software_module: None,
+            summary: "2 prior silent resets on node-sim-multi SN-CROSS-8899".to_string(),
+        });
+        store.save_incident(&r3, &[]).expect("save r3");
+
+        // Write blackbox.ring for --full-ring
+        let ring_path = state_dir.join("blackbox.ring");
+        {
+            let mut ring = RingBuffer::open_or_create(&ring_path, FRAME_SIZE * 4).expect("ring");
+            let mut f = IngestFrameV1::new_telemetry(
+                1,
+                "33333333",
+                10_000_000_000,
+                1_796_549_995i64 * 1_000_000_000,
+            );
+            f.provider_kind = PROVIDER_NATIVE;
+            f.provider_state = PROVIDER_STATE_OK;
+            ring.write_frame(&f).expect("write");
+        }
+
+        let cfg = HwboxConfig {
+            state_dir,
+            providers_dirs: vec![providers_dir],
+            enable_turbostat: false,
+            enable_sensors: false,
+            remote_udp: RemoteUdpConfig {
+                enabled: true,
+                targets: vec!["192.0.2.10:51400".to_string()],
+                psk_file: Some(psk_path),
+                hostname_override: Some("node-sim-multi".to_string()),
+                send_every_n_frames: 1,
+            },
+            ..HwboxConfig::default()
+        };
+        let sysfs = RealSysfs::with_root(&sysroot);
+        let clock: Arc<dyn Clock> = Arc::new(MockClock::from_secs(1_796_550_100, 0));
+
+        let out1 = dir.join("multi1.tar.gz");
+        let out2 = dir.join("multi2.tar.gz");
+        let opts1 = BundleOptions {
+            out_path: Some(out1.clone()),
+            redact: true,
+            auto_collect: false,
+            last_n: Some(2),
+            full_ring: true,
+            ..BundleOptions::default()
+        };
+        let opts2 = BundleOptions {
+            out_path: Some(out2.clone()),
+            ..opts1.clone()
+        };
+
+        let res1 = create_bundle_with_options(&cfg, &sysfs, clock.clone(), &opts1).expect("b1");
+        let res2 = create_bundle_with_options(&cfg, &sysfs, clock, &opts2).expect("b2");
+        assert_eq!(
+            res1.sha256_hex, res2.sha256_hex,
+            "multi bundle must be deterministic"
+        );
+        assert_eq!(res1.mode, "multi_incident");
+        assert_eq!(res1.incident_count, 2);
+        assert!(res1.full_ring_included);
+        let expected_root = format!("hwbox-bundle-last2-{}", format_utc_timestamp(1_796_550_000));
+        assert_eq!(res1.archive_root, expected_root);
+
+        let raw_gz = fs::read(&out1).expect("read gz");
+        let mut archive = tar::Archive::new(GzDecoder::new(raw_gz.as_slice()));
+        let mut paths = Vec::new();
+        let mut saw_index_txt = false;
+        let mut saw_index_json = false;
+        let mut saw_full_ring = false;
+        let mut saw_boots = false;
+        let mut saw_inc2_notice = false;
+        let mut saw_inc3_summary = false;
+        let mut saw_doctor = false;
+
+        for entry in archive.entries().expect("entries") {
+            let mut entry = entry.expect("entry");
+            let path = entry.path().expect("path").to_string_lossy().to_string();
+            paths.push(path.clone());
+            assert!(
+                !path.contains(&id1),
+                "oldest incident {id1} should not be in --last 2 archive: {path}"
+            );
+            assert!(
+                !path.ends_with("smbios_dmi.bin"),
+                "binary DMI must be omitted: {path}"
+            );
+
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).expect("read entry");
+            let text = String::from_utf8_lossy(&data);
+
+            assert!(!text.contains(psk_secret), "PSK leaked into {path}");
+            assert!(
+                !text.contains("PROVIDER_CANARY_TOKEN"),
+                "provider secret leaked into {path}"
+            );
+            if !path.ends_with(".ring") {
+                for leak in [
+                    "node-sim-multi.corp.example",
+                    "node-sim-multi",
+                    "SN-CROSS-8899",
+                ] {
+                    assert!(!text.contains(leak), "'{leak}' leaked into {path}:\n{text}");
+                }
+            }
+
+            if path == format!("{expected_root}/INDEX.txt") {
+                saw_index_txt = true;
+                assert!(text.contains(
+                    "Seq | Incident ID | Boot ID | Verdict | Attribution | OC Posture | SDC | Summary"
+                ));
+                assert!(text.contains(&id3));
+                assert!(text.contains(&id2));
+                assert!(text.contains("yes(userspace)"));
+                assert!(text.contains("yes(kernel)"));
+                assert!(text.contains("History Pattern:"));
+                assert!(text.contains("=== DOCTOR WARNINGS ==="));
+            } else if path == format!("{expected_root}/index.json") {
+                saw_index_json = true;
+                let idx: BundleIndexV1 = serde_json::from_str(&text).expect("parse BundleIndexV1");
+                assert_eq!(idx.schema_version, BUNDLE_INDEX_SCHEMA_VERSION);
+                assert_eq!(idx.hwbox_version, PRODUCT_VERSION);
+                assert_eq!(idx.mode, "multi_incident");
+                assert_eq!(idx.host_hostname, "REDACTED-HOST");
+                assert!(idx.redacted);
+                assert!(idx.full_ring_included);
+                assert_eq!(idx.incident_count, 2);
+                assert_eq!(idx.incidents.len(), 2);
+                assert_eq!(idx.incidents[0].incident_id, id3);
+                assert_eq!(idx.incidents[0].relative_dir, format!("incidents/{id3}"));
+                assert_eq!(idx.incidents[1].incident_id, id2);
+                assert_eq!(idx.incidents[1].relative_dir, format!("incidents/{id2}"));
+            } else if path == format!("{expected_root}/raw/blackbox_full.ring") {
+                saw_full_ring = true;
+            } else if path == format!("{expected_root}/raw/blackbox_boots.txt") {
+                saw_boots = true;
+            } else if path == format!("{expected_root}/incidents/{id2}/REDACTION_NOTICE.txt") {
+                saw_inc2_notice = true;
+            } else if path == format!("{expected_root}/incidents/{id3}/SUMMARY.txt") {
+                saw_inc3_summary = true;
+                assert!(text.contains("Userspace Crashes: total=4"));
+                assert!(text.contains("[SUSPECTED_HW_SDC: multi_binary_crash_storm]"));
+            } else if path == format!("{expected_root}/doctor.json") {
+                saw_doctor = true;
+                assert!(text.contains("contents not read during bundle"));
+                assert!(!text.contains("PSK loaded"));
+            }
+        }
+        assert!(
+            saw_index_txt
+                && saw_index_json
+                && saw_full_ring
+                && saw_boots
+                && saw_inc2_notice
+                && saw_inc3_summary
+                && saw_doctor,
+            "missing expected multi-incident entries; paths={paths:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundle_live_is_strictly_readonly_captures_live_sdc_and_telemetry_and_redacts_zero_psk() {
+        use hwbox_proto::ingest::{FRAME_SIZE, PROVIDER_NATIVE, PROVIDER_STATE_OK};
+        use hwbox_proto::report::{LoadWaveform, OcPostureStatus};
+
+        let dir = temp_dir("live-snapshot");
+        let sysroot = dir.join("sysroot");
+        let state_dir = dir.join("state");
+        let providers_dir = dir.join("providers.d");
+        fs::create_dir_all(sysroot.join("proc/sys/kernel/random")).expect("mkdir proc");
+        fs::create_dir_all(sysroot.join("hwbox_fixture")).expect("mkdir fixture");
+        fs::create_dir_all(sysroot.join("var/log")).expect("mkdir var/log");
+        fs::create_dir_all(sysroot.join("sys/firmware/dmi/tables")).expect("mkdir dmi");
+        fs::create_dir_all(&state_dir).expect("mkdir state");
+        fs::create_dir_all(&providers_dir).expect("mkdir providers");
+
+        let cur_boot = "abcdef12-3456-7890-abcd-ef1234567890";
+        let old_boot = "00001111-2222-3333-4444-555555555555";
+        fs::write(
+            sysroot.join("proc/sys/kernel/random/boot_id"),
+            format!("{cur_boot}\n"),
+        )
+        .expect("boot_id");
+        fs::write(
+            sysroot.join("proc/sys/kernel/hostname"),
+            "node-sim-live.corp.example\n",
+        )
+        .expect("hostname");
+        fs::write(sysroot.join("proc/sys/kernel/osrelease"), "6.8.0-sim\n").expect("osrelease");
+        fs::write(sysroot.join("proc/uptime"), "12345.67 98765.43\n").expect("uptime");
+        fs::write(
+            sysroot.join("proc/cmdline"),
+            "BOOT_IMAGE=/vmlinuz root=/dev/sda1 idle=poll mce=ignore_ce\n",
+        )
+        .expect("cmdline");
+
+        // SMBIOS DMI with rated 4800 / configured 5600 + serial SN-LIVE-7788
+        let dmi = build_smbios_dmi_with_dimm_serial("SN-LIVE-7788", 4800, 5600);
+        fs::write(sysroot.join("sys/firmware/dmi/tables/DMI"), &dmi).expect("dmi");
+
+        // Live kernel tail fixture with userspace crash storm + hostname + serial
+        let live_kmsg = "\
+[  100.100000] node-sim-live worker_a[101]: segfault at 7f0000001234 ip 00007f0000000100 sp 00007fff12345678 error 4 in worker_a[400000+10000] SN-LIVE-7788\n\
+[  101.200000] node-sim-live worker_b[102]: trap invalid opcode ip:401234 sp:7fff12345600 error:0 in worker_b[400000+10000]\n\
+[  102.300000] node-sim-live worker_c[103]: segfault at 000000005166fd48 ip 00007f0000000200 sp 00007fff5166fd38 error 4 in worker_c[400000+10000]\n";
+        fs::write(sysroot.join("hwbox_fixture/live_kmsg.log"), live_kmsg).expect("live_kmsg");
+        fs::write(
+            sysroot.join("var/log/mcelog"),
+            "node-sim-live mcelog: Hardware event SN-LIVE-7788\n",
+        )
+        .expect("mcelog");
+
+        // Ring with 1 old-boot frame + 3 current-boot frames (no pkg_power + 99.5% busy -> idle=poll guard!)
+        let ring_path = state_dir.join("blackbox.ring");
+        {
+            let mut ring = RingBuffer::open_or_create(&ring_path, FRAME_SIZE * 16).expect("ring");
+            let mut old_f = IngestFrameV1::new_telemetry(
+                1,
+                old_boot,
+                10_000_000_000,
+                1_796_500_000i64 * 1_000_000_000,
+            );
+            old_f.provider_kind = PROVIDER_NATIVE;
+            old_f.provider_state = PROVIDER_STATE_OK;
+            ring.write_frame(&old_f).expect("write old");
+
+            for (seq, wall_s) in [
+                (2u64, 1_796_551_000i64),
+                (3, 1_796_551_002),
+                (4, 1_796_551_004),
+            ] {
+                let mut f = IngestFrameV1::new_telemetry(
+                    seq,
+                    cur_boot,
+                    seq * 2_000_000_000,
+                    wall_s * 1_000_000_000,
+                );
+                f.provider_kind = PROVIDER_NATIVE;
+                f.provider_state = PROVIDER_STATE_OK;
+                f.set_cpu_busy_bp(Some(9950));
+                f.set_cpu_temp_max_mc(Some(58_000));
+                ring.write_frame(&f).expect("write cur");
+            }
+        }
+
+        let psk_secret = "CANARY_LIVE_BUNDLE_PSK_ZERO_READ_44332211";
+        let psk_path = dir.join("live.psk");
+        fs::write(&psk_path, format!("{psk_secret}\n")).expect("write psk");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&psk_path, fs::Permissions::from_mode(0o600))
+                .expect("chmod 600 live.psk");
+        }
+        fs::write(
+            providers_dir.join("10-live.toml"),
+            "name = \"sim-mon\"\npriority = 10\nenabled = true\ncommand = [\"/usr/bin/sim-mon\"]\n# host node-sim-live\npassword = \"LIVE_SECRET_CANARY\"\n",
+        )
+        .expect("write provider");
+
+        let cfg = HwboxConfig {
+            state_dir: state_dir.clone(),
+            providers_dirs: vec![providers_dir],
+            enable_turbostat: false,
+            enable_sensors: false,
+            remote_udp: RemoteUdpConfig {
+                enabled: true,
+                targets: vec!["192.0.2.10:51400".to_string()],
+                psk_file: Some(psk_path),
+                hostname_override: Some("node-sim-live".to_string()),
+                send_every_n_frames: 1,
+            },
+            ..HwboxConfig::default()
+        };
+        let sysfs = RealSysfs::with_root(&sysroot);
+        let clock: Arc<dyn Clock> = Arc::new(MockClock::from_secs(1_796_551_010, 0));
+
+        let out_redacted = dir.join("live-redacted.tar.gz");
+        let res = create_bundle_with_options(
+            &cfg,
+            &sysfs,
+            clock.clone(),
+            &BundleOptions {
+                out_path: Some(out_redacted.clone()),
+                redact: true,
+                auto_collect: true, // MUST still be ignored in --live mode!
+                full_ring: true,
+                live: true,
+                ..BundleOptions::default()
+            },
+        )
+        .expect("live bundle");
+
+        // STRICT READ-ONLY VERIFICATION: state_dir must NOT have incidents/, last_boot_id, or kdump_ownership.json!
+        assert!(
+            !state_dir.join("incidents").exists(),
+            "--live must NEVER touch incidents/"
+        );
+        assert!(
+            !state_dir.join("last_boot_id").exists(),
+            "--live must NEVER write last_boot_id"
+        );
+        assert!(
+            !state_dir.join("kdump_ownership.json").exists(),
+            "--live must NEVER touch kdump_ownership.json"
+        );
+
+        let expected_root = format!(
+            "hwbox-live-{}-abcdef12",
+            format_utc_timestamp(1_796_551_010)
+        );
+        assert_eq!(res.archive_root, expected_root);
+        assert_eq!(res.mode, "live");
+        assert!(res.full_ring_included);
+
+        let raw_gz = fs::read(&out_redacted).expect("read gz");
+        let mut archive = tar::Archive::new(GzDecoder::new(raw_gz.as_slice()));
+        let mut saw_live_summary = false;
+        let mut saw_live_report = false;
+        let mut saw_live_kmsg = false;
+        let mut saw_mcelog = false;
+        let mut saw_live_tail_ring = false;
+        let mut saw_full_ring = false;
+        let mut saw_boots = false;
+        let mut saw_doctor = false;
+        let mut saw_api = false;
+        let mut saw_config = false;
+        let mut saw_provider = false;
+
+        for entry in archive.entries().expect("entries") {
+            let mut entry = entry.expect("entry");
+            let path = entry.path().expect("path").to_string_lossy().to_string();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).expect("read");
+            let text = String::from_utf8_lossy(&data);
+
+            assert!(!text.contains(psk_secret), "PSK leaked into {path}");
+            assert!(
+                !text.contains("LIVE_SECRET_CANARY"),
+                "provider secret leaked into {path}"
+            );
+            if !path.ends_with(".ring") {
+                for leak in [
+                    "node-sim-live.corp.example",
+                    "node-sim-live",
+                    "SN-LIVE-7788",
+                ] {
+                    assert!(!text.contains(leak), "'{leak}' leaked into {path}:\n{text}");
+                }
+            }
+
+            if path == format!("{expected_root}/LIVE_SUMMARY.txt") {
+                saw_live_summary = true;
+                for expected in [
+                    "=== [1/6] HOST & UPTIME ===",
+                    "3h 25m (12345s)",
+                    "=== [2/6] LIVE KERNEL & USERSPACE SDC ===",
+                    "Userspace Crashes: total=3",
+                    "[SUSPECTED_HW_SDC:",
+                    "=== [3/6] HARDWARE HEALTH & OC POSTURE ===",
+                    "OC Posture:      overclocked",
+                    "=== [4/6] LIVE BLACKBOX TAIL ===",
+                    "Load Waveform:   normal",
+                    "=== [5/6] DOCTOR WARNINGS ===",
+                    "=== [6/6] CMDLINE FLAGS ===",
+                    "Kernel Cmdline:  idle=poll mce=ignore_ce",
+                ] {
+                    assert!(
+                        text.contains(expected),
+                        "LIVE_SUMMARY.txt missing '{expected}':\n{text}"
+                    );
+                }
+            } else if path == format!("{expected_root}/live_report.json") {
+                saw_live_report = true;
+                let snap: LiveSnapshotV1 =
+                    serde_json::from_str(&text).expect("parse LiveSnapshotV1");
+                assert_eq!(snap.schema_version, LIVE_SNAPSHOT_SCHEMA_VERSION);
+                assert_eq!(snap.hwbox_version, PRODUCT_VERSION);
+                assert_eq!(snap.host.hostname, "REDACTED-HOST");
+                assert_eq!(snap.uptime_s, Some(12345));
+                assert_eq!(
+                    snap.oc_posture.as_ref().map(|o| o.status),
+                    Some(OcPostureStatus::Overclocked)
+                );
+                assert!(snap.hardware_health.is_some());
+                let uc = snap.userspace_crashes.as_ref().expect("userspace_crashes");
+                assert_eq!(uc.total_crashes, 3);
+                assert!(uc.suspected_hw_storm);
+                let bt = snap.blackbox_tail.as_ref().expect("blackbox_tail");
+                assert_eq!(bt.boot_id_hash, boot_id_hash(cur_boot));
+                assert_eq!(bt.matched_frames, 3);
+                assert_eq!(bt.load_waveform, Some(LoadWaveform::Normal));
+                assert!(snap
+                    .kernel_cmdline_flags
+                    .as_ref()
+                    .is_some_and(|c| c.idle_poll));
+            } else if path == format!("{expected_root}/raw/live_kernel_tail.log") {
+                saw_live_kmsg = true;
+            } else if path == format!("{expected_root}/raw/mcelog_tail.log") {
+                saw_mcelog = true;
+            } else if path == format!("{expected_root}/raw/blackbox_live_tail.ring") {
+                saw_live_tail_ring = true;
+                let frames = decode_valid_frames_from_bytes(&data);
+                assert_eq!(frames.len(), 3);
+                assert!(frames
+                    .iter()
+                    .all(|f| f.boot_id_hash == boot_id_hash(cur_boot)));
+            } else if path == format!("{expected_root}/raw/blackbox_full.ring") {
+                saw_full_ring = true;
+            } else if path == format!("{expected_root}/raw/blackbox_boots.txt") {
+                saw_boots = true;
+            } else if path == format!("{expected_root}/doctor.json") {
+                saw_doctor = true;
+                assert!(text.contains("contents not read during bundle"));
+                assert!(!text.contains("PSK loaded"));
+            } else if path == format!("{expected_root}/api_status.json") {
+                saw_api = true;
+            } else if path == format!("{expected_root}/config_redacted.toml") {
+                saw_config = true;
+            } else if path == format!("{expected_root}/providers_redacted/10-live.toml") {
+                saw_provider = true;
+            }
+        }
+        assert!(
+            saw_live_summary
+                && saw_live_report
+                && saw_live_kmsg
+                && saw_mcelog
+                && saw_live_tail_ring
+                && saw_full_ring
+                && saw_boots
+                && saw_doctor
+                && saw_api
+                && saw_config
+                && saw_provider
+        );
+
+        // Also verify --live --raw-id preserves hostname while STILL keeping zero PSK leakage
+        let out_raw = dir.join("live-raw.tar.gz");
+        create_bundle_with_options(
+            &cfg,
+            &sysfs,
+            clock,
+            &BundleOptions {
+                out_path: Some(out_raw.clone()),
+                redact: false,
+                auto_collect: false,
+                full_ring: false,
+                live: true,
+                ..BundleOptions::default()
+            },
+        )
+        .expect("live raw-id");
+        let raw_gz2 = fs::read(&out_raw).expect("read raw gz");
+        let mut archive2 = tar::Archive::new(GzDecoder::new(raw_gz2.as_slice()));
+        let mut saw_real_host = false;
+        for entry in archive2.entries().expect("entries") {
+            let mut entry = entry.expect("entry");
+            let path = entry.path().expect("path").to_string_lossy().to_string();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).expect("read");
+            let text = String::from_utf8_lossy(&data);
+            assert!(
+                !text.contains(psk_secret),
+                "PSK leaked in --live --raw-id: {path}"
+            );
+            assert!(
+                !text.contains("LIVE_SECRET_CANARY"),
+                "secret leaked in --live --raw-id: {path}"
+            );
+            if path.ends_with("/live_report.json") && text.contains("node-sim-live.corp.example") {
+                saw_real_host = true;
+            }
+        }
+        assert!(saw_real_host);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundle_hardening_covers_corrupt_zlib_multiline_toml_override_host_and_oversized_live_ring() {
+        let dir = temp_dir("redteam-hardening");
+        let sysroot = dir.join("sysroot");
+        let state_dir = dir.join("state");
+        fs::create_dir_all(sysroot.join("proc/sys/kernel/random")).expect("mkdir proc");
+        fs::create_dir_all(&state_dir).expect("mkdir state");
+        fs::write(
+            sysroot.join("proc/sys/kernel/random/boot_id"),
+            "77778888-1111-2222-3333-444455556666\n",
+        )
+        .expect("boot_id");
+        fs::write(
+            sysroot.join("proc/sys/kernel/hostname"),
+            "live-host-override-check.corp.example\n",
+        )
+        .expect("hostname");
+
+        // 1. Multi-line TOML secrets (""" and ''') are fully scrubbed while keeping later keys
+        let toml_sample = "\
+name = \"sim\"
+api_key = \"\"\"
+LINE1_MULTILINE_SECRET_CANARY
+escaped \\\"\\\"\\\" STILL_SECRET_CANARY
+LINE2_MULTILINE_SECRET_CANARY
+\"\"\"
+token = '''
+SINGLE_QUOTE_SECRET_CANARY
+'''
+enabled = true
+";
+        let scrubbed = scrub_secret_toml_lines(toml_sample);
+        assert!(!scrubbed.contains("LINE1_MULTILINE_SECRET_CANARY"));
+        assert!(!scrubbed.contains("STILL_SECRET_CANARY"));
+        assert!(!scrubbed.contains("LINE2_MULTILINE_SECRET_CANARY"));
+        assert!(!scrubbed.contains("SINGLE_QUOTE_SECRET_CANARY"));
+        assert!(scrubbed.contains("api_key = \"REDACTED\""));
+        assert!(scrubbed.contains("token = \"REDACTED\""));
+        assert!(scrubbed.contains("enabled = true"));
+
+        // 2. Fail-closed corrupt .enc.z and > 4 MiB .z omitted & recorded in REDACTION_NOTICE.txt
+        //    PLUS hostname_override & live hostname redacted in single-incident mode
+        let store = IncidentStore::new(state_dir.clone(), 10);
+        let inc_id = store.allocate_incident_id(1_796_560_000, "77778888");
+        let rep = make_simple_incident(
+            &inc_id,
+            1_796_560_000,
+            "77778888",
+            "stored-host.corp.example",
+            "Mentions live-host-override-check and bad override-secret-host",
+        );
+        let oversized_plain = vec![b'A'; MAX_ZLIB_REDACT_BYTES + 4096];
+        let oversized_zlib = zlib_compress(&oversized_plain);
+        store
+            .save_incident(
+                &rep,
+                &[
+                    (
+                        "pstore/dmesg-corrupt.enc.z".to_string(),
+                        b"NOT_VALID_ZLIB_CONTAINS_stored-host_SECRET".to_vec(),
+                    ),
+                    ("pstore/dmesg-huge.z".to_string(), oversized_zlib),
+                ],
+            )
+            .expect("save inc");
+
+        let cfg = HwboxConfig {
+            state_dir: state_dir.clone(),
+            providers_dirs: Vec::new(),
+            enable_turbostat: false,
+            enable_sensors: false,
+            remote_udp: RemoteUdpConfig {
+                enabled: true,
+                targets: vec!["192.0.2.10:51400".to_string()],
+                psk_file: None,
+                hostname_override: Some("override-secret-host".to_string()),
+                send_every_n_frames: 1,
+            },
+            ..HwboxConfig::default()
+        };
+        let sysfs = RealSysfs::with_root(&sysroot);
+        let clock: Arc<dyn Clock> = Arc::new(MockClock::from_secs(1_796_560_100, 0));
+        let out_path = dir.join("fail-closed.tar.gz");
+        create_bundle_with_options(
+            &cfg,
+            &sysfs,
+            clock.clone(),
+            &BundleOptions {
+                incident_id: inc_id.clone(),
+                out_path: Some(out_path.clone()),
+                redact: true,
+                auto_collect: false,
+                ..BundleOptions::default()
+            },
+        )
+        .expect("single bundle");
+
+        let raw_gz = fs::read(&out_path).expect("read gz");
+        let mut archive = tar::Archive::new(GzDecoder::new(raw_gz.as_slice()));
+        let mut saw_notice = false;
+        for entry in archive.entries().expect("entries") {
+            let mut entry = entry.expect("entry");
+            let path = entry.path().expect("path").to_string_lossy().to_string();
+            assert!(
+                !path.ends_with("dmesg-corrupt.enc.z"),
+                "corrupt .enc.z leaked: {path}"
+            );
+            assert!(
+                !path.ends_with("dmesg-huge.z"),
+                "oversized .z leaked: {path}"
+            );
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).expect("read");
+            let text = String::from_utf8_lossy(&data);
+            for leak in [
+                "stored-host.corp.example",
+                "stored-host",
+                "live-host-override-check",
+                "override-secret-host",
+            ] {
+                assert!(!text.contains(leak), "'{leak}' leaked into {path}:\n{text}");
+            }
+            if path.ends_with("/REDACTION_NOTICE.txt") {
+                saw_notice = true;
+                assert!(text.contains("raw/pstore/dmesg-corrupt.enc.z"));
+                assert!(text.contains("raw/pstore/dmesg-huge.z"));
+            }
+        }
+        assert!(
+            saw_notice,
+            "expected REDACTION_NOTICE.txt listing omitted .z files"
+        );
+
+        // 3. Oversized ring (> 16 MiB) in --live mode skips without OOM and records warning
+        let big_ring = state_dir.join("blackbox.ring");
+        let f = fs::File::create(&big_ring).expect("create big ring");
+        f.set_len((MAX_FULL_RING_BUNDLE_BYTES as u64) + 1024)
+            .expect("set_len > 16MiB");
+        drop(f);
+        let live_out = dir.join("live-oversized-ring.tar.gz");
+        create_bundle_with_options(
+            &cfg,
+            &sysfs,
+            clock.clone(),
+            &BundleOptions {
+                out_path: Some(live_out.clone()),
+                redact: true,
+                auto_collect: false,
+                live: true,
+                full_ring: false,
+                ..BundleOptions::default()
+            },
+        )
+        .expect("live with oversized ring succeeds with warning");
+        let live_gz = fs::read(&live_out).expect("read live gz");
+        let mut live_arch = tar::Archive::new(GzDecoder::new(live_gz.as_slice()));
+        let mut saw_ring_warn = false;
+        for entry in live_arch.entries().expect("entries") {
+            let mut entry = entry.expect("entry");
+            let path = entry.path().expect("path").to_string_lossy().to_string();
+            if path.ends_with("/live_report.json") {
+                let mut data = Vec::new();
+                entry.read_to_end(&mut data).expect("read");
+                let snap: LiveSnapshotV1 = serde_json::from_slice(&data).expect("parse live");
+                assert!(snap.blackbox_tail.is_none());
+                if snap
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("blackbox_ring") && w.contains("16 MiB"))
+                {
+                    saw_ring_warn = true;
+                }
+            }
+        }
+        assert!(
+            saw_ring_warn,
+            "expected 16 MiB ring warning in live_report.json"
+        );
+
+        // 4. Unix-only symlink guards (raw dir symlink, -o symlink target, --raw-id 0o600 mode)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            // --raw-id output must have mode 0o600
+            let raw_id_out = dir.join("raw-id-mode.tar.gz");
+            create_bundle_with_options(
+                &cfg,
+                &sysfs,
+                clock.clone(),
+                &BundleOptions {
+                    incident_id: inc_id.clone(),
+                    out_path: Some(raw_id_out.clone()),
+                    redact: false,
+                    auto_collect: false,
+                    ..BundleOptions::default()
+                },
+            )
+            .expect("raw-id bundle");
+            let mode = fs::symlink_metadata(&raw_id_out)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "--raw-id bundle must be 0600");
+
+            // Symlink at -o target must be rejected
+            let sym_target = dir.join("victim.txt");
+            fs::write(&sym_target, b"untouched").unwrap();
+            let sym_out = dir.join("out-link.tar.gz");
+            std::os::unix::fs::symlink(&sym_target, &sym_out).unwrap();
+            let sym_err = create_bundle_with_options(
+                &cfg,
+                &sysfs,
+                clock.clone(),
+                &BundleOptions {
+                    incident_id: inc_id.clone(),
+                    out_path: Some(sym_out),
+                    redact: true,
+                    auto_collect: false,
+                    ..BundleOptions::default()
+                },
+            )
+            .expect_err("symlink -o must be rejected");
+            assert!(sym_err.contains("symlink"));
+            assert_eq!(fs::read(&sym_target).unwrap(), b"untouched");
+
+            // Symlinked incidents/<id>/raw directory must be rejected
+            let inc_raw = state_dir.join("incidents").join(&inc_id).join("raw");
+            fs::remove_dir_all(&inc_raw).unwrap();
+            let secret_dir = dir.join("etc_secret");
+            fs::create_dir_all(&secret_dir).unwrap();
+            fs::write(secret_dir.join("remote-udp.psk"), b"PSK_CANARY").unwrap();
+            std::os::unix::fs::symlink(&secret_dir, &inc_raw).unwrap();
+            let raw_sym_err = create_bundle_with_options(
+                &cfg,
+                &sysfs,
+                clock,
+                &BundleOptions {
+                    incident_id: inc_id,
+                    out_path: Some(dir.join("raw-dir-sym.tar.gz")),
+                    redact: true,
+                    auto_collect: false,
+                    ..BundleOptions::default()
+                },
+            )
+            .expect_err("symlink raw dir must be rejected");
+            assert!(raw_sym_err.contains("symlink"));
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

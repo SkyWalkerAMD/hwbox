@@ -14,7 +14,9 @@ use std::sync::Arc;
 use hwbox_os::fs_atomic::verify_trusted_executable;
 use hwbox_os::{Clock, SysfsAccess};
 use hwbox_proto::ingest::{
-    IngestFrameV1, PRESENCE_CPU_TEMP, PRESENCE_DIMM_TEMP, PRESENCE_VRM_TEMP, PROVIDER_EXEC_JSON,
+    IngestFrameV1, PRESENCE_CORE_MHZ_AVG, PRESENCE_CORE_MHZ_MAX, PRESENCE_CPU_BUSY,
+    PRESENCE_CPU_TEMP, PRESENCE_DIMM_TEMP, PRESENCE_DRAM_POWER, PRESENCE_MEM_USED,
+    PRESENCE_PKG_POWER, PRESENCE_PPT_LIMIT, PRESENCE_TJMAX, PRESENCE_VRM_TEMP, PROVIDER_EXEC_JSON,
     PROVIDER_INGEST, PROVIDER_NATIVE, PROVIDER_SENSORS, PROVIDER_STATE_FALLBACK, PROVIDER_STATE_OK,
     PROVIDER_TURBOSTAT, PROVIDER_UNKNOWN,
 };
@@ -28,9 +30,28 @@ use crate::telemetry::dropin_exec::{
     run_baseline_command_checked, DropinExecError,
 };
 use crate::telemetry::ingest::{apply_ingest_metrics, IngestPollResult, IngestReceiver};
-use crate::telemetry::native_linux::NativeLinuxProvider;
+use crate::telemetry::native_linux::{probe_sysfs_sensor_summary, NativeLinuxProvider};
 use crate::telemetry::sensors_proc::{apply_sensors_overlay_to_frame, SensorsProvider};
 use crate::telemetry::turbostat_proc::{apply_turbostat_sample_to_frame, TurbostatProvider};
+
+const NATIVE_BACKFILL_REQUIRED_MASK: u64 = PRESENCE_CPU_TEMP
+    | PRESENCE_TJMAX
+    | PRESENCE_DIMM_TEMP
+    | PRESENCE_VRM_TEMP
+    | PRESENCE_PKG_POWER
+    | PRESENCE_DRAM_POWER
+    | PRESENCE_PPT_LIMIT
+    | PRESENCE_CPU_BUSY
+    | PRESENCE_MEM_USED;
+
+const NATIVE_BACKFILL_FREQ_MASK: u64 = PRESENCE_CORE_MHZ_AVG | PRESENCE_CORE_MHZ_MAX;
+
+/// Return `true` when `frame` is missing at least one metric that `NativeLinuxProvider`
+/// can backfill without overwriting primary provider data.
+pub(crate) fn needs_native_backfill(frame: &IngestFrameV1) -> bool {
+    (frame.presence_mask & NATIVE_BACKFILL_REQUIRED_MASK) != NATIVE_BACKFILL_REQUIRED_MASK
+        || (frame.presence_mask & NATIVE_BACKFILL_FREQ_MASK) == 0
+}
 
 /// Human- and machine-readable provider discovery status for `hwbox doctor`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,6 +77,7 @@ pub struct TelemetryManager {
     turbostat: TurbostatProvider,
     sensors: SensorsProvider,
     native: NativeLinuxProvider,
+    backfill_from_native_linux: bool,
     last_active_kind: u8,
     last_active_dropin: Option<String>,
     sensors_supplemented_last: bool,
@@ -127,6 +149,7 @@ impl TelemetryManager {
             turbostat: TurbostatProvider::new(cfg.enable_turbostat, cfg.watch_interval_ms),
             sensors: SensorsProvider::new(cfg.enable_sensors),
             native: NativeLinuxProvider::new(),
+            backfill_from_native_linux: cfg.telemetry.backfill_from_native_linux,
             last_active_kind: PROVIDER_UNKNOWN,
             last_active_dropin: None,
             sensors_supplemented_last: false,
@@ -153,8 +176,36 @@ impl TelemetryManager {
         self.ingest.inject_frame_for_test(frame, now_ms);
     }
 
+    /// Report availability, active state, and diagnostic detail for all 5 provider levels,
+    /// using `sysfs` to include a pure-Rust zero-subprocess native sensor inventory.
+    pub fn discover_status_with_sysfs(&self, sysfs: &dyn SysfsAccess) -> Vec<ProviderStatusInfo> {
+        let sensor_summary = probe_sysfs_sensor_summary(sysfs);
+        let backfill_state = if self.backfill_from_native_linux {
+            "enabled"
+        } else {
+            "disabled"
+        };
+        let native_detail = format!(
+            "pure-rust sysfs ({sensor_summary}; backfill_from_native_linux={backfill_state})"
+        );
+        self.discover_status_inner(native_detail)
+    }
+
     /// Report availability, active state, and diagnostic detail for all 5 provider levels.
+    #[allow(dead_code)]
     pub fn discover_status(&self) -> Vec<ProviderStatusInfo> {
+        let backfill_state = if self.backfill_from_native_linux {
+            "enabled"
+        } else {
+            "disabled"
+        };
+        let native_detail = format!(
+            "pure-rust sysfs hwmon/powercap/cpufreq/procfs (backfill_from_native_linux={backfill_state})"
+        );
+        self.discover_status_inner(native_detail)
+    }
+
+    fn discover_status_inner(&self, native_detail: String) -> Vec<ProviderStatusInfo> {
         let mut out = Vec::new();
 
         // Level 1: Ingest
@@ -241,7 +292,7 @@ impl TelemetryManager {
             kind: PROVIDER_NATIVE,
             available: true,
             active: self.last_active_kind == PROVIDER_NATIVE,
-            detail: "pure-rust sysfs hwmon/powercap/cpufreq/procfs".to_string(),
+            detail: native_detail,
         });
 
         out
@@ -280,7 +331,21 @@ impl TelemetryManager {
         // Level 1: Unix Datagram Ingest
         match self.ingest.poll(self.clock.as_ref()) {
             IngestPollResult::Fresh(src) => {
+                if is_stop(stop_flag) {
+                    return None;
+                }
                 apply_ingest_metrics(&src, frame);
+                if self.backfill_from_native_linux && needs_native_backfill(frame) {
+                    if is_stop(stop_flag) {
+                        return None;
+                    }
+                    let _ = self
+                        .native
+                        .backfill_missing_fields(frame, sysfs, self.clock.as_ref());
+                }
+                if is_stop(stop_flag) {
+                    return None;
+                }
                 frame.provider_kind = PROVIDER_INGEST;
                 frame.provider_state = PROVIDER_STATE_OK;
                 self.last_active_kind = PROVIDER_INGEST;
@@ -326,18 +391,34 @@ impl TelemetryManager {
                             if is_stop(stop_flag) {
                                 return None;
                             }
-                            if let Some(overlay) = self.sensors.sample(self.clock.as_ref()) {
+                            if let Some(overlay) = self
+                                .sensors
+                                .sample_interruptible(self.clock.as_ref(), stop_flag)
+                            {
+                                if is_stop(stop_flag) {
+                                    return None;
+                                }
                                 if apply_sensors_overlay_to_frame(&overlay, frame) > 0 {
                                     self.sensors_supplemented_last = true;
                                 }
                             }
+                            if is_stop(stop_flag) {
+                                return None;
+                            }
+                        }
+                        if self.backfill_from_native_linux && needs_native_backfill(frame) {
+                            if is_stop(stop_flag) {
+                                return None;
+                            }
+                            let _ = self.native.backfill_missing_fields(
+                                frame,
+                                sysfs,
+                                self.clock.as_ref(),
+                            );
                         }
                         if is_stop(stop_flag) {
                             return None;
                         }
-                        let _ = self
-                            .native
-                            .sample_into_frame(frame, sysfs, self.clock.as_ref());
 
                         frame.provider_kind = PROVIDER_EXEC_JSON;
                         frame.provider_state = if higher_failed_or_stale {
@@ -388,18 +469,32 @@ impl TelemetryManager {
                     if is_stop(stop_flag) {
                         return None;
                     }
-                    if let Some(overlay) = self.sensors.sample(self.clock.as_ref()) {
+                    if let Some(overlay) = self
+                        .sensors
+                        .sample_interruptible(self.clock.as_ref(), stop_flag)
+                    {
+                        if is_stop(stop_flag) {
+                            return None;
+                        }
                         if apply_sensors_overlay_to_frame(&overlay, frame) > 0 {
                             self.sensors_supplemented_last = true;
                         }
                     }
+                    if is_stop(stop_flag) {
+                        return None;
+                    }
+                }
+                if self.backfill_from_native_linux && needs_native_backfill(frame) {
+                    if is_stop(stop_flag) {
+                        return None;
+                    }
+                    let _ = self
+                        .native
+                        .backfill_missing_fields(frame, sysfs, self.clock.as_ref());
                 }
                 if is_stop(stop_flag) {
                     return None;
                 }
-                let _ = self
-                    .native
-                    .sample_into_frame(frame, sysfs, self.clock.as_ref());
 
                 frame.provider_kind = PROVIDER_TURBOSTAT;
                 frame.provider_state = if higher_failed_or_stale {
@@ -424,7 +519,13 @@ impl TelemetryManager {
 
         // Level 4 (Sensors supplement) + Level 5 (Native Linux sysfs)
         let sensors_count = if self.sensors.is_available() {
-            if let Some(overlay) = self.sensors.sample(self.clock.as_ref()) {
+            if let Some(overlay) = self
+                .sensors
+                .sample_interruptible(self.clock.as_ref(), stop_flag)
+            {
+                if is_stop(stop_flag) {
+                    return None;
+                }
                 let n = apply_sensors_overlay_to_frame(&overlay, frame);
                 if n > 0 {
                     self.sensors_supplemented_last = true;
@@ -444,6 +545,10 @@ impl TelemetryManager {
         let native_count = self
             .native
             .sample_into_frame(frame, sysfs, self.clock.as_ref());
+
+        if is_stop(stop_flag) {
+            return None;
+        }
 
         let winner = if native_count == 0 && sensors_count > 0 {
             PROVIDER_SENSORS
@@ -1127,6 +1232,326 @@ mod tests {
         );
         assert_eq!(f_race.provider_kind, PROVIDER_UNKNOWN);
         assert_eq!(f_race.presence_mask, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn needs_native_backfill_evaluates_required_bits_and_frequency_pair() {
+        let mut frame = IngestFrameV1::new_telemetry(1, "boot-bf", 10, 20);
+        assert!(needs_native_backfill(&frame));
+
+        frame.set_cpu_temp_max_mc(Some(70_000));
+        frame.set_tjmax_mc(Some(100_000));
+        frame.set_dimm_temp_max_mc(Some(45_000));
+        frame.set_vrm_temp_max_mc(Some(65_000));
+        frame.set_pkg_power_mw(Some(250_000));
+        frame.set_dram_power_mw(Some(25_000));
+        frame.set_ppt_limit_mw(Some(350_000));
+        frame.set_cpu_busy_bp(Some(5000));
+        frame.set_mem_used_bp(Some(4000));
+
+        // Still missing BOTH core_mhz_avg and core_mhz_max -> needs backfill
+        assert!(needs_native_backfill(&frame));
+
+        // Having core_mhz_avg alone satisfies frequency requirement
+        let mut with_avg = frame.clone();
+        with_avg.set_core_mhz_avg(Some(4800));
+        assert!(!needs_native_backfill(&with_avg));
+
+        // Having core_mhz_max alone also satisfies frequency requirement
+        let mut with_max = frame.clone();
+        with_max.set_core_mhz_max(Some(5100));
+        assert!(!needs_native_backfill(&with_max));
+
+        // Missing any single scalar bit triggers backfill
+        with_avg.set_mem_used_bp(None);
+        assert!(needs_native_backfill(&with_avg));
+    }
+
+    #[test]
+    fn ingest_and_exec_json_backfill_toggle_preserves_primary_provider_and_freq() {
+        let dir = temp_dir("tm-backfill-toggle");
+        let clock = Arc::new(MockClock::from_secs(1_796_400_000, 100));
+
+        let mut sysfs = TestSysfs::default();
+        sysfs.set("sys/class/hwmon/hwmon0/name", "k10temp\n");
+        sysfs.set("sys/class/hwmon/hwmon0/temp1_label", "Tctl\n");
+        sysfs.set("sys/class/hwmon/hwmon0/temp1_input", "74500\n");
+        sysfs.set(
+            "sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq",
+            "3200000\n",
+        );
+        sysfs.set(
+            "sys/devices/system/cpu/cpu1/cpufreq/scaling_cur_freq",
+            "3500000\n",
+        );
+        sysfs.set(
+            "proc/meminfo",
+            "MemTotal: 100000 kB\nMemAvailable: 60000 kB\n",
+        );
+
+        // 1. Level 1 PROVIDER_INGEST with backfill enabled (default)
+        let cfg_on = test_cfg(dir.join("run-on"));
+        assert!(cfg_on.telemetry.backfill_from_native_linux);
+        let mut tm_on = TelemetryManager::with_dropins(&cfg_on, Vec::new(), clock.clone());
+        let mut src = IngestFrameV1::new_telemetry(1, "boot-bf", 10, 20);
+        src.set_pkg_power_mw(Some(310_000));
+        src.set_core_mhz_avg(Some(4800));
+        tm_on.inject_ingest_frame(src.clone());
+
+        let mut f_on = IngestFrameV1::new_telemetry(1, "boot-bf", clock.now_monotonic_ns(), 0);
+        let kind_on = tm_on.sample_into_frame(&mut f_on, &sysfs);
+        assert_eq!(kind_on, PROVIDER_INGEST);
+        assert_eq!(f_on.provider_kind, PROVIDER_INGEST);
+        assert_eq!(f_on.provider_state, PROVIDER_STATE_OK);
+        assert_eq!(f_on.pkg_power_mw_opt(), Some(310_000));
+        assert_eq!(f_on.core_mhz_avg_opt(), Some(4800));
+        assert_eq!(
+            f_on.core_mhz_max_opt(),
+            None,
+            "native-linux cpufreq must NOT write core_mhz_max when primary supplied core_mhz_avg"
+        );
+        assert_eq!(f_on.cpu_temp_max_mc_opt(), Some(74_500));
+        assert_eq!(f_on.mem_used_bp_opt(), Some(4000));
+
+        // 2. Level 1 PROVIDER_INGEST with backfill disabled -> zero native backfill
+        let mut cfg_off = test_cfg(dir.join("run-off"));
+        cfg_off.telemetry.backfill_from_native_linux = false;
+        let mut tm_off = TelemetryManager::with_dropins(&cfg_off, Vec::new(), clock.clone());
+        tm_off.inject_ingest_frame(src);
+
+        let mut f_off = IngestFrameV1::new_telemetry(2, "boot-bf", clock.now_monotonic_ns(), 0);
+        let kind_off = tm_off.sample_into_frame(&mut f_off, &sysfs);
+        assert_eq!(kind_off, PROVIDER_INGEST);
+        assert_eq!(f_off.provider_kind, PROVIDER_INGEST);
+        assert_eq!(f_off.provider_state, PROVIDER_STATE_OK);
+        assert_eq!(f_off.pkg_power_mw_opt(), Some(310_000));
+        assert_eq!(f_off.core_mhz_avg_opt(), Some(4800));
+        assert_eq!(f_off.core_mhz_max_opt(), None);
+        assert_eq!(f_off.cpu_temp_max_mc_opt(), None);
+        assert_eq!(f_off.mem_used_bp_opt(), None);
+
+        // 3. Level 2 PROVIDER_EXEC_JSON with backfill enabled vs disabled
+        let sample_file = dir.join("exec_partial.json");
+        fs::write(&sample_file, r#"{"ok":true,"pkg_w":260.0,"mhz_avg":4900}"#).unwrap();
+        let dropin = DropinProviderConfig {
+            name: "sim-partial".into(),
+            priority: 10,
+            enabled: true,
+            command: print_file_cmd(&sample_file),
+            require_root_owned: false,
+            ok_pointer: Some("/ok".into()),
+            map: DropinFieldMap {
+                pkg_power_w: Some("/pkg_w".into()),
+                core_mhz_avg: Some("/mhz_avg".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut tm_ex_on =
+            TelemetryManager::with_dropins(&cfg_on, vec![dropin.clone()], clock.clone());
+        let mut fe_on = IngestFrameV1::new_telemetry(3, "boot-bf", clock.now_monotonic_ns(), 0);
+        assert_eq!(
+            tm_ex_on.sample_into_frame(&mut fe_on, &sysfs),
+            PROVIDER_EXEC_JSON
+        );
+        assert_eq!(fe_on.provider_kind, PROVIDER_EXEC_JSON);
+        assert_eq!(fe_on.provider_state, PROVIDER_STATE_OK);
+        assert_eq!(fe_on.pkg_power_mw_opt(), Some(260_000));
+        assert_eq!(fe_on.core_mhz_avg_opt(), Some(4900));
+        assert_eq!(fe_on.core_mhz_max_opt(), None);
+        assert_eq!(fe_on.cpu_temp_max_mc_opt(), Some(74_500));
+        assert_eq!(fe_on.mem_used_bp_opt(), Some(4000));
+
+        let mut tm_ex_off = TelemetryManager::with_dropins(&cfg_off, vec![dropin], clock.clone());
+        let mut fe_off = IngestFrameV1::new_telemetry(4, "boot-bf", clock.now_monotonic_ns(), 0);
+        assert_eq!(
+            tm_ex_off.sample_into_frame(&mut fe_off, &sysfs),
+            PROVIDER_EXEC_JSON
+        );
+        assert_eq!(fe_off.provider_kind, PROVIDER_EXEC_JSON);
+        assert_eq!(fe_off.provider_state, PROVIDER_STATE_OK);
+        assert_eq!(fe_off.pkg_power_mw_opt(), Some(260_000));
+        assert_eq!(fe_off.core_mhz_avg_opt(), Some(4900));
+        assert_eq!(fe_off.cpu_temp_max_mc_opt(), None);
+        assert_eq!(fe_off.mem_used_bp_opt(), None);
+
+        // 4. Turbostat sample + native backfill never shadows bzy_mhz with cpufreq core_mhz_max
+        let ts_sample = hwbox_decode::turbostat::TurbostatSample {
+            bzy_mhz: Some(4800),
+            busy_pct: Some(72.5),
+            pkg_tmp_c: None,
+            pkg_watt: Some(250.0),
+            cor_watt: None,
+            ram_watt: None,
+            irq: Some(12_000),
+        };
+        let mut f_ts = IngestFrameV1::new_telemetry(5, "boot-bf", clock.now_monotonic_ns(), 0);
+        assert!(apply_turbostat_sample_to_frame(&ts_sample, &mut f_ts) > 0);
+        assert!(needs_native_backfill(&f_ts));
+        let mut native = NativeLinuxProvider::new();
+        let added = native.backfill_missing_fields(&mut f_ts, &sysfs, clock.as_ref());
+        assert!(added >= 2);
+        assert_eq!(f_ts.core_mhz_avg_opt(), Some(4800));
+        assert_eq!(f_ts.core_mhz_max_opt(), None);
+        assert_eq!(f_ts.cpu_temp_max_mc_opt(), Some(74_500));
+        assert_eq!(f_ts.mem_used_bp_opt(), Some(4000));
+        assert_eq!(f_ts.pkg_power_mw_opt(), Some(250_000));
+
+        // 5. discover_status_with_sysfs reflects sensor inventory + backfill toggle
+        let st_on = tm_on.discover_status_with_sysfs(&sysfs);
+        let nat_on = st_on
+            .iter()
+            .find(|s| s.name == "native-linux")
+            .expect("native-linux status");
+        assert!(nat_on
+            .detail
+            .contains("hwmon_temp=k10temp, powercap=absent, cpufreq=ok"));
+        assert!(nat_on.detail.contains("backfill_from_native_linux=enabled"));
+
+        let st_off = tm_off.discover_status_with_sysfs(&sysfs);
+        let nat_off = st_off
+            .iter()
+            .find(|s| s.name == "native-linux")
+            .expect("native-linux status");
+        assert!(nat_off
+            .detail
+            .contains("backfill_from_native_linux=disabled"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_flag_flip_skips_native_backfill_without_sysfs_reads_or_pollution() {
+        struct CountingSysfs {
+            inner: TestSysfs,
+            reads: AtomicU64,
+        }
+        impl SysfsAccess for CountingSysfs {
+            fn read_to_string(&self, rel_path: &str) -> Result<String, OsError> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                self.inner.read_to_string(rel_path)
+            }
+            fn read_bytes(&self, rel_path: &str) -> Result<Vec<u8>, OsError> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                self.inner.read_bytes(rel_path)
+            }
+            fn list_dir(&self, rel_path: &str) -> Result<Vec<String>, OsError> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                self.inner.list_dir(rel_path)
+            }
+            fn exists(&self, rel_path: &str) -> bool {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                self.inner.exists(rel_path)
+            }
+            fn read_link(&self, rel_path: &str) -> Result<String, OsError> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                self.inner.read_link(rel_path)
+            }
+        }
+
+        struct FlipStopOnSecondMonoClock {
+            calls: AtomicU64,
+            stop: Arc<AtomicBool>,
+        }
+        impl Clock for FlipStopOnSecondMonoClock {
+            fn now_realtime_ns(&self) -> i64 {
+                1_796_400_000_000_000_000
+            }
+            fn now_monotonic_ns(&self) -> u64 {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n >= 1 {
+                    // Flips right when ingest.poll checks staleness, before backfill runs.
+                    self.stop.store(true, Ordering::Release);
+                }
+                10_000_000_000
+            }
+        }
+
+        let dir = temp_dir("tm-stop-backfill");
+        let stop = Arc::new(AtomicBool::new(false));
+        let clock = Arc::new(FlipStopOnSecondMonoClock {
+            calls: AtomicU64::new(0),
+            stop: stop.clone(),
+        });
+        let cfg = test_cfg(dir.join("run"));
+        let mut tm = TelemetryManager::with_dropins(&cfg, Vec::new(), clock);
+
+        let mut injected = IngestFrameV1::new_telemetry(1, "boot-stop", 10, 20);
+        injected.set_pkg_power_mw(Some(220_000));
+        // Consumes call #0 -> stop stays false
+        tm.inject_ingest_frame(injected);
+
+        let mut inner = TestSysfs::default();
+        inner.set("sys/class/hwmon/hwmon0/name", "k10temp\n");
+        inner.set("sys/class/hwmon/hwmon0/temp1_input", "75000\n");
+        let counting_sysfs = CountingSysfs {
+            inner,
+            reads: AtomicU64::new(0),
+        };
+
+        let mut frame = IngestFrameV1::new_telemetry(1, "boot-stop", 100, 0);
+        let res =
+            tm.sample_into_frame_interruptible(&mut frame, &counting_sysfs, Some(stop.as_ref()));
+        assert_eq!(res, None);
+        assert_eq!(
+            counting_sysfs.reads.load(Ordering::SeqCst),
+            0,
+            "SIGTERM stop_flag must skip native backfill completely"
+        );
+        assert_eq!(frame.provider_kind, PROVIDER_UNKNOWN);
+        assert_eq!(frame.presence_mask, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_flag_flip_during_level5_native_sample_returns_none() {
+        struct FlipStopOnSysfs {
+            inner: TestSysfs,
+            stop: Arc<AtomicBool>,
+        }
+        impl SysfsAccess for FlipStopOnSysfs {
+            fn read_to_string(&self, rel_path: &str) -> Result<String, OsError> {
+                self.stop.store(true, Ordering::Release);
+                self.inner.read_to_string(rel_path)
+            }
+            fn read_bytes(&self, rel_path: &str) -> Result<Vec<u8>, OsError> {
+                self.stop.store(true, Ordering::Release);
+                self.inner.read_bytes(rel_path)
+            }
+            fn list_dir(&self, rel_path: &str) -> Result<Vec<String>, OsError> {
+                self.stop.store(true, Ordering::Release);
+                self.inner.list_dir(rel_path)
+            }
+            fn exists(&self, rel_path: &str) -> bool {
+                self.inner.exists(rel_path)
+            }
+            fn read_link(&self, rel_path: &str) -> Result<String, OsError> {
+                self.inner.read_link(rel_path)
+            }
+        }
+
+        let dir = temp_dir("tm-stop-level5");
+        let stop = Arc::new(AtomicBool::new(false));
+        let clock = Arc::new(MockClock::from_secs(1_796_400_000, 100));
+        let cfg = test_cfg(dir.join("run"));
+        let mut tm = TelemetryManager::with_dropins(&cfg, Vec::new(), clock);
+
+        let mut inner = TestSysfs::default();
+        inner.set("sys/class/hwmon/hwmon0/name", "k10temp\n");
+        inner.set("sys/class/hwmon/hwmon0/temp1_input", "70000\n");
+        let sysfs = FlipStopOnSysfs {
+            inner,
+            stop: stop.clone(),
+        };
+
+        let mut frame = IngestFrameV1::new_telemetry(1, "boot-stop-l5", 100, 0);
+        let res = tm.sample_into_frame_interruptible(&mut frame, &sysfs, Some(stop.as_ref()));
+        assert_eq!(res, None);
+        assert_eq!(frame.provider_kind, PROVIDER_UNKNOWN);
 
         let _ = fs::remove_dir_all(&dir);
     }

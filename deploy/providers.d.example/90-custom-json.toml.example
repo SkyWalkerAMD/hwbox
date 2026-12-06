@@ -35,6 +35,9 @@ ok_pointer = "/ok"
 #
 # Missing paths, JSON null values, or expressions exceeding the 4096-node wildcard cap
 # cleanly yield None and keep the presence_mask bit cleared (0); hwbox never fabricates 0.
+# Since v0.5.0, when `[telemetry] backfill_from_native_linux = true` (default), hwbox
+# fills only missing thermal/power/frequency/utilization bits from local sysfs without
+# overwriting any metric reported by this provider.
 [map]
 # --- Power (Watts -> mW) ---
 pkg_power_w = ["sum:/data/sockets/*/pkg_power_w", "/metrics/cpu/package_power_w"]

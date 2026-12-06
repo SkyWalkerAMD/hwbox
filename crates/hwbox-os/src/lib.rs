@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 pub use chipset_reset::probe_chipset_reset_with_logs_and_source;
-pub use kmsg_reader::read_boot_kmsg_head;
+pub use kmsg_reader::{read_boot_kmsg_head, read_live_kmsg_tail};
 pub use pstore_kdump::{
     probe_host_power_freq_baseline, probe_hwmon_snapshot, probe_kdump_entries_with_mtime,
     probe_kernel_cmdline, read_current_boot_kernel_journal_head, read_mcelog_tail,

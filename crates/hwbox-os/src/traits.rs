@@ -193,6 +193,11 @@ pub trait SysfsAccess: Send + Sync {
     fn list_dir(&self, rel_path: &str) -> Result<Vec<String>, OsError>;
     fn exists(&self, rel_path: &str) -> bool;
     fn read_link(&self, rel_path: &str) -> Result<String, OsError>;
+    /// Returns `true` when operating against a sandbox/fixture root (`HWBOX_SYSFS_ROOT` or
+    /// `RealSysfs::with_root`) rather than host `/`, preventing fallback to real host device nodes.
+    fn is_custom_root(&self) -> bool {
+        false
+    }
 }
 
 /// Compile-time closed whitelist of the ONLY 6 read-only IPMI commands permitted by `hwbox`.

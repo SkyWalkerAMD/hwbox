@@ -8,13 +8,12 @@ Before=multi-user.target
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/hwbox collect
-ProtectSystem=strict
+ProtectSystem=full
 ProtectHome=true
 PrivateTmp=true
 NoNewPrivileges=true
 # PrivateDevices and closed device policies are intentionally omitted for read-only /dev/ipmi0, /dev/nvme*, /dev/cpu/*/msr, /dev/hsmp, and drop-in baseline access.
-StateDirectory=hwbox
-ReadWritePaths=/var/lib/hwbox
+# Version-conditional hardening (10-hwbox-hardening.conf) is deployed from /usr/share/hwbox/systemd/.
 StandardOutput=journal
 StandardError=journal
 

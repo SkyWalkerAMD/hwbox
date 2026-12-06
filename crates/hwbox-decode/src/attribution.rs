@@ -11,7 +11,7 @@ use hwbox_proto::report::{
     AttributionAssessment, AttributionClass, AttributionEvidence, AttributionScores,
     BlackboxTailSummary, Confidence, HardwareHealthSummary, HealthState, HistoryPattern,
     LoadWaveform, McaDomain, McaFaultRecord, OcPosture, OcPostureStatus, RebootCategory,
-    SoftwareFaultKind, SoftwareFaultRecord, Verdict, VerdictPriority,
+    SoftwareFaultKind, SoftwareFaultRecord, UserspaceCrashSummary, Verdict, VerdictPriority,
 };
 
 /// All diagnostic artifacts consumed by [`assess_attribution`].
@@ -25,6 +25,7 @@ pub struct AttributionInput<'a> {
     pub hardware_health: Option<&'a HardwareHealthSummary>,
     pub blackbox_tail: Option<&'a BlackboxTailSummary>,
     pub history_pattern: Option<&'a HistoryPattern>,
+    pub userspace_crashes: Option<&'a UserspaceCrashSummary>,
 }
 
 fn is_deasserted(ev: &FaultEvent) -> bool {
@@ -401,6 +402,9 @@ pub fn assess_attribution(input: &AttributionInput<'_>) -> AttributionAssessment
         || (input.verdict.category == RebootCategory::HwMceFatal && !has_peripheral_mca);
     let has_oc_corroboration =
         is_oc_posture_active || has_oc_load_waveform || has_explicit_core_fault || has_oc_history;
+    let has_userspace_crash_storm = input
+        .userspace_crashes
+        .is_some_and(|u| u.suspected_hw_storm);
 
     // -------------------------------------------------------------------------
     // 1. software_kernel
@@ -472,6 +476,22 @@ pub fn assess_attribution(input: &AttributionInput<'_>) -> AttributionAssessment
             25,
             "oc_suspected_sdc_pointer_corruption",
             "Core-kernel Oops pointer corruption (SDC) is consistent with CPU/memory Vmin or OC instability",
+        );
+    }
+    if has_userspace_crash_storm && !has_peripheral_or_thermal_defect {
+        let storm_tag = input
+            .userspace_crashes
+            .and_then(|u| u.storm_reason.as_deref())
+            .unwrap_or("userspace_crash_storm");
+        push_evidence(
+            &mut evidence,
+            &mut oc_score,
+            "hardware_oc_suspected",
+            20,
+            "oc_userspace_crash_storm",
+            format!(
+                "Userspace crash storm ({storm_tag}) with no peripheral/thermal defect is consistent with CPU/memory Vmin or OC instability"
+            ),
         );
     }
     if is_oc_posture_active {
@@ -574,6 +594,22 @@ pub fn assess_attribution(input: &AttributionInput<'_>) -> AttributionAssessment
             20,
             "stock_suspected_sdc_pointer_corruption",
             "Core-kernel Oops pointer corruption (SDC) may indicate CPU/memory silicon defect",
+        );
+    }
+    if has_userspace_crash_storm && !has_peripheral_or_thermal_defect {
+        let storm_tag = input
+            .userspace_crashes
+            .and_then(|u| u.storm_reason.as_deref())
+            .unwrap_or("userspace_crash_storm");
+        push_evidence(
+            &mut evidence,
+            &mut stock_score,
+            "hardware_stock_defect",
+            15,
+            "stock_userspace_crash_storm",
+            format!(
+                "Userspace crash storm ({storm_tag}) with no peripheral/thermal defect may indicate CPU/memory silicon defect"
+            ),
         );
     }
     if has_peripheral_or_thermal_defect {
@@ -880,6 +916,7 @@ mod tests {
             hardware_health: Some(&clean_health()),
             blackbox_tail: None,
             history_pattern: None,
+            userspace_crashes: None,
         });
 
         assert_eq!(attr.primary, AttributionClass::SoftwareKernel);
@@ -931,6 +968,7 @@ mod tests {
             hardware_health: Some(&clean_health()),
             blackbox_tail: Some(&tail),
             history_pattern: Some(&hist),
+            userspace_crashes: None,
         });
 
         assert_eq!(attr.primary, AttributionClass::HardwareOcSuspected);
@@ -976,6 +1014,7 @@ mod tests {
             hardware_health: Some(&health),
             blackbox_tail: None,
             history_pattern: Some(&hist),
+            userspace_crashes: None,
         });
 
         assert_eq!(attr.primary, AttributionClass::HardwareStockDefect);
@@ -1000,6 +1039,7 @@ mod tests {
             hardware_health: Some(&clean_health()),
             blackbox_tail: Some(&tail),
             history_pattern: None,
+            userspace_crashes: None,
         });
         assert_eq!(attr_clean.primary, AttributionClass::ExternalOps);
         assert_eq!(attr_clean.confidence, Confidence::High);
@@ -1015,6 +1055,7 @@ mod tests {
             hardware_health: None,
             blackbox_tail: None,
             history_pattern: None,
+            userspace_crashes: None,
         });
         assert_eq!(attr_pwr.primary, AttributionClass::ExternalOps);
         assert_eq!(attr_pwr.confidence, Confidence::Medium);
@@ -1033,6 +1074,7 @@ mod tests {
             hardware_health: None,
             blackbox_tail: None,
             history_pattern: None,
+            userspace_crashes: None,
         });
         assert_eq!(attr.primary, AttributionClass::Indeterminate);
         assert_eq!(attr.confidence, Confidence::Low);
@@ -1058,6 +1100,7 @@ mod tests {
             hardware_health: Some(&unavail_health),
             blackbox_tail: None,
             history_pattern: None,
+            userspace_crashes: None,
         });
         assert_eq!(attr_unavail.primary, AttributionClass::Indeterminate);
         assert_eq!(attr_unavail.scores.hardware_oc_suspected, 25);
@@ -1073,6 +1116,7 @@ mod tests {
             hardware_health: Some(&clean_health()),
             blackbox_tail: None,
             history_pattern: None,
+            userspace_crashes: None,
         });
         assert_eq!(attr_clean_only.primary, AttributionClass::Indeterminate);
         assert_eq!(attr_clean_only.scores.hardware_oc_suspected, 25);
@@ -1090,6 +1134,7 @@ mod tests {
             hardware_health: Some(&clean_health()),
             blackbox_tail: None,
             history_pattern: None,
+            userspace_crashes: None,
         });
         for pair in attr.evidence.windows(2) {
             assert!(
@@ -1131,6 +1176,7 @@ mod tests {
                 ..BlackboxTailSummary::default()
             }),
             history_pattern: None,
+            userspace_crashes: None,
         });
         assert_eq!(attr_sup.primary, AttributionClass::HardwareStockDefect);
         assert_eq!(attr_sup.confidence, Confidence::Low); // score=45 (25 stock + 20 low_load), runner-up=0
@@ -1155,6 +1201,7 @@ mod tests {
                 ..BlackboxTailSummary::default()
             }),
             history_pattern: None,
+            userspace_crashes: None,
         });
         assert_eq!(attr_th.primary, AttributionClass::HardwareStockDefect);
         assert_eq!(attr_th.confidence, Confidence::Medium);
@@ -1207,6 +1254,7 @@ mod tests {
             hardware_health: None,
             blackbox_tail: None,
             history_pattern: Some(&hist),
+            userspace_crashes: None,
         });
         assert_eq!(attr.primary, AttributionClass::SoftwareKernel);
         assert_eq!(attr.confidence, Confidence::High);
@@ -1251,6 +1299,7 @@ mod tests {
             hardware_health: Some(&clean_health()),
             blackbox_tail: Some(&tail),
             history_pattern: None,
+            userspace_crashes: None,
         });
 
         assert_eq!(attr.primary, AttributionClass::Indeterminate);
@@ -1321,6 +1370,7 @@ mod tests {
             hardware_health: Some(&clean_health()),
             blackbox_tail: Some(&tail_drop),
             history_pattern: None,
+            userspace_crashes: None,
         });
         assert_eq!(attr_oc.primary, AttributionClass::HardwareOcSuspected);
         assert_eq!(attr_oc.confidence, Confidence::High);
@@ -1344,6 +1394,7 @@ mod tests {
             hardware_health: Some(&clean_health()),
             blackbox_tail: Some(&tail_low),
             history_pattern: None,
+            userspace_crashes: None,
         });
         assert_eq!(attr_stock.primary, AttributionClass::HardwareStockDefect);
         assert_eq!(attr_stock.confidence, Confidence::Medium);
@@ -1381,6 +1432,7 @@ mod tests {
             hardware_health: Some(&clean_health()),
             blackbox_tail: None,
             history_pattern: None,
+            userspace_crashes: None,
         });
         assert_eq!(attr_mixed.primary, AttributionClass::SoftwareKernel);
         assert_eq!(attr_mixed.confidence, Confidence::High);
@@ -1389,5 +1441,151 @@ mod tests {
             .evidence
             .iter()
             .any(|e| e.code == "sw_fatal_without_hw" && e.delta == 70));
+    }
+
+    #[test]
+    fn v050_userspace_crash_storm_scores_oc_and_stock_and_respects_anti_fp_and_peripheral_guards() {
+        let storm = UserspaceCrashSummary {
+            total_crashes: 3,
+            sigsegv_count: 2,
+            sigill_count: 1,
+            sigbus_count: 0,
+            pointer_anomaly_count: 1,
+            distinct_binaries: vec!["worker_bin_a".to_string(), "worker_bin_b".to_string()],
+            suspected_hw_storm: true,
+            storm_reason: Some("multi_binary_crash_storm".to_string()),
+            samples: vec!["worker_bin_a[10]: segfault ...".to_string()],
+        };
+        let non_storm = UserspaceCrashSummary {
+            total_crashes: 5,
+            sigsegv_count: 5,
+            sigill_count: 0,
+            sigbus_count: 0,
+            pointer_anomaly_count: 0,
+            distinct_binaries: vec!["worker_bin_a".to_string()],
+            suspected_hw_storm: false,
+            storm_reason: None,
+            samples: vec!["worker_bin_a[10]: segfault at 0000000000000010 ...".to_string()],
+        };
+
+        // 1. P4 SilentHardReset + Unknown OC posture + suspected crash storm -> +20 OC, +15 stock.
+        let silent = make_verdict(VerdictPriority::P4, RebootCategory::SilentHardReset);
+        let attr_storm = assess_attribution(&AttributionInput {
+            verdict: &silent,
+            events: &[],
+            software_faults: &[],
+            mca_faults: &[],
+            oc_posture: Some(&oc_posture(OcPostureStatus::Unknown)),
+            hardware_health: Some(&clean_health()),
+            blackbox_tail: None,
+            history_pattern: None,
+            userspace_crashes: Some(&storm),
+        });
+        assert_eq!(attr_storm.primary, AttributionClass::HardwareOcSuspected);
+        assert_eq!(attr_storm.scores.hardware_oc_suspected, 45); // 25 core_domain + 20 storm
+        assert_eq!(attr_storm.scores.hardware_stock_defect, 15); // 15 storm
+        assert!(attr_storm
+            .evidence
+            .iter()
+            .any(|e| e.code == "oc_userspace_crash_storm" && e.delta == 20));
+        assert!(attr_storm
+            .evidence
+            .iter()
+            .any(|e| e.code == "stock_userspace_crash_storm" && e.delta == 15));
+
+        // 2. Single-binary non-storm MUST NOT add either weight.
+        let attr_non_storm = assess_attribution(&AttributionInput {
+            verdict: &silent,
+            events: &[],
+            software_faults: &[],
+            mca_faults: &[],
+            oc_posture: Some(&oc_posture(OcPostureStatus::Unknown)),
+            hardware_health: Some(&clean_health()),
+            blackbox_tail: None,
+            history_pattern: None,
+            userspace_crashes: Some(&non_storm),
+        });
+        assert_eq!(attr_non_storm.primary, AttributionClass::Indeterminate);
+        assert_eq!(attr_non_storm.scores.hardware_oc_suspected, 25);
+        assert_eq!(attr_non_storm.scores.hardware_stock_defect, 0);
+        assert!(!attr_non_storm.evidence.iter().any(
+            |e| e.code == "oc_userspace_crash_storm" || e.code == "stock_userspace_crash_storm"
+        ));
+
+        // 3. Peripheral/thermal defect suppresses userspace crash storm bonuses.
+        let ecc_ue = make_verdict(VerdictPriority::P2, RebootCategory::MemoryEccUe);
+        let mut bad_health = clean_health();
+        bad_health.ecc = HealthState::Errors;
+        let attr_ecc = assess_attribution(&AttributionInput {
+            verdict: &ecc_ue,
+            events: &[],
+            software_faults: &[],
+            mca_faults: &[],
+            oc_posture: Some(&oc_posture(OcPostureStatus::Overclocked)),
+            hardware_health: Some(&bad_health),
+            blackbox_tail: None,
+            history_pattern: None,
+            userspace_crashes: Some(&storm),
+        });
+        assert_eq!(attr_ecc.primary, AttributionClass::HardwareStockDefect);
+        assert_eq!(attr_ecc.scores.hardware_stock_defect, 55);
+        assert_eq!(attr_ecc.scores.hardware_oc_suspected, 0);
+        assert!(!attr_ecc.evidence.iter().any(
+            |e| e.code == "oc_userspace_crash_storm" || e.code == "stock_userspace_crash_storm"
+        ));
+
+        // 4. Full stock + SilentHardReset + storm -> HardwareStockDefect (40 vs 15).
+        let mut full_stock = oc_posture(OcPostureStatus::Stock);
+        full_stock.power_baseline_observed = Some(true);
+        let attr_stock_storm = assess_attribution(&AttributionInput {
+            verdict: &silent,
+            events: &[],
+            software_faults: &[],
+            mca_faults: &[],
+            oc_posture: Some(&full_stock),
+            hardware_health: Some(&clean_health()),
+            blackbox_tail: None,
+            history_pattern: None,
+            userspace_crashes: Some(&storm),
+        });
+        assert_eq!(
+            attr_stock_storm.primary,
+            AttributionClass::HardwareStockDefect
+        );
+        assert_eq!(attr_stock_storm.scores.hardware_stock_defect, 40); // 25 stock + 15 storm
+        assert_eq!(attr_stock_storm.scores.hardware_oc_suspected, 15); // 25 + 20 - 30
+
+        // 5. Does not override P3 non-SDC kernel software fault or P0 graceful shutdown.
+        let sw_verdict = make_verdict(VerdictPriority::P3, RebootCategory::KernelSoftwareFault);
+        let attr_sw = assess_attribution(&AttributionInput {
+            verdict: &sw_verdict,
+            events: &[],
+            software_faults: &[],
+            mca_faults: &[],
+            oc_posture: None,
+            hardware_health: None,
+            blackbox_tail: None,
+            history_pattern: None,
+            userspace_crashes: Some(&storm),
+        });
+        assert_eq!(attr_sw.primary, AttributionClass::SoftwareKernel);
+        assert_eq!(attr_sw.scores.software_kernel, 70);
+        assert_eq!(attr_sw.scores.hardware_oc_suspected, 20);
+        assert_eq!(attr_sw.scores.hardware_stock_defect, 15);
+
+        let clean_verdict = make_verdict(VerdictPriority::P0, RebootCategory::GracefulShutdown);
+        let attr_p0 = assess_attribution(&AttributionInput {
+            verdict: &clean_verdict,
+            events: &[],
+            software_faults: &[],
+            mca_faults: &[],
+            oc_posture: None,
+            hardware_health: None,
+            blackbox_tail: None,
+            history_pattern: None,
+            userspace_crashes: Some(&storm),
+        });
+        assert_eq!(attr_p0.primary, AttributionClass::ExternalOps);
+        assert_eq!(attr_p0.scores.external_ops, 75);
     }
 }

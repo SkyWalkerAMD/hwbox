@@ -305,7 +305,9 @@ pub(crate) fn handle_status_with_clock(
             .and_then(|report| report.attribution.map(|a| a.primary.as_str().to_string()))
     });
     let ring_path = store.state_dir().join("blackbox.ring");
-    let ring_exists = ring_path.is_file();
+    let ring_exists = std::fs::symlink_metadata(&ring_path)
+        .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+        .unwrap_or(false);
 
     let frames = if ring_exists {
         RingBuffer::read_valid_frames(&ring_path).unwrap_or_default()
@@ -883,6 +885,7 @@ mod tests {
             history_pattern: None,
             kernel_cmdline_flags: None,
             stale_kdump_ignored: Vec::new(),
+            userspace_crashes: None,
         };
         store.save_incident(&report, &[]).expect("save report");
 
@@ -1144,6 +1147,7 @@ mod tests {
             history_pattern: None,
             kernel_cmdline_flags: None,
             stale_kdump_ignored: Vec::new(),
+            userspace_crashes: None,
         };
         store.save_incident(&report_old, &[]).expect("save old");
 
@@ -1338,5 +1342,37 @@ mod tests {
         assert_eq!(ds["active_provider_kind"], "native");
         assert_eq!(ds["provider_state"], "ok");
         let _ = fs::remove_dir_all(&dir_single);
+    }
+
+    #[test]
+    fn api_status_rejects_oversized_and_symlink_ring_without_oom() {
+        let dir = temp_dir("status-ring-guard");
+        let ring_path = dir.join("blackbox.ring");
+        let clock = hwbox_os::MockClock::from_secs(1_700_000_100, 100);
+        let store = IncidentStore::new(dir.clone(), 50);
+
+        // Oversized ring (> 64 MiB) -> ring_exists=true, 0 frames (bounded, never OOMs)
+        let big = fs::File::create(&ring_path).expect("create big ring");
+        big.set_len((crate::blackbox::ring::MAX_RING_READ_BYTES as u64) + 512)
+            .expect("set_len");
+        drop(big);
+        let (env_big, code_big) = handle_status_with_clock(&store, &clock, None);
+        assert_eq!(code_big, 0);
+        assert!(env_big.ok);
+        assert_eq!(env_big.data.as_ref().unwrap()["ring_valid_frames"], 0);
+
+        #[cfg(unix)]
+        {
+            fs::remove_file(&ring_path).unwrap();
+            let target = dir.join("target.ring");
+            fs::write(&target, b"dummy").unwrap();
+            std::os::unix::fs::symlink(&target, &ring_path).unwrap();
+            let (env_sym, code_sym) = handle_status_with_clock(&store, &clock, None);
+            assert_eq!(code_sym, 0);
+            assert_eq!(env_sym.data.as_ref().unwrap()["ring_exists"], false);
+            assert_eq!(env_sym.data.as_ref().unwrap()["ring_valid_frames"], 0);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -4,9 +4,13 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use hwbox_os::read_regular_file_bounded;
 use hwbox_proto::ingest::{IngestFrameV1, FRAME_SIZE};
 
 const ZERO_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Hard upper bound (64 MiB) for safe read-only ring scans in [`RingBuffer::read_valid_frames`].
+pub const MAX_RING_READ_BYTES: usize = 64 * 1024 * 1024;
 
 /// Fixed-size pre-allocated ring buffer storing 256-byte `IngestFrameV1` slots.
 #[derive(Debug)]
@@ -111,50 +115,40 @@ impl RingBuffer {
     }
 
     /// Read all valid frames (`IngestFrameV1::decode` ok and `seq > 0`) from `path`,
+    /// rejecting symlinks/non-regular files and capping reads at [`MAX_RING_READ_BYTES`] (64 MiB),
     /// safely skipping zero, torn, or CRC-corrupted slots, sorted ascending by `seq`.
     pub fn read_valid_frames(path: &Path) -> Result<Vec<IngestFrameV1>, String> {
-        let mut file = File::open(path)
-            .map_err(|e| format!("failed to open ring {} for read: {e}", path.display()))?;
+        let meta = fs::symlink_metadata(path)
+            .map_err(|e| format!("failed to stat ring {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to follow symlink ring {}",
+                path.display()
+            ));
+        }
+        if !meta.file_type().is_file() {
+            return Err(format!("ring {} is not a regular file", path.display()));
+        }
+        if meta.len() > MAX_RING_READ_BYTES as u64 {
+            return Err(format!(
+                "ring {} exceeds 64 MiB read limit ({} bytes)",
+                path.display(),
+                meta.len()
+            ));
+        }
+        let bytes = read_regular_file_bounded(path, MAX_RING_READ_BYTES).ok_or_else(|| {
+            format!(
+                "failed to safely read ring {} (bounded <= 64 MiB, O_NOFOLLOW)",
+                path.display()
+            )
+        })?;
 
         let mut frames = Vec::new();
-        let mut buf = vec![0u8; FRAME_SIZE * 256];
-        let mut leftover = Vec::with_capacity(FRAME_SIZE);
-
-        loop {
-            let n = file
-                .read(&mut buf)
-                .map_err(|e| format!("failed to read ring {}: {e}", path.display()))?;
-            if n == 0 {
-                break;
-            }
-
-            let mut slice = &buf[..n];
-            if !leftover.is_empty() {
-                let need = FRAME_SIZE - leftover.len();
-                let take = need.min(slice.len());
-                leftover.extend_from_slice(&slice[..take]);
-                slice = &slice[take..];
-                if leftover.len() == FRAME_SIZE {
-                    if let Ok(frame) = IngestFrameV1::decode(&leftover) {
-                        if frame.seq > 0 {
-                            frames.push(frame);
-                        }
-                    }
-                    leftover.clear();
+        for chunk in bytes.chunks_exact(FRAME_SIZE) {
+            if let Ok(frame) = IngestFrameV1::decode(chunk) {
+                if frame.seq > 0 {
+                    frames.push(frame);
                 }
-            }
-
-            let full_bytes = (slice.len() / FRAME_SIZE) * FRAME_SIZE;
-            for chunk in slice[..full_bytes].chunks_exact(FRAME_SIZE) {
-                if let Ok(frame) = IngestFrameV1::decode(chunk) {
-                    if frame.seq > 0 {
-                        frames.push(frame);
-                    }
-                }
-            }
-
-            if full_bytes < slice.len() {
-                leftover.extend_from_slice(&slice[full_bytes..]);
             }
         }
 
@@ -324,6 +318,35 @@ mod tests {
         assert_eq!(ring.total_slots(), 1);
         assert_eq!(ring.file_len(), FRAME_SIZE);
         assert_eq!(fs::metadata(&path).unwrap().len(), FRAME_SIZE as u64);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_valid_frames_rejects_oversized_and_symlink_rings() {
+        let (dir, path) = temp_ring_path("bounds");
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        // > 64 MiB ring rejected without OOM
+        let big = fs::File::create(&path).expect("create big ring");
+        big.set_len((MAX_RING_READ_BYTES as u64) + 256)
+            .expect("set_len > 64MiB");
+        drop(big);
+        let err = RingBuffer::read_valid_frames(&path).expect_err("oversized ring must fail");
+        assert!(err.contains("64 MiB"), "unexpected err: {err}");
+
+        #[cfg(unix)]
+        {
+            fs::remove_file(&path).unwrap();
+            let target = dir.join("real.ring");
+            let mut ring = RingBuffer::open_or_create(&target, FRAME_SIZE * 2).unwrap();
+            let seq = ring.next_seq();
+            ring.write_frame(&make_frame(seq, 50_000)).unwrap();
+            drop(ring);
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+            let sym_err = RingBuffer::read_valid_frames(&path).expect_err("symlink ring must fail");
+            assert!(sym_err.contains("symlink"), "unexpected err: {sym_err}");
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

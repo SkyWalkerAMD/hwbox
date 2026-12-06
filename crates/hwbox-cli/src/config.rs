@@ -17,6 +17,8 @@ pub const DEFAULT_DROPIN_BASELINE_MIN_TIMEOUT_MS: u64 = 5000;
 pub const MAX_REMOTE_UDP_TARGETS: usize = 4;
 /// Upper bound on PSK file payload length (bytes after trimming trailing CR/LF).
 pub const MAX_PSK_FILE_BYTES: usize = 4096;
+/// Upper bound (64 KiB) for any single `providers.d/*.toml` drop-in file.
+pub const MAX_DROPIN_TOML_BYTES: usize = 65_536;
 
 /// Optional authenticated remote UDP blackbox mirroring configuration (`[remote_udp]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +43,21 @@ impl Default for RemoteUdpConfig {
     }
 }
 
+/// Optional telemetry pipeline configuration (`[telemetry]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TelemetryConfig {
+    pub backfill_from_native_linux: bool,
+}
+
+impl Default for TelemetryConfig {
+    fn default() -> Self {
+        Self {
+            backfill_from_native_linux: true,
+        }
+    }
+}
+
 /// Main `hwbox` runtime and storage configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -54,6 +71,7 @@ pub struct HwboxConfig {
     pub ingest_stale_timeout_ms: u64,
     pub udp_mirror: Option<String>,
     pub remote_udp: RemoteUdpConfig,
+    pub telemetry: TelemetryConfig,
     pub enable_turbostat: bool,
     pub enable_sensors: bool,
 }
@@ -73,6 +91,7 @@ impl Default for HwboxConfig {
             ingest_stale_timeout_ms: 3000,
             udp_mirror: None,
             remote_udp: RemoteUdpConfig::default(),
+            telemetry: TelemetryConfig::default(),
             enable_turbostat: true,
             enable_sensors: true,
         }
@@ -319,7 +338,9 @@ impl Default for DropinProviderConfig {
 
 /// Discover all `*.toml` drop-in files across `dirs` in lexicographic filename order,
 /// letting earlier directories override identical filenames in later directories.
-/// Retains disabled files and TOML parse errors for `hwbox doctor --test-providers`.
+/// Retains disabled files, security rejections, and TOML parse errors for
+/// `hwbox doctor --test-providers` while strictly refusing symlinks, non-regular files,
+/// and files larger than `MAX_DROPIN_TOML_BYTES` without ever opening symlink targets.
 pub fn discover_all_dropin_providers(dirs: &[PathBuf]) -> Vec<DiscoveredDropin> {
     let mut by_filename: BTreeMap<String, PathBuf> = BTreeMap::new();
 
@@ -330,13 +351,16 @@ pub fn discover_all_dropin_providers(dirs: &[PathBuf]) -> Vec<DiscoveredDropin> 
         let mut dir_files: Vec<(String, PathBuf)> = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
             let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
             if !file_name.ends_with(".toml") {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_dir() {
                 continue;
             }
             dir_files.push((file_name.to_string(), path));
@@ -349,33 +373,93 @@ pub fn discover_all_dropin_providers(dirs: &[PathBuf]) -> Vec<DiscoveredDropin> 
 
     let mut discovered = Vec::with_capacity(by_filename.len());
     for (filename, path) in by_filename {
-        match fs::read_to_string(&path) {
-            Ok(raw) => match toml::from_str::<DropinProviderConfig>(&raw) {
-                Ok(mut cfg) => {
-                    if cfg.name.trim().is_empty() {
-                        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                            cfg.name = stem.to_string();
-                        }
-                    }
-                    discovered.push(DiscoveredDropin {
-                        filename,
-                        path,
-                        config: Some(cfg),
-                        parse_error: None,
-                    });
-                }
-                Err(e) => discovered.push(DiscoveredDropin {
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) => {
+                discovered.push(DiscoveredDropin {
                     filename,
                     path,
                     config: None,
-                    parse_error: Some(format!("TOML parse error: {e}")),
-                }),
-            },
+                    parse_error: Some(format!("read error: {e}")),
+                });
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() {
+            discovered.push(DiscoveredDropin {
+                filename,
+                path,
+                config: None,
+                parse_error: Some("security error: drop-in file must not be a symlink".to_string()),
+            });
+            continue;
+        }
+        if !meta.file_type().is_file() {
+            discovered.push(DiscoveredDropin {
+                filename,
+                path,
+                config: None,
+                parse_error: Some(
+                    "security error: drop-in file must be a regular file".to_string(),
+                ),
+            });
+            continue;
+        }
+        if meta.len() > MAX_DROPIN_TOML_BYTES as u64 {
+            discovered.push(DiscoveredDropin {
+                filename,
+                path,
+                config: None,
+                parse_error: Some(format!(
+                    "read error: drop-in file exceeds {MAX_DROPIN_TOML_BYTES} byte limit"
+                )),
+            });
+            continue;
+        }
+        let Some(bytes) = hwbox_os::read_regular_file_bounded(&path, MAX_DROPIN_TOML_BYTES) else {
+            discovered.push(DiscoveredDropin {
+                filename,
+                path,
+                config: None,
+                parse_error: Some(
+                    "read error: failed bounded regular-file read (symlink, non-regular, unreadable, or oversized)"
+                        .to_string(),
+                ),
+            });
+            continue;
+        };
+        let raw = match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                discovered.push(DiscoveredDropin {
+                    filename,
+                    path,
+                    config: None,
+                    parse_error: Some(format!("read error: invalid UTF-8: {e}")),
+                });
+                continue;
+            }
+        };
+
+        match toml::from_str::<DropinProviderConfig>(&raw) {
+            Ok(mut cfg) => {
+                if cfg.name.trim().is_empty() {
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        cfg.name = stem.to_string();
+                    }
+                }
+                discovered.push(DiscoveredDropin {
+                    filename,
+                    path,
+                    config: Some(cfg),
+                    parse_error: None,
+                });
+            }
             Err(e) => discovered.push(DiscoveredDropin {
                 filename,
                 path,
                 config: None,
-                parse_error: Some(format!("read error: {e}")),
+                parse_error: Some(format!("TOML parse error: {e}")),
             }),
         }
     }
@@ -436,6 +520,7 @@ mod tests {
         assert_eq!(cfg.watch_interval_ms, 1000);
         assert_eq!(cfg.ingest_stale_timeout_ms, 3000);
         assert_eq!(cfg.udp_mirror, None);
+        assert!(cfg.telemetry.backfill_from_native_linux);
         assert!(cfg.enable_turbostat);
         assert!(cfg.enable_sensors);
     }
@@ -856,5 +941,103 @@ fclk_mhz = ["max:/data/sockets/*/fclk_mhz", "/data/oc/fclk_mhz"]
             cfg.map.fclk_mhz.as_ref().unwrap().iter_non_empty(),
             vec!["max:/data/sockets/*/fclk_mhz", "/data/oc/fclk_mhz"]
         );
+    }
+
+    #[test]
+    fn telemetry_config_defaults_true_and_parses_explicit_false() {
+        let empty: HwboxConfig = toml::from_str("").expect("parse empty config");
+        assert!(empty.telemetry.backfill_from_native_linux);
+        assert_eq!(empty.telemetry, TelemetryConfig::default());
+
+        let legacy: HwboxConfig =
+            toml::from_str("watch_interval_ms = 500\nenable_turbostat = false\n")
+                .expect("parse legacy config without [telemetry]");
+        assert!(legacy.telemetry.backfill_from_native_linux);
+
+        let empty_section: HwboxConfig =
+            toml::from_str("[telemetry]\n").expect("parse empty [telemetry] section");
+        assert!(empty_section.telemetry.backfill_from_native_linux);
+
+        let disabled: HwboxConfig =
+            toml::from_str("[telemetry]\nbackfill_from_native_linux = false\n")
+                .expect("parse disabled backfill");
+        assert!(!disabled.telemetry.backfill_from_native_linux);
+
+        let enabled: HwboxConfig =
+            toml::from_str("[telemetry]\nbackfill_from_native_linux = true\n")
+                .expect("parse explicit true backfill");
+        assert!(enabled.telemetry.backfill_from_native_linux);
+    }
+
+    #[test]
+    fn discover_all_dropin_providers_rejects_symlinks_non_regular_and_oversized_files() {
+        let dir = temp_test_dir("dropin-sec");
+        let prov_dir = dir.join("providers.d");
+        fs::create_dir_all(&prov_dir).expect("mkdir providers.d");
+
+        // Subdirectory ending with .toml must be ignored cleanly
+        fs::create_dir_all(prov_dir.join("05-dir.toml")).expect("mkdir dir.toml");
+
+        // Oversized (> 64 KiB) regular file must be rejected without parsing
+        let mut oversized = String::from("name = \"huge\"\nenabled = true\n# ");
+        oversized.push_str(&"A".repeat(MAX_DROPIN_TOML_BYTES + 128));
+        fs::write(prov_dir.join("10-huge.toml"), oversized).expect("write oversized");
+
+        // Symlinked providers.d/*.toml pointing to a valid TOML target (or secret PSK)
+        // MUST be rejected via symlink_metadata without opening or reading its target!
+        let target_secret = dir.join("secret-target.toml");
+        fs::write(
+            &target_secret,
+            "name = \"secret-target\"\npriority = 1\nenabled = true\ncommand = [\"/usr/bin/true\"]\n",
+        )
+        .expect("write target");
+
+        let link_path = prov_dir.join("20-symlink.toml");
+        #[cfg(unix)]
+        let symlink_created = {
+            std::os::unix::fs::symlink(&target_secret, &link_path).expect("create unix symlink");
+            true
+        };
+        #[cfg(windows)]
+        let symlink_created =
+            std::os::windows::fs::symlink_file(&target_secret, &link_path).is_ok();
+
+        let all = discover_all_dropin_providers(std::slice::from_ref(&prov_dir));
+        let loaded = load_dropin_providers(std::slice::from_ref(&prov_dir));
+        assert!(
+            loaded.is_empty(),
+            "oversized and symlinked drop-ins must never be loaded"
+        );
+
+        let huge = all
+            .iter()
+            .find(|d| d.filename == "10-huge.toml")
+            .expect("oversized entry recorded");
+        assert!(huge.config.is_none());
+        assert!(huge.parse_error.as_deref().unwrap_or("").contains("65536"));
+
+        assert!(
+            all.iter().all(|d| d.filename != "05-dir.toml"),
+            "directory named *.toml must be skipped"
+        );
+
+        if symlink_created {
+            let link_entry = all
+                .iter()
+                .find(|d| d.filename == "20-symlink.toml")
+                .expect("symlink entry recorded as rejected");
+            assert!(link_entry.config.is_none());
+            let err = link_entry.parse_error.as_deref().unwrap_or("");
+            assert!(
+                err.contains("symlink"),
+                "expected symlink rejection without reading target, got: {err}"
+            );
+            assert!(
+                !err.contains("TOML"),
+                "symlink target must never be opened or parsed: {err}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

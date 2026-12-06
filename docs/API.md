@@ -59,7 +59,7 @@ Every response is a JSON object with the following fields:
 | `action` | string | Requested action (or `"usage"` / `"internal"` if unresolved) |
 | `ok` | boolean | `true` on success, `false` on error |
 | `product` | string | Always `"hwbox"` |
-| `product_version` | string | Package SemVer string (e.g. `"0.4.1"`) |
+| `product_version` | string | Package SemVer string (e.g. `"0.5.0"`) |
 | `request_id` | string \| null | Validated `--request-id` or `null` |
 | `mode` | string | `"ro"` (schema also reserves `"rw"` for future mutating endpoints) |
 | `data` | any JSON value | **Required** when `ok == true`; **omitted (forbidden)** when `ok == false` |
@@ -87,7 +87,7 @@ hwbox api version --api 1 --request-id probe-01
 ```
 
 ```json
-{"api":1,"action":"version","ok":true,"product":"hwbox","product_version":"0.4.1","request_id":"probe-01","mode":"ro","data":{"api_versions":[1]}}
+{"api":1,"action":"version","ok":true,"product":"hwbox","product_version":"0.5.0","request_id":"probe-01","mode":"ro","data":{"api_versions":[1]}}
 ```
 
 ### `status`
@@ -118,18 +118,18 @@ hwbox api status --api 1 --state-dir /var/lib/hwbox
 Active ring example (with `v0.4.0+` `latest_attribution` present):
 
 ```json
-{"api":1,"action":"status","ok":true,"product":"hwbox","product_version":"0.4.1","request_id":null,"mode":"ro","data":{"state_dir":"/var/lib/hwbox","incident_count":3,"latest_incident_id":"20261206T080000Z-11111111","ring_exists":true,"ring_valid_frames":128,"last_seq":128,"last_frame_age_s":1,"active_provider_kind":"turbostat","provider_state":"ok","latest_attribution":"hardware_oc_suspected"}}
+{"api":1,"action":"status","ok":true,"product":"hwbox","product_version":"0.5.0","request_id":null,"mode":"ro","data":{"state_dir":"/var/lib/hwbox","incident_count":3,"latest_incident_id":"20261206T090000Z-11111111","ring_exists":true,"ring_valid_frames":128,"last_seq":128,"last_frame_age_s":1,"active_provider_kind":"turbostat","provider_state":"ok","latest_attribution":"hardware_oc_suspected"}}
 ```
 
 Absent ring example:
 
 ```json
-{"api":1,"action":"status","ok":true,"product":"hwbox","product_version":"0.4.1","request_id":"status-check","mode":"ro","data":{"state_dir":"/var/lib/hwbox","incident_count":0,"latest_incident_id":null,"ring_exists":false,"ring_valid_frames":0,"last_seq":null,"last_frame_age_s":null,"active_provider_kind":null,"provider_state":null}}
+{"api":1,"action":"status","ok":true,"product":"hwbox","product_version":"0.5.0","request_id":"status-check","mode":"ro","data":{"state_dir":"/var/lib/hwbox","incident_count":0,"latest_incident_id":null,"ring_exists":false,"ring_valid_frames":0,"last_seq":null,"last_frame_age_s":null,"active_provider_kind":null,"provider_state":null}}
 ```
 
 ### `latest`
 
-Returns the most recent `IncidentReport` (`report-v1`) in `data`, or `not_found` if no incidents have been stored yet. `report-v1` preserves strict backward compatibility across versions: `v0.3.2+` added 6 optional fields (`verdict.recovered_via`, `bmc_clock.dual_clock_detected`, `blackbox_tail_summary`, `same_boot_force`, `boot_continuity`, `raw_snapshots`); `v0.4.0+` added `attribution`, `software_faults`, `mca_faults`, `oc_posture`, `hardware_health`, `history_pattern`, `blackbox_tail_summary.slope_window_s`, and `blackbox_tail_summary.load_waveform`; and `v0.4.1+` adds optional `kernel_cmdline_flags`, `stale_kdump_ignored`, `oc_posture.power_baseline_observed`, and `software_faults[].{suspected_hw_corruption, hw_corruption_reason, cr2_hex, rsp_hex}` (all omitted when unset/false/empty so `v0.3.x` and `v0.4.0` consumers continue parsing unchanged).
+Returns the most recent `IncidentReport` (`report-v1`) in `data`, or `not_found` if no incidents have been stored yet. `report-v1` preserves strict backward compatibility across versions: `v0.3.2+` added 6 optional fields (`verdict.recovered_via`, `bmc_clock.dual_clock_detected`, `blackbox_tail_summary`, `same_boot_force`, `boot_continuity`, `raw_snapshots`); `v0.4.0+` added `attribution`, `software_faults`, `mca_faults`, `oc_posture`, `hardware_health`, `history_pattern`, `blackbox_tail_summary.slope_window_s`, and `blackbox_tail_summary.load_waveform`; `v0.4.1+` added optional `kernel_cmdline_flags`, `stale_kdump_ignored`, `oc_posture.power_baseline_observed`, and `software_faults[].{suspected_hw_corruption, hw_corruption_reason, cr2_hex, rsp_hex}`; and `v0.5.0+` adds optional `userspace_crashes` (`UserspaceCrashSummary`) — all omitted when unset/false/empty so `v0.3.x` and `v0.4.x` consumers continue parsing unchanged.
 
 ```bash
 hwbox api latest --api 1 --request-id fetch-latest
@@ -144,21 +144,21 @@ hwbox api list --api 1 --limit 10
 ```
 
 ```json
-{"api":1,"action":"list","ok":true,"product":"hwbox","product_version":"0.4.1","request_id":null,"mode":"ro","data":{"incidents":["20261206T080000Z-11111111","20261202T073000Z-aaaaaaaa"]}}
+{"api":1,"action":"list","ok":true,"product":"hwbox","product_version":"0.5.0","request_id":null,"mode":"ro","data":{"incidents":["20261206T090000Z-11111111","20261202T073000Z-aaaaaaaa"]}}
 ```
 
 ### `report`
 
-Returns the full `IncidentReport` (`report-v1`) for the specified `--incident <ID>` (including optional `v0.3.2+`, `v0.4.0+`, and `v0.4.1+` fields when populated).
+Returns the full `IncidentReport` (`report-v1`) for the specified `--incident <ID>` (including optional `v0.3.2+`, `v0.4.0+`, `v0.4.1+`, and `v0.5.0+` fields when populated).
 
 ```bash
-hwbox api report --api 1 --incident 20261206T080000Z-11111111
+hwbox api report --api 1 --incident 20261206T090000Z-11111111
 ```
 
 Missing `--incident` returns `usage`; an unknown ID returns `not_found`:
 
 ```json
-{"api":1,"action":"report","ok":false,"product":"hwbox","product_version":"0.4.1","request_id":null,"mode":"ro","error":{"code":"not_found","reason":"incident_not_found","changed":"no","product_exit":null,"message":"incident not found: missing-id","details":{"incident_id":"missing-id"}}}
+{"api":1,"action":"report","ok":false,"product":"hwbox","product_version":"0.5.0","request_id":null,"mode":"ro","error":{"code":"not_found","reason":"incident_not_found","changed":"no","product_exit":null,"message":"incident not found: missing-id","details":{"incident_id":"missing-id"}}}
 ```
 
 ---

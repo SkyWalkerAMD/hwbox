@@ -1,5 +1,5 @@
 Name:           hwbox
-Version:        0.4.1
+Version:        0.5.0
 Release:        1%{?dist}
 Summary:        Read-only Linux hardware fault blackbox and reboot root-cause analyzer
 
@@ -42,6 +42,13 @@ install -D -m 0755 ./hwbox %{buildroot}%{_bindir}/hwbox
 install -D -m 0644 deploy/hwbox-collect.service %{buildroot}%{_unitdir}/hwbox-collect.service
 install -D -m 0644 deploy/hwbox-watch.service %{buildroot}%{_unitdir}/hwbox-watch.service
 install -D -m 0644 deploy/hwbox-receiver.service %{buildroot}%{_unitdir}/hwbox-receiver.service
+install -d -m 0755 %{buildroot}%{_datadir}/hwbox/systemd
+install -m 0644 deploy/systemd/hwbox-watch.hardening.conf %{buildroot}%{_datadir}/hwbox/systemd/hwbox-watch.hardening.conf
+install -m 0644 deploy/systemd/hwbox-watch.el7.conf %{buildroot}%{_datadir}/hwbox/systemd/hwbox-watch.el7.conf
+install -m 0644 deploy/systemd/hwbox-collect.hardening.conf %{buildroot}%{_datadir}/hwbox/systemd/hwbox-collect.hardening.conf
+install -m 0644 deploy/systemd/hwbox-receiver.hardening.conf %{buildroot}%{_datadir}/hwbox/systemd/hwbox-receiver.hardening.conf
+install -m 0644 deploy/systemd/hwbox-receiver.el7.conf %{buildroot}%{_datadir}/hwbox/systemd/hwbox-receiver.el7.conf
+install -D -m 0644 deploy/systemd/85-hwbox.preset %{buildroot}/usr/lib/systemd/system-preset/85-hwbox.preset
 install -D -m 0644 deploy/hwbox.toml.example %{buildroot}%{_sysconfdir}/hwbox/hwbox.toml.example
 install -D -m 0644 deploy/providers.d.example/90-custom-json.toml.example \
     %{buildroot}%{_sysconfdir}/hwbox/providers.d/90-custom-json.toml.example
@@ -50,15 +57,68 @@ install -d -m 0750 %{buildroot}%{_sharedstatedir}/hwbox/receiver
 install -d -m 0755 %{buildroot}%{_sysconfdir}/hwbox/providers.d
 
 %post
+install -d -m 0755 /var/lib/hwbox >/dev/null 2>&1 || :
+install -d -m 0750 /var/lib/hwbox/receiver >/dev/null 2>&1 || :
+SYSTEMD_VER=""
+if command -v systemctl >/dev/null 2>&1; then
+    SYSTEMD_VER="$(systemctl --version 2>/dev/null | sed -n '1s/^systemd[[:space:]]*\([0-9][0-9]*\).*/\1/p' || true)"
+fi
+if [ -n "${SYSTEMD_VER}" ] && [ -d /etc/systemd/system ]; then
+    if [ "${SYSTEMD_VER}" -ge 235 ]; then
+        if [ -f /usr/share/hwbox/systemd/hwbox-watch.hardening.conf ]; then
+            install -d -m 0755 /etc/systemd/system/hwbox-watch.service.d
+            install -m 0644 /usr/share/hwbox/systemd/hwbox-watch.hardening.conf \
+                /etc/systemd/system/hwbox-watch.service.d/10-hwbox-hardening.conf
+        fi
+        if [ -f /usr/share/hwbox/systemd/hwbox-collect.hardening.conf ]; then
+            install -d -m 0755 /etc/systemd/system/hwbox-collect.service.d
+            install -m 0644 /usr/share/hwbox/systemd/hwbox-collect.hardening.conf \
+                /etc/systemd/system/hwbox-collect.service.d/10-hwbox-hardening.conf
+        fi
+        if [ -f /usr/share/hwbox/systemd/hwbox-receiver.hardening.conf ]; then
+            install -d -m 0755 /etc/systemd/system/hwbox-receiver.service.d
+            install -m 0644 /usr/share/hwbox/systemd/hwbox-receiver.hardening.conf \
+                /etc/systemd/system/hwbox-receiver.service.d/10-hwbox-hardening.conf
+        fi
+    else
+        if [ -f /usr/share/hwbox/systemd/hwbox-watch.el7.conf ]; then
+            install -d -m 0755 /etc/systemd/system/hwbox-watch.service.d
+            install -m 0644 /usr/share/hwbox/systemd/hwbox-watch.el7.conf \
+                /etc/systemd/system/hwbox-watch.service.d/10-hwbox-hardening.conf
+        fi
+        rm -f /etc/systemd/system/hwbox-collect.service.d/10-hwbox-hardening.conf
+        rmdir /etc/systemd/system/hwbox-collect.service.d 2>/dev/null || :
+        if [ -f /usr/share/hwbox/systemd/hwbox-receiver.el7.conf ]; then
+            install -d -m 0755 /etc/systemd/system/hwbox-receiver.service.d
+            install -m 0644 /usr/share/hwbox/systemd/hwbox-receiver.el7.conf \
+                /etc/systemd/system/hwbox-receiver.service.d/10-hwbox-hardening.conf
+        fi
+    fi
+fi
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     systemctl daemon-reload >/dev/null 2>&1 || :
+    if [ "$1" -eq 1 ]; then
+        systemctl preset hwbox-watch.service hwbox-collect.service >/dev/null 2>&1 \
+            || systemctl enable hwbox-watch.service hwbox-collect.service >/dev/null 2>&1 \
+            || :
+    fi
 fi
 
 %preun
-if [ "$1" -eq 0 ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-    systemctl --no-reload disable --now hwbox-watch.service >/dev/null 2>&1 || :
-    systemctl --no-reload disable --now hwbox-receiver.service >/dev/null 2>&1 || :
-    systemctl --no-reload disable hwbox-collect.service >/dev/null 2>&1 || :
+if [ "$1" -eq 0 ]; then
+    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+        systemctl stop hwbox-watch.service >/dev/null 2>&1 || :
+        systemctl --no-reload disable hwbox-watch.service >/dev/null 2>&1 || :
+        systemctl stop hwbox-receiver.service >/dev/null 2>&1 || :
+        systemctl --no-reload disable hwbox-receiver.service >/dev/null 2>&1 || :
+        systemctl --no-reload disable hwbox-collect.service >/dev/null 2>&1 || :
+    fi
+    rm -f /etc/systemd/system/hwbox-watch.service.d/10-hwbox-hardening.conf
+    rm -f /etc/systemd/system/hwbox-collect.service.d/10-hwbox-hardening.conf
+    rm -f /etc/systemd/system/hwbox-receiver.service.d/10-hwbox-hardening.conf
+    rmdir /etc/systemd/system/hwbox-watch.service.d 2>/dev/null || :
+    rmdir /etc/systemd/system/hwbox-collect.service.d 2>/dev/null || :
+    rmdir /etc/systemd/system/hwbox-receiver.service.d 2>/dev/null || :
 fi
 
 %postun
@@ -73,6 +133,14 @@ fi
 %{_unitdir}/hwbox-collect.service
 %{_unitdir}/hwbox-watch.service
 %{_unitdir}/hwbox-receiver.service
+%dir %{_datadir}/hwbox
+%dir %{_datadir}/hwbox/systemd
+%{_datadir}/hwbox/systemd/hwbox-watch.hardening.conf
+%{_datadir}/hwbox/systemd/hwbox-watch.el7.conf
+%{_datadir}/hwbox/systemd/hwbox-collect.hardening.conf
+%{_datadir}/hwbox/systemd/hwbox-receiver.hardening.conf
+%{_datadir}/hwbox/systemd/hwbox-receiver.el7.conf
+/usr/lib/systemd/system-preset/85-hwbox.preset
 %dir %{_sysconfdir}/hwbox
 %dir %attr(0755, root, root) %{_sysconfdir}/hwbox/providers.d
 %config(noreplace) %attr(0644, root, root) %{_sysconfdir}/hwbox/hwbox.toml.example
@@ -81,6 +149,21 @@ fi
 %dir %attr(0750, root, root) %{_sharedstatedir}/hwbox/receiver
 
 %changelog
+* Sun Dec 06 2026 hwbox Maintainers <maintainers@example.invalid> - 0.5.0-1
+- Add field-level native Linux telemetry backfill ([telemetry]
+  backfill_from_native_linux = true) with thermal_zone* fallback, primary
+  frequency non-overwrite guard, and doctor sysfs sensor summary.
+- Add full-scenario `hwbox bundle` modes (--last <N>, --live read-only host
+  snapshot, --full-ring <= 16 MiB, --incident <ID>) with unified redaction and
+  preserved zero-PSK defense, plus `hwbox analyze --ring --idle-poll` /
+  `--no-host-cmdline` and zero-subprocess `doctor` `systemd_units` check.
+- Add userspace crash storm parser (UserspaceCrashSummary) and core-kernel GPF
+  / invalid-opcode SDC heuristics (with BUG()/WARN_ON() UD2 exclusion) wired
+  into attribution, triage, analyze, and report-v1 schema.
+- Refactor systemd units to EL7 systemd 219-clean base directives with
+  version-conditional hardening drop-ins (/usr/share/hwbox/systemd/*.conf),
+  85-hwbox.preset fresh-install auto-enable, and user-drop-in-safe uninstall.
+
 * Sun Dec 06 2026 hwbox Maintainers <maintainers@example.invalid> - 0.4.1-1
 - Add stale /var/crash kdump anti-reuse (kdump_ownership.json <= 16 KiB / 32
   entries LRU / 0644 + prev_boot_start_s/prev_boot_end_s temporal causality

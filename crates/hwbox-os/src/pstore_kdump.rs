@@ -78,6 +78,57 @@ pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
     s[..end].to_string()
 }
 
+/// Retain the trailing (newest) portion of `s` within `max_bytes` UTF-8 bytes by dropping oldest
+/// leading bytes (and a partial leading line when complete newer lines exist), never panicking.
+pub(crate) fn keep_str_tail_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if max_bytes == 0 || s.is_empty() {
+        return String::new();
+    }
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let min_start = s.len() - max_bytes;
+    let mut start = min_start;
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    let tail = &s[start..];
+    if let Some(nl) = tail.find('\n') {
+        if nl + 1 < tail.len() {
+            return tail[nl + 1..].to_string();
+        }
+    }
+    tail.to_string()
+}
+
+/// Lossily decode the trailing bytes of `raw` to UTF-8 and guarantee the resulting string is at
+/// most `max_bytes` UTF-8 bytes by dropping oldest leading bytes/lines (even when invalid UTF-8
+/// expands 3x to U+FFFD), preserving the newest trailing lines intact.
+pub(crate) fn keep_tail_utf8_bytes(raw: &[u8], max_bytes: usize, truncated: bool) -> String {
+    if max_bytes == 0 || raw.is_empty() {
+        return String::new();
+    }
+    let (slice, dropped_prefix) = if raw.len() > max_bytes {
+        (&raw[raw.len() - max_bytes..], true)
+    } else {
+        (raw, truncated)
+    };
+    let mut start = 0usize;
+    while start < slice.len() && (slice[start] & 0b1100_0000) == 0b1000_0000 {
+        start += 1;
+    }
+    let text = String::from_utf8_lossy(&slice[start..]);
+    let after_partial = if dropped_prefix {
+        match text.find('\n') {
+            Some(pos) if pos + 1 < text.len() => &text[pos + 1..],
+            _ => text.as_ref(),
+        }
+    } else {
+        text.as_ref()
+    };
+    keep_str_tail_utf8_bytes(after_partial, max_bytes)
+}
+
 #[cfg(any(target_os = "linux", test))]
 const MAX_JOURNALCTL_STDERR_BYTES: usize = 64 * 1024;
 
@@ -892,20 +943,11 @@ pub fn read_mcelog_tail(sysfs: &RealSysfs) -> Option<String> {
         return None;
     }
 
-    let text = String::from_utf8_lossy(&buf);
-    let out = if truncated {
-        match text.find('\n') {
-            Some(pos) => &text[pos + 1..],
-            None => text.as_ref(),
-        }
-    } else {
-        text.as_ref()
-    };
-
+    let out = keep_tail_utf8_bytes(&buf, MAX_MCELOG_TAIL_BYTES, truncated);
     if out.is_empty() {
         None
     } else {
-        Some(out.to_string())
+        Some(out)
     }
 }
 
@@ -1378,6 +1420,46 @@ mod tests {
                 "symlink var/log/mcelog must be rejected"
             );
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_mcelog_tail_caps_invalid_utf8_expansion_and_keeps_newest_lines() {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "hwbox-mcelog-utf8-test-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("var/log")).unwrap();
+
+        let sysfs = RealSysfs::with_root(&root);
+        let mcelog_path = root.join("var/log/mcelog");
+
+        // 50 KiB of invalid 0xFF bytes expands to 150 KiB (> 64 KiB cap) under from_utf8_lossy!
+        let mut raw = Vec::with_capacity(55 * 1024);
+        for i in 0..500usize {
+            raw.extend_from_slice(&[0xFF; 100]);
+            raw.extend_from_slice(format!(" old-{i:04}\n").as_bytes());
+        }
+        raw.extend_from_slice(b"Hardware event. MCE newest-tail-marker\n");
+        fs::write(&mcelog_path, &raw).unwrap();
+
+        let tail = read_mcelog_tail(&sysfs).expect("invalid-utf8 mcelog tail");
+        assert!(
+            tail.len() <= MAX_MCELOG_TAIL_BYTES,
+            "mcelog tail exceeded 64 KiB cap after lossy UTF-8 expansion: {} bytes",
+            tail.len()
+        );
+        assert!(
+            tail.ends_with("Hardware event. MCE newest-tail-marker\n"),
+            "newest line must be preserved at tail"
+        );
+        assert!(
+            !tail.contains("old-0000"),
+            "oldest lines must be dropped from the front"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

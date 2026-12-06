@@ -5,7 +5,7 @@
 [English](README.md) | 简体中文
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Version: 0.4.1](https://img.shields.io/badge/Version-0.4.1-brightgreen.svg)](CHANGELOG.md)
+[![Version: 0.5.0](https://img.shields.io/badge/Version-0.5.0-brightgreen.svg)](CHANGELOG.md)
 
 `hwbox` 是面向 Linux 服务器与工作站的单文件静态 Rust 二进制工具。它以极低开销常驻运行，将宕机前的功耗、温度、频率、电压与降频告警遥测持续写入固定大小的本地环形缓冲区（并支持加密认证的远程 UDP 实时镜像）；在机器异常重启后的下次启动早期自动汇聚固件、内核与 BMC 多源证据，按确定性的 **P0–P4** 优先级体系裁决重启根因，并提供一键故障诊断报告与默认脱敏的支持诊断包。
 
@@ -41,7 +41,7 @@
 | **安全的 IPMI 与 NVMe 探测** | `/dev/ipmi0` 禁用主动事件队列（`IPMICTL_SET_GETS_EVENTS_CMD(0)`），仅白名单允许 6 条只读命令（单条超时 `2 s`，单次会话总上限 `15 s`）。NVMe 以 `O_RDONLY \| O_CLOEXEC` 打开 `/dev/nvme*` 并强制置位 `RAE=1`（CDW10 bit 15），绝不清除 SMART/Error Log 异步事件。 |
 | **内存安全边界** | `hwbox-proto`、`hwbox-decode`、`hwbox-cli` 及 `examples/` 强制启用 `#![forbid(unsafe_code)]`；仅 `hwbox-os` 保留经审计的底层 OS/ioctl `unsafe` 封装（零 `transmute`，零内联 `asm!`）。 |
 | **零重型运行时依赖** | 单文件静态链接 `x86_64-unknown-linux-musl` ELF64 二进制（`lto = "fat"`、`panic = "abort"`）；无异步运行时（无 `tokio`/`async-std`）、无 SQLite、零 `glibc` 动态库依赖。 |
-| **受控资源占用与沙箱** | `hwbox-watch.service` 强制 `MemoryMax=64M`、`CPUQuota=5%`、`ProtectSystem=strict`、`ProtectHome=true`、`PrivateTmp=true`、`NoNewPrivileges=true`；`hwbox-receiver.service` 额外施加 `PrivateDevices=true`、`LockPersonality=true`、`CapabilityBoundingSet=`、`RestrictAddressFamilies=AF_INET AF_INET6` 及 `MemoryMax=128M`。 |
+| **受控资源占用与沙箱** | 主单元文件（`hwbox-{watch,collect,receiver}.service`）严格仅保留全版本 `systemd 219–256` 通用指令（`ProtectSystem=full`、`ProtectHome=true`、`PrivateTmp=true`、`NoNewPrivileges=true`、`CPUQuota=5%`、`RuntimeDirectory=hwbox`；接收端额外施加 `PrivateDevices=true`、`CapabilityBoundingSet=`、`RestrictAddressFamilies=AF_INET AF_INET6`）。安装脚本按本机 systemd 版本自动从 `/usr/share/hwbox/systemd/` 部署 `10-hwbox-hardening.conf` drop-in：`systemd >= 235` 启用完整强化（`MemoryMax=64M/128M`、`ProtectSystem=strict`、`StateDirectory`、`ReadWritePaths`、`LockPersonality=true`、`AmbientCapabilities=`），EL7 `systemd < 235` 自动部署 `MemoryLimit=64M/128M`（CentOS 7.9 零解析告警）。 |
 | **跨发行版 8 系统矩阵兼容** | CI 端到端容器验证覆盖 **8 个主流发行版**（`tests/distro_smoke.sh`）：CentOS 7.9、Rocky Linux 8、Rocky Linux 9、Rocky Linux 10（RPM 采用 `w2.xzdio` 压缩与 `AutoReqProv: no`）、Debian 12、Ubuntu 22.04、Ubuntu 24.04、Ubuntu 26.04（DEB 采用 `-Zxz`）。 |
 
 ---
@@ -113,11 +113,14 @@
 - **如何阅读 `hwbox triage` 归因输出**：
   - **`[1/6] VERDICT & CONFLICTS`** 会输出 `Attribution: <类别> (confidence=<级别>, scores: sw=.. oc=.. stock=.. ops=..)`、`Attr Reason:` 以及按权重绝对值排序的前 5 条带符号 `Attr Evidence`（如 `+35 oc_posture_active`、`+25 oc_load_waveform`、`-45 oc_contradicted_by_peripheral`）。
   - **`[2/6] BOOT CONTINUITY`** 在存在历史事件时追加跨启动 `History Pattern:`（有界扫描最多 `10` 条历史事件并按崩溃启动周期去重）。
-  - **`[3/6] HARDWARE RESET & BMC`** 追加 `OC Posture:`（姿态与触发信号；正常 Turbo/PBO 睿频绝不单独误判为 `overclocked`）、`Hardware Health:`（`ECC | NVMe | PCIe | PSU | ThermalMargin` 排除清单），以及非空时的 `MCA Faults:` 与 `Software Faults:` 摘要。
+  - **`[3/6] HARDWARE RESET & BMC`** 追加 `OC Posture:`（姿态与触发信号；正常 Turbo/PBO 睿频绝不单独误判为 `overclocked`）、`Hardware Health:`（`ECC | NVMe | PCIe | PSU | ThermalMargin` 排除清单），以及非空时的 `MCA Faults:`、`Software Faults:` 与 `Userspace Crashes:`（`v0.5.0+`）摘要。
   - **`[4/6] PRE-DEATH BLACKBOX`** 自动按实际自适应窗口展示 `{slope_window_s}s dPkg Power` / `dCPU Busy` 以及 `Load Waveform:`。
 
-### 核心取证精度保证（v0.4.1）
+### 核心取证精度保证（v0.5.0）
 
+- **用户态崩溃风暴检测与核心内核 GPF / 非法指令 SDC 扩展（`v0.5.0`）**：
+  - **用户态崩溃风暴（`report.userspace_crashes`）**：跨重叠日志源扫描内核输出的 `SIGSEGV`（`segfault at ...`）、`SIGILL`（`trap invalid opcode` / `unhandled signal 4`）与 `SIGBUS`（`unhandled signal 7` / `trap bus error`）记录（跨源去重相同行，同时保留同源内的重复崩溃计数）。严格将空指针解引用（`addr < 0x10000`）排除出 `pointer_anomaly_count`，仅在满足三条严苛防误报阈值之一时置位 `suspected_hw_storm = true`：（1）`>= 2` 个不同二进制崩溃（`multi_binary_crash_storm`），（2）`sigill_count >= 2`（`repeated_invalid_opcode`），或（3）`total_crashes >= 3 && pointer_anomaly_count >= 1`（`repeated_crash_with_pointer_anomaly`）。单一应用反复空指针崩溃绝不会误报硬件风暴；确认风暴后在无外设/过热缺陷前提下叠加 `+20 oc_userspace_crash_storm` 与 `+15 stock_userspace_crash_storm` 归因权重，且绝不覆盖 P1/P2/P3 裁决。
+  - **核心内核 GPF 与孤立非法指令 SDC**：在 `software_fault.rs` 纯核心内核场景（`culprit_module == None`）下新增 `non_canonical_gpf_core_kernel`（在内核态 `general protection fault:` 上扫描 `CR2` 与 `RAX`..`R15` 通用寄存器，严格排除用户态 `traps: ... general protection fault`）与 `invalid_opcode_core_kernel`（孤立内核态 `invalid opcode: 0000`，强制执行 **`±10` 行 `BUG()` / `WARN_ON()` / `cut here` `UD2` 排除守卫**，防止内核主动软件断言误触发硬件 SDC）。
 - **纯核心内核指针静默损坏（SDC）启发式与两级模块归责（`v0.4.1`）**：将 Oops 向前扫描窗口扩展至 40 行并同时解析现代 `RIP:` 与旧版 EL7 `IP:` 行；`culprit_module` 严格按两级提取（先取故障 IP 行尾 `[module]`，否则取 `Call Trace:` 首个有效 `[module]`，彻底移除易误甩锅的 `Modules linked in:` 回退，纯核心内核崩溃显式输出 `module=core_kernel`）。对纯核心内核 Oops（`culprit_module == None`、规范高半区内核栈 `RSP >= 0xffff_8000_0000_0000`）在严格排除空指针解引用（`CR2 < 0x10000`）的前提下，识别高 32 位清零（`upper_32bit_zeroed_stack_ptr`）与单比特翻转（`single_bit_flip_kernel_ptr`）两类硬件 SDC 指针特征，置位 `suspected_hw_corruption = true`（输出 `[SUSPECTED_HW_SDC: ...]`）并将归因权重从 `+70` 纯软件替换为均衡分摊权重（`+25 sw / +25 oc / +20 stock`），防止硬件 Vmin/SDC 不稳被误判为 `software_kernel (high)`。
 - **陈旧 `/var/crash` Kdump 防复用机制（`v0.4.1`）**：结合跨启动归属台账（`<state_dir>/kdump_ownership.json`，上限 `<= 16 KiB`、最多 32 条 LRU、权限 `0644`）与基于 `boot_continuity`（`prev_boot_start_s` / `prev_boot_end_s`）的因果时间窗过滤。对已归属更早启动、或早于上次启动起点 `> 60 s`、或早于上次启动结束 `> 10 分钟`的历史 `/var/crash` 目录实施全链路排除，杜绝残留转储污染后续无关重启并误判 `P3`，同时将忽略条目审计记录在 `report.stale_kdump_ignored` 与 `triage`/`analyze` 的 `Stale Kdump:` 行中（同启动 `collect --force` 仍正常允许当前启动归属的转储）。
 - **低延迟内核启动参数识别、部分默频基线降权与标记帧跳过（`v0.4.1`）**：以纯安全 Rust 读取 `/proc/cmdline`（上限 `<= 8 KiB`），自动检测 `idle=poll`、`mce=ignore_ce`、`nmi_watchdog=0`、`nosoftlockup` 与 `noht`（写入 `report.kernel_cmdline_flags` 并在零子进程 `hwbox doctor` 与 `triage` 中提示）。开启 `idle=poll` 且缺失真实 `pkg_power_w` 遥测时自动抑制 `~100%` 利用率导致的 `steady_high_load` 误判；在 EL7 等缺少 RAPL 功耗遥测的旧内核上记录 `OcPosture.power_baseline_observed = false` 并自动调降部分默频归因权重（`-10 / +10`，对比完整默频 `-30 / +25`）；统一 `doctor` 与 `collect` 的 APEI/HEST Firmware-First `pcie_aer` 判定；并在 `api status` 与 `analyze --ring` 解析 `active_provider_kind`/`provider_state` 时自动跳过末尾生命周期标记帧。
@@ -146,9 +149,9 @@
 ## 3. 安装部署
 
 每个发布版本均提供 `x86_64` Linux 预编译包及 `SHA256SUMS` 校验清单：
-- RPM 包：`hwbox-0.4.1-1.x86_64.rpm`（CentOS 7.9、Rocky Linux 8/9/10、RHEL 7–10、AlmaLinux）
-- DEB 包：`hwbox_0.4.1-1_amd64.deb`（Debian 12+、Ubuntu 22.04 / 24.04 / 26.04）
-- 静态二进制压缩包：`hwbox-0.4.1-x86_64-unknown-linux-musl.tar.gz`（任意 Linux `x86_64` 内核，零 `glibc` 依赖）
+- RPM 包：`hwbox-0.5.0-1.x86_64.rpm`（CentOS 7.9、Rocky Linux 8/9/10、RHEL 7–10、AlmaLinux）
+- DEB 包：`hwbox_0.5.0-1_amd64.deb`（Debian 12+、Ubuntu 22.04 / 24.04 / 26.04）
+- 静态二进制压缩包：`hwbox-0.5.0-x86_64-unknown-linux-musl.tar.gz`（任意 Linux `x86_64` 内核，零 `glibc` 依赖）
 
 安装前建议先校验 SHA-256：
 
@@ -160,27 +163,28 @@ sha256sum -c SHA256SUMS --ignore-missing
 
 ```bash
 # Rocky Linux 8/9/10 或 RHEL 8+
-sudo dnf install ./hwbox-0.4.1-1.x86_64.rpm
+sudo dnf install ./hwbox-0.5.0-1.x86_64.rpm
 
 # CentOS 7.9
-sudo yum localinstall ./hwbox-0.4.1-1.x86_64.rpm
+sudo yum localinstall ./hwbox-0.5.0-1.x86_64.rpm
 ```
 
 ### 方式 B：DEB 安装（Debian 12 / Ubuntu 22.04–26.04）
 
 ```bash
-sudo apt install ./hwbox_0.4.1-1_amd64.deb
+sudo apt install ./hwbox_0.5.0-1_amd64.deb
 # 或直接使用 dpkg（零外部运行时依赖）：
-sudo dpkg -i ./hwbox_0.4.1-1_amd64.deb
+sudo dpkg -i ./hwbox_0.5.0-1_amd64.deb
 ```
 
 ### 方式 C：静态 musl 压缩包（`install.sh` / `uninstall.sh`）
 
 ```bash
-tar -xzf hwbox-0.4.1-x86_64-unknown-linux-musl.tar.gz
-cd hwbox-0.4.1-x86_64-unknown-linux-musl
+tar -xzf hwbox-0.5.0-x86_64-unknown-linux-musl.tar.gz
+cd hwbox-0.5.0-x86_64-unknown-linux-musl
 
-# 安装 /usr/bin/hwbox、/etc/hwbox 示例配置、状态目录及 systemd 单元
+# 安装 /usr/bin/hwbox、/etc/hwbox 示例配置、状态目录、systemd 单元、
+# 按版本自适应的加固 drop-in 及 85-hwbox.preset 预设。
 # 加上 --enable 可立即启用 hwbox-collect.service 并启动 hwbox-watch.service
 sudo ./deploy/packaging/install.sh --enable
 ```
@@ -188,13 +192,13 @@ sudo ./deploy/packaging/install.sh --enable
 `install.sh` 支持的参数：
 - `--bin PATH`：指定 `hwbox` 二进制路径（默认自动探测解压目录或 `target/`）
 - `--prefix DIR`：安装前缀（默认 `/usr`）
-- `--enable`：启用 `hwbox-collect.service` 并启用且立即启动 `hwbox-watch.service`（`hwbox-receiver.service` 默认保持禁用）
+- `--enable`：应用 `85-hwbox.preset`（或启用 `hwbox-collect.service` 与 `hwbox-watch.service`）并立即启动 `hwbox-watch.service`（`hwbox-receiver.service` 默认保持禁用）
 - `--no-systemd`：跳过安装 systemd 单元文件与调用 `systemctl`
 
 卸载压缩包安装：
 
 ```bash
-sudo ./deploy/packaging/uninstall.sh          # 保留 /etc/hwbox 与 /var/lib/hwbox 数据
+sudo ./deploy/packaging/uninstall.sh          # 保留 /etc/hwbox、/var/lib/hwbox 及用户自定义 drop-in
 sudo ./deploy/packaging/uninstall.sh --purge  # 同时彻底清理 /etc/hwbox 与 /var/lib/hwbox
 ```
 
@@ -210,22 +214,28 @@ rustup target add x86_64-unknown-linux-musl
 cargo build --release --locked --target x86_64-unknown-linux-musl -p hwbox-cli
 ```
 
-### 启用核心 systemd 服务（RPM / DEB 安装后）
+### Systemd 按版本加固 Drop-in 与全新安装自动启用预设（`v0.5.0+`）
 
-RPM 与 DEB 安装包默认只安装 systemd 单元而不自动拉起服务，方便你在启用前先审阅 `/etc/hwbox/hwbox.toml.example`。按以下命令激活持续黑匣子记录与启动早期取证：
+RPM 与 DEB 安装包提供 **EL7 `systemd 219` 零告警**主单元文件，并配套 `/usr/share/hwbox/systemd/*.conf` 加固模板与 `/usr/lib/systemd/system-preset/85-hwbox.preset`：
+
+- **按版本自动部署 Drop-in**：安装脚本检测本机 `systemctl --version` 后，自动向 `/etc/systemd/system/hwbox-{watch,collect,receiver}.service.d/10-hwbox-hardening.conf` 部署对应模板（`systemd >= 235` 使用含 `MemoryMax` / `ProtectSystem=strict` / `StateDirectory` / `ReadWritePaths` 的 `*.hardening.conf`；EL7 `systemd < 235` 使用含 `MemoryLimit` 的 `*.el7.conf`）。卸载时**仅**清理 `10-hwbox-hardening.conf` 与空 `.service.d` 目录，绝不删除用户自定义的 `override.conf` 等覆盖文件。
+- **仅全新安装自动启用（`85-hwbox.preset`）**：在运行 systemd 的宿主机上执行**全新** RPM/DEB 安装时，自动执行 `systemctl preset hwbox-watch.service hwbox-collect.service`（失败时回退 `systemctl enable`）启用两个核心服务，并保持 `hwbox-receiver.service` 禁用。**覆盖升级绝不改变你原有的启用或运行状态。**
+- 全新安装后可直接启动 `hwbox-watch.service`（或先审阅 `/etc/hwbox/hwbox.toml.example` 再启动）：
 
 ```bash
 # 可选：按需复制并自定义主配置文件
 sudo cp /etc/hwbox/hwbox.toml.example /etc/hwbox/hwbox.toml
 
-# 启用启动早期取证服务（下次开机自动运行一次）
-sudo systemctl enable hwbox-collect.service
+# 立即启动 1 Hz 持续遥测黑匣子守护进程
+sudo systemctl start hwbox-watch.service
 
-# 启用并立即启动 1 Hz 持续遥测黑匣子守护进程
+# 若处于离线镜像或宿主机覆盖了默认 preset，可显式启用两项服务：
+sudo systemctl enable hwbox-collect.service
 sudo systemctl enable --now hwbox-watch.service
 
-# 检查服务状态
+# 检查服务状态与零子进程宿主机就绪度
 systemctl status hwbox-watch.service
+sudo hwbox doctor
 ```
 
 > **提示**：`hwbox-receiver.service` 仅需在集中接收远程 UDP 黑匣子镜像的汇聚节点上启用（见[第 7 节](#7-远程-udp-镜像与集中接收端hwbox-receiverservice)），普通计算节点保持默认禁用即可。
@@ -267,7 +277,7 @@ sudo hwbox bundle --redact
 ```
 
 - `hwbox triage` 在当前启动尚未采集时会自动执行一次幂等采集（否则严格零写入只读），依次呈现根因裁决、启动连续性、硬件复位与 BMC 摘要、临终前 10 秒黑匣子遥测、上次启动尾部日志与 `doctor` 告警。
-- `hwbox bundle --redact` 将 `SUMMARY.txt`、`report.json`、有界 `raw/` 证据快照、`doctor.json`、`api_status.json` 及脱敏配置打包为确定性 `.tar.gz` 压缩包（例如 `hwbox-bundle-redacted-host-<incident_id>.tar.gz`），并在输出中附带 SHA-256 校验值与一键检视命令。
+- `hwbox bundle --redact` 将 `SUMMARY.txt`、`report.json`、有界 `raw/` 证据快照、`doctor.json`、`api_status.json` 及脱敏配置打包为确定性 `.tar.gz` 压缩包（例如 `hwbox-bundle-redacted-host-<incident_id>.tar.gz`），并在输出中附带 SHA-256 校验值与一键检视命令。若遇到连续多次重启故障或机器尚未重启但已出现不稳定征兆，可直接使用 `sudo hwbox bundle --last 5 --redact` 或 `sudo hwbox bundle --live --redact`（详见[第 5.2 节](#52-hwbox-bundle--全场景一键离线支持诊断包)）。
 
 ---
 
@@ -296,41 +306,53 @@ sudo hwbox triage [OPTIONS]
 - 固定按顺序输出 6 个结构化模块：
   1. **Verdict & Conflicts**：裁决优先级（`P0`–`P4`）、根因类别、置信度、`recovered_via`、证据冲突说明、已忽略的历史 `/var/crash` 审计行 `Stale Kdump:`（`v0.4.1+`），以及 `v0.4.0+` **Attribution**（主归因、置信度、4 路评分、`Attr Reason` 与前 5 条带符号 `Attr Evidence`）。
   2. **Boot Continuity**：上一次启动 ID、当前启动 ID、上次启动最后活跃时间、本次启动起始时间、估算宕机间隔，以及存在历史事件时的跨启动 **History Pattern**。
-  3. **Hardware Reset & BMC**：芯片组复位寄存器（AMD FCH `S5_RESET_STATUS` / Intel PCH / watchdog）、BMC SEL 摘要（含双时钟标注）、`/dev/ipmi0` 缺失时的带外提示、`Kernel Cmdline:` 诊断影响参数（`v0.4.1+`），以及 **OC Posture**、**Hardware Health**、**MCA Faults** 与 **Software Faults**（纯核心内核崩溃显式标出 `module=core_kernel`，触发 SDC 启发式时附加 `[SUSPECTED_HW_SDC: <reason>]`）。
+  3. **Hardware Reset & BMC**：芯片组复位寄存器（AMD FCH `S5_RESET_STATUS` / Intel PCH / watchdog）、BMC SEL 摘要（含双时钟标注）、`/dev/ipmi0` 缺失时的带外提示、`Kernel Cmdline:` 诊断影响参数（`v0.4.1+`），以及 **OC Posture**、**Hardware Health**、**MCA Faults**、**Software Faults**（纯核心内核崩溃显式标出 `module=core_kernel`，触发 SDC 启发式时附加 `[SUSPECTED_HW_SDC: <reason>]`）与 **Userspace Crashes**（`v0.5.0+`，展示信号计数、不同二进制列表及触发硬件风暴时的 `[SUSPECTED_HW_SDC: <storm_reason>]`）。
   4. **Pre-Death Blackbox (Last 10s)**：临终前 10 秒功耗、CPU/DIMM/VRM 温度、频率、电压、利用率、自适应 `{slope_window_s}s` 功率/CPU 变化率、**Load Waveform**、降频告警标志（显式区分 `(none)` 与 `(not reported by provider)`）、缺失指标清单，以及启用 `--frames [N]` 时的逐帧表格。
   5. **Prev Boot Last Words**：经过重复刷屏行折叠处理后的上次启动内核/系统日志遗言。
   6. **Doctor Warnings**：零子进程方式检测出的宿主机取证能力告警。
 
 ---
 
-### 5.2 `hwbox bundle` — 自包含离线支持诊断包
+### 5.2 `hwbox bundle` — 全场景一键离线支持诊断包
 
 ```bash
 sudo hwbox bundle [latest|<incident_id>] [OPTIONS]
 ```
 
+#### 全场景一键打包速查表（`v0.5.0+`）
+
+| 排障场景 | 推荐命令 | 归档根目录与核心内容 |
+| :--- | :--- | :--- |
+| **单次宕机取证（默认）** | `sudo hwbox bundle --redact` | `<incident_id>/`：`SUMMARY.txt`、`report.json`、`raw/*`、`doctor.json`、`api_status.json`、脱敏配置 |
+| **导出指定历史事件** | `sudo hwbox bundle --incident <ID> --redact` | `<incident_id>/`：对指定已落盘历史事件执行纯只读导出 |
+| **连续多次重启系列故障** | `sudo hwbox bundle --last 5 --redact` | `hwbox-bundle-last{N}-{YYYYMMDDTHHMMSSZ}/`：`INDEX.txt`、`index.json`（`BundleIndexV1`）、跨事件统一脱敏、`incidents/<id>/{SUMMARY.txt, report.json, raw/*}` |
+| **在运行主机不稳（尚未重启）** | `sudo hwbox bundle --live --redact` | `hwbox-live-{YYYYMMDDTHHMMSSZ}-{boot8}/`：**严格只读零写入**（绝不修改 `incidents/` / `kdump_ownership.json` / `last_boot_id`），含 `LIVE_SUMMARY.txt`、`live_report.json`（`LiveSnapshotV1`）、`raw/live_kernel_tail.log`（`<= 256 KiB`）、`raw/mcelog_tail.log`、`raw/blackbox_live_tail.ring` |
+| **附加完整跨启动黑匣子环形文件** | `sudo hwbox bundle --last 3 --full-ring --redact` | 在以上任意模式中额外附带 `raw/blackbox_full.ring`（`<= 16 MiB` 常规非符号链接）与 `raw/blackbox_boots.txt` |
+
+#### 完整选项说明
+
 | 选项 | 说明 |
 | :--- | :--- |
-| `[latest\|<incident_id>]` | 目标事件（默认 `latest`）。除非指定 `--no-collect` 或显式事件 ID，否则当前启动未采集时会自动采集一次。 |
-| `-o`、`--output <PATH>` | 指定输出 `.tar.gz` 路径。缺省时在当前目录生成 `hwbox-bundle-redacted-host-<id>.tar.gz`（`--redact`）或 `hwbox-bundle-<host>-<id>.tar.gz`（`--raw-id`）；当前目录不可写时自动回退至 `/tmp/`。 |
-| `--redact` | **默认模式（安全优先）**。自动将 `report.json`、`SUMMARY.txt`、`raw/` 与配置文件中的主机名（替换为 `REDACTED-HOST`）、序列号等敏感标识脱敏。 |
+| `[latest\|<incident_id>]` | 目标事件（默认 `latest`）。除非指定 `--no-collect` 或显式事件 ID，否则当前启动未采集时会自动采集一次。与 `--last`、`--live` 互斥。 |
+| `--incident <ID>` | 显式指定目标事件 ID（与位置参数 `<incident_id>` 等价；与 `--last`、`--live` 互斥）。 |
+| `--last <1..=10>` | 将最近最多 `N` 条已落盘事件（`1`–`10`）打包为跨启动联合诊断包，自动生成 `INDEX.txt` 与 `index.json`（`BundleIndexV1`）；未指定 `--no-collect` 且当前启动未采集时自动采集一次。与 `--live` 及显式事件 ID 互斥。 |
+| `--live` | 采集**严格只读**的运行中主机现场诊断快照，绝不触碰或写入 `incidents/`、`kdump_ownership.json` 或 `last_boot_id`。适合主机出现用户态段错误风暴、MCE/EDAC 告警或过热降频但尚未重启时的现场留证。与 `--last` 及显式事件 ID 互斥。 |
+| `--full-ring` | 附加完整的 `<state_dir>/blackbox.ring`（严格校验常规非符号链接且 `<= 16 MiB`）为 `raw/blackbox_full.ring`，并生成多启动清单 `raw/blackbox_boots.txt`。可与单事件、`--last <N>` 或 `--live` 任意组合。 |
+| `-o`、`--output <PATH>` | 指定输出 `.tar.gz` 路径。缺省时在当前目录生成自动命名归档；当前目录不可写时自动回退至 `/tmp/`。 |
+| `--redact` | **默认模式（安全优先）**。统一脱敏所有文本与 JSON 中的主机名（替换为 `REDACTED-HOST`）、序列号（含 `INDEX.txt`、`LIVE_SUMMARY.txt`、`raw/*.log` 与 `blackbox_boots.txt`）并剔除含序列号的二进制表（附 `REDACTION_NOTICE.txt`）。 |
 | `--raw-id` | 保留原始主机名与硬件序列号，便于内部机房排障（与 `--redact` 互斥）。 |
 | `--no-collect` | 禁止触发自动采集，仅对已落盘的历史事件打包。 |
 | `--config <PATH>` | 指定配置文件路径（覆盖 `/etc/hwbox/hwbox.toml`）。 |
 | `--state-dir <DIR>` | 指定状态目录（覆盖 `/var/lib/hwbox`）。 |
 
-**归档结构（确定性元数据 `mtime=0`、`uid=0`、`gid=0`，根目录为 `<incident_id>/`）**：
-- `SUMMARY.txt` — 无需 JSON 工具即可直接阅读的人类可读诊断摘要。
-- `report.json` — 完整事件报告，符合 [schemas/report-v1.schema.json](schemas/report-v1.schema.json)。
-- `raw/*` — 随事件保存的有界原始证据快照（`blackbox_prev_tail.ring`、`prev_boot_journal_tail.log`、`prev_boot_kernel_err.log`、`curr_boot_kernel_head.log`、`wtmp_recent.json`、`hwmon_snapshot.txt`）。
-- `doctor.json` — 零子进程宿主机诊断检查快照。
-- `api_status.json` — 实时环形文件与遥测数据源状态快照。
-- `config_redacted.toml` — 敏感目标地址与路径脱敏后的生效 `hwbox.toml`。
-- `providers_redacted/*.toml` — 敏感参数脱敏后的已加载 drop-in 配置。
+**归档结构（确定性元数据 `mtime=0`、`uid=0`、`gid=0`）**：
+- **单事件模式（`<incident_id>/`）**：`SUMMARY.txt`、`report.json`（符合 [schemas/report-v1.schema.json](schemas/report-v1.schema.json)）、`raw/*`（6 份有界原始快照）、`doctor.json`、`api_status.json`、`config_redacted.toml`、`providers_redacted/*.toml`（加 `--full-ring` 时额外包含 `raw/blackbox_full.ring` 与 `raw/blackbox_boots.txt`）。
+- **多事件模式（`hwbox-bundle-last{N}-{YYYYMMDDTHHMMSSZ}/`）**：`INDEX.txt`（跨事件时间线总表 `Seq | Incident ID | Boot ID | Verdict | Attribution | OC Posture | SDC | Summary` + 历史模式 + `doctor` 告警）、`index.json`（`BundleIndexV1`）、共享 `doctor.json` / `api_status.json` / `config_redacted.toml` / `providers_redacted/*.toml`、各事件子目录 `incidents/<id>/{SUMMARY.txt, report.json, raw/*}`，以及可选 `raw/blackbox_full.ring` 与 `raw/blackbox_boots.txt`。
+- **在线快照模式（`hwbox-live-{YYYYMMDDTHHMMSSZ}-{boot8}/`）**：`LIVE_SUMMARY.txt`（6 大模块：宿主机与运行时间、在线内核与用户态 SDC、硬件健康与超频姿态、在线黑匣子尾部、`doctor` 告警、内核启动参数）、`live_report.json`（`LiveSnapshotV1`）、`doctor.json`、`api_status.json`、`config_redacted.toml`、`providers_redacted/*.toml`、`raw/live_kernel_tail.log`（`<= 256 KiB`）、`raw/mcelog_tail.log`（`<= 64 KiB`，若存在）、`raw/blackbox_live_tail.ring`（当前启动最近约 5 分钟 / 最多 600 帧），以及可选 `raw/blackbox_full.ring` 与 `raw/blackbox_boots.txt`。
 
-> **绝对零读取 PSK 密钥防泄漏保证**：无论传入何种选项（**包括 `--raw-id`**），`hwbox bundle` **绝不**打开或读取 `remote_udp.psk_file`。`config_redacted.toml` 与 `doctor.json` 仅通过 `symlink_metadata()` 检查密钥文件是否存在及权限位（如 `0600`），从机制上彻底杜绝预共享密钥进入支持包。
+> **绝对零读取 PSK 密钥防泄漏保证**：无论传入何种模式或选项（**包括 `--last`、`--live`、`--full-ring` 与 `--raw-id`**），`hwbox bundle` **绝不**打开或读取 `remote_udp.psk_file`。`config_redacted.toml` 与 `doctor.json` 仅通过 `symlink_metadata()` 检查密钥文件是否存在及权限位（如 `0600`），从机制上彻底杜绝预共享密钥进入支持包。
 
-打包完成后，`hwbox bundle` 会打印文件路径、字节大小、SHA-256 摘要以及即抄即用的查验命令（`tar -tzf <path> && tar -xOzf <path> <incident_id>/SUMMARY.txt`）。
+打包完成后，`hwbox bundle` 会打印文件路径、字节大小、SHA-256 摘要以及即抄即用的查验命令（`tar -tzf <path> && tar -xOzf <path> <root>/<SUMMARY|INDEX|LIVE_SUMMARY>.txt`）。
 
 ---
 
@@ -344,7 +366,7 @@ sudo hwbox bundle [latest|<incident_id>] [OPTIONS]
 sudo hwbox analyze [latest|<incident_id>] [--state-dir DIR] [--config PATH] [--json]
 ```
 
-输出完整根因裁决、置信度、冲突列表、多源相关性分析、时间线、主/次证据列表、`blackbox_tail_summary` 及 `SilentResetSummary`（如适用）。加 `--json` 输出结构化 JSON。
+输出完整根因裁决、置信度、冲突列表、多源相关性分析、时间线、主/次证据列表、`Userspace Crashes:`（`v0.5.0+`，存在时输出）、`blackbox_tail_summary` 及 `SilentResetSummary`（如适用）。加 `--json` 输出结构化 JSON。
 
 #### 模式 2：离线黑匣子环形文件解析（`--ring`）
 
@@ -369,12 +391,15 @@ sudo hwbox analyze --ring /var/lib/hwbox/blackbox.ring --boot-hash 0x1a2b3c4d5e6
 | `--boot-hash <HEX>` | 按十六进制启动哈希选中特定启动（支持带或不带 `0x` 前缀）。 |
 | `--tail-sec <1..300>` | 尾部统计窗口时长（单位秒，默认 `10`）。 |
 | `--dump-frames [N]` | 以表格形式打印选中启动最后 `N` 帧的逐帧遥测（默认 `15`，最大 `120`）。 |
+| `--idle-poll` | 对离线 `.ring` 文件显式启用 `idle=poll` 负载波形防误判守卫（需配合 `--ring`）。 |
+| `--no-host-cmdline` | 分析本机默认 `<state_dir>/blackbox.ring` 时禁用本机 `/proc/cmdline` `idle=poll` 自动探测（需配合 `--ring`）。 |
 | `--json` | 输出结构化 JSON 报告。 |
 
 **输出解读要点**：
 - 若当前遥测源未上报某项指标（`presence_mask` 对应位为 `0`），界面一律显示 `-`，绝不伪造 `0`。
 - `Throttle Flags` 严格区分 `0x00000000 (none)`（遥测源已上报降频状态且无告警）与 `0x00000000 (not reported by provider)`（`PRESENCE_THROTTLE` 未置位）。
 - `Missing Metrics` 会明确列出选中窗口内缺失的各项指标，方便运维一眼识别监控覆盖缺口。
+- **本机 `/proc/cmdline` `idle=poll` 自动守卫（`v0.5.0+`）**：当 `--ring` 指向本机默认 `<state_dir>/blackbox.ring` 且未传入 `--idle-poll` 或 `--no-host-cmdline` 时，`hwbox` 会读取本机 `/proc/cmdline` 并在存在 `idle=poll` 时自动应用波形守卫，在 `Load Waveform:` 行附加 `(host /proc/cmdline idle=poll applied)` 标注（JSON 中同步输出 `idle_poll_applied` 与 `host_cmdline_idle_poll_applied`）。分析他机离线 `.ring` 文件时绝不受本机启动参数干扰，除非显式传入 `--idle-poll`。
 
 ---
 
@@ -417,7 +442,7 @@ sudo hwbox doctor [--config PATH] [--json] [--state-dir DIR] [--test-providers]
 | `--config <PATH>` | 指定配置文件路径（覆盖 `/etc/hwbox/hwbox.toml`）。 |
 | `--state-dir <DIR>` | 指定状态目录（覆盖 `/var/lib/hwbox`）。 |
 
-- **默认零子进程**：不带 `--test-providers` 时不启动任何外部子进程，安全检查 `/dev/ipmi0`、ACPI `BERT`/`data/BERT`、`pstore`、`kdump`、持久化 `journald`、EDAC、PCIe AER（检测到 APEI/HEST Firmware-First 接管时自动将缺失内核 sysfs AER 降级为 `info`，与 `collect` 共享同一套探测函数）、`watchdog`、`lockdown`、`kernel_cmdline`（`v0.4.1+`：识别 `idle=poll`、`mce=ignore_ce`、`nmi_watchdog=0`、`nosoftlockup`、`noht` 等影响诊断的启动参数并以 `info` 提示）、`blackbox_ring`、`remote_udp`（独立执行 `hwbox doctor` 时校验 `0600` 权限及 `>= 16` 字节 PSK 长度，而 `hwbox bundle` 内嵌检查严格仅走元数据，对 `psk_file` 零 `open()`/`read()` 系统调用）以及数据源注册链。
+- **默认零子进程**：不带 `--test-providers` 时不启动任何外部子进程，安全检查 `/dev/ipmi0`、ACPI `BERT`/`data/BERT`、`pstore`、`kdump`、持久化 `journald`、EDAC、PCIe AER（检测到 APEI/HEST Firmware-First 接管时自动将缺失内核 sysfs AER 降级为 `info`，与 `collect` 共享同一套探测函数）、`watchdog`、`lockdown`、`kernel_cmdline`（`v0.4.1+`：识别 `idle=poll`、`mce=ignore_ce`、`nmi_watchdog=0`、`nosoftlockup`、`noht` 等影响诊断的启动参数并以 `info` 提示）、`systemd_units`（`v0.5.0+`：纯文件系统只读检查，未安装单元时报 `info`，`hwbox-watch.service` 与 `hwbox-collect.service` 均已在 `multi-user.target.wants` 启用时报 `ok`，缺任一项时报 `warn` 并给出精确的 `systemctl enable` 修复命令）、`blackbox_ring`、`remote_udp`（独立执行 `hwbox doctor` 时校验 `0600` 权限及 `>= 16` 字节 PSK 长度，而 `hwbox bundle` 内嵌检查严格仅走元数据，对 `psk_file` 零 `open()`/`read()` 系统调用）以及数据源注册链（其中 `native-linux` 详情附带实时 sysfs 传感器清单 `hwmon_temp=...`、`powercap=...`、`cpufreq=...` 及 `backfill_from_native_linux=enabled|disabled`）。
 - **耗时余量与采样节奏检测（`--test-providers`）**：当外部探针耗时达到 `timeout_ms` 的 `>= 55%` 或剩余余量 `< 1500 ms` 时给出 `latency_warning` 与建议 `recommended_timeout_ms`；当单次执行耗时 `>= 1400 ms` 时给出 `cadence_note` 提示。
 
 ---
@@ -514,7 +539,21 @@ sudo hwbox receiver [OPTIONS]
 | **2** | `PROVIDER_EXEC_JSON` | `/etc/hwbox/providers.d/*.toml` 与 `/usr/lib/hwbox/providers.d/*.toml` | 受信任的 root 属主 CLI 探针输出 JSON（通道 A），按 `priority` 升序排列（数值越小优先级越高）。 |
 | **3** | `PROVIDER_TURBOSTAT` | 常驻 `turbostat --Summary --quiet` | 当 `PATH` 中存在 `turbostat` 且 `enable_turbostat = true` 时自动启用。 |
 | **4** | `PROVIDER_SENSORS` | `sensors -j` | `enable_sensors = true` 时作为非覆盖补充层，补全缺失的 CPU/DIMM/VRM 温度。 |
-| **5** | `PROVIDER_NATIVE` | 纯 Rust 读取 `/sys/class/hwmon`、`powercap`、`cpufreq`、`/proc/stat`、`/proc/meminfo` | 零外部依赖的保底数据源，始终可用。 |
+| **5** | `PROVIDER_NATIVE` | 纯 Rust 读取 `/sys/class/hwmon`（`k10temp`/`coretemp`）、`thermal_zone*` CPU 回退、`powercap`、`cpufreq`、`/proc/stat`、`/proc/meminfo` | 零外部依赖的保底数据源与字段级非覆盖补全来源（`v0.5.0+`）。 |
+
+### 字段级 Native Linux 遥测自动补全（`v0.5.0+`）
+
+当高优先级主遥测源（`PROVIDER_INGEST`、`PROVIDER_EXEC_JSON` 或 `PROVIDER_TURBOSTAT`）成功返回但缺少部分通道指标（对应 `presence_mask` 位为 `0`）时，`hwbox watch` 会自动调用纯 Rust `native_linux`（`hwmon` `k10temp`/`coretemp`、`sys/class/thermal/thermal_zone*` CPU 温度回退、`intel-rapl`、`cpufreq`、`/proc/stat`、`/proc/meminfo`）仅补全缺失字段：
+
+```toml
+# /etc/hwbox/hwbox.toml（默认值：true；省略 [telemetry] 段即保持开启）
+[telemetry]
+backfill_from_native_linux = true
+```
+
+- **严格非覆盖保证**：绝不覆写主遥测源已上报的任何字段；若主源已填充 `core_mhz_avg` 或 `core_mhz_max` 之一，`native_linux` 将跳过 `cpufreq` 采样，防止覆盖主源频率。
+- **保留主源身份与 `SIGTERM` 零污染**：帧上的 `provider_kind` 与 `provider_state` 始终保持主源原值（绝不伪造 `fallback`），并在收到退出信号时立即跳过补全。
+- **按需关闭与可观测性**：配置 `backfill_from_native_linux = false` 可在 1–3 级主源成功时彻底关闭原生补全；运行 `sudo hwbox doctor` 可直接查看 `native-linux` 的实时 sysfs 传感器清单与当前补全开关状态。
 
 ### 即抄即用的 Drop-in 配置示例（`/etc/hwbox/providers.d/10-monitor.toml`）
 
@@ -758,7 +797,7 @@ sudo hwbox analyze --ring /var/lib/hwbox/receiver/node-01/blackbox.ring --tail-s
 ### SELinux 与 CentOS 7.9（EL7）注意事项
 
 - **SELinux**：`hwbox` 严格遵循 FHS 标准路径（`/usr/bin/hwbox`、`/etc/hwbox`、`/var/lib/hwbox`、`/run/hwbox`）且仅对 sysfs/procfs/设备节点执行只读操作，Rocky Linux 8/9/10 默认 `targeted` 策略下开箱即用。若你将自定义 drop-in 可执行文件放在 `/usr/local/bin` 或 `/usr/bin` 之外的目录，请确保其具备 `bin_t` 上下文（例如 `chcon -t bin_t /path/to/probe` 或使用 `semanage fcontext` + `restorecon`）。
-- **CentOS 7.9（EL7）**：发布 RPM 使用兼容 EL7 的 `w2.xzdio` 载荷压缩格式（`AutoReqProv: no`，零 `rpmlib(PayloadIsZstd)` / `rpmlib(LargeFiles)` 依赖），内置全静态链接 musl 二进制，不依赖新版 `glibc`。注意低于 Linux `5.10` 的旧内核可能仅暴露 `/sys/firmware/acpi/tables/BERT` 而缺少 `/sys/firmware/acpi/tables/data/BERT`，`hwbox` 会安全标记为 `bert_data_unavailable_old_kernel` 而绝不触碰 `/dev/mem`。`v0.4.1+` 原生支持 EL7 `3.10` `IP:`/`RIP:` Oops 符号解析，并在缺少 RAPL 功耗遥测时自动记录 `OcPosture.power_baseline_observed = false`（`partial_baseline_no_power_telemetry`）以平滑降权部分默频归因。
+- **CentOS 7.9（EL7）**：发布 RPM 使用兼容 EL7 的 `w2.xzdio` 载荷压缩格式（`AutoReqProv: no`，零 `rpmlib(PayloadIsZstd)` / `rpmlib(LargeFiles)` 依赖），内置全静态链接 musl 二进制，不依赖新版 `glibc`。`v0.5.0+` 全部三个主 systemd 单元严格仅使用 `systemd 219` 通用指令（`ProtectSystem=full`，零 `MemoryMax`/`StateDirectory` 解析告警），安装脚本自动将 `*.el7.conf`（`MemoryLimit=64M/128M`）部署为 `10-hwbox-hardening.conf`，并在全新安装时自动应用 `85-hwbox.preset`。注意低于 Linux `5.10` 的旧内核可能仅暴露 `/sys/firmware/acpi/tables/BERT` 而缺少 `/sys/firmware/acpi/tables/data/BERT`，`hwbox` 会安全标记为 `bert_data_unavailable_old_kernel` 而绝不触碰 `/dev/mem`。EL7 `3.10` `IP:`/`RIP:` Oops 符号解析已原生支持，在缺少 RAPL 功耗遥测时自动记录 `OcPosture.power_baseline_observed = false`（`partial_baseline_no_power_telemetry`）以平滑降权部分默频归因。
 
 ---
 

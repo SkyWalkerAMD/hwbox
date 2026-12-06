@@ -39,7 +39,9 @@ use hwbox_decode::pstore::{
     MAX_PSTORE_DECOMPRESSED_BYTES,
 };
 use hwbox_decode::smbios::{parse_smbios_dmi, summarize_dimm_speeds, SmbiosDimm, SmbiosTable};
-use hwbox_decode::software_fault::{parse_software_faults, software_faults_to_events};
+use hwbox_decode::software_fault::{
+    parse_software_faults, parse_userspace_crashes_multi, software_faults_to_events,
+};
 use hwbox_decode::timeline::{build_correlations, build_timeline};
 use hwbox_decode::watchdog::{parse_bootstatus_str, watchdog_to_fault_events};
 use hwbox_decode::wtmp::{
@@ -475,6 +477,7 @@ pub fn run_collect_with_options(
 
     let software_faults = merge_software_faults(&text_sources);
     events.extend(software_faults_to_events(&software_faults));
+    let userspace_crashes = parse_userspace_crashes_multi(&text_sources);
 
     let vendor_hint = host_baseline.cpu_vendor.as_deref();
     let mut raw_mca_faults = Vec::new();
@@ -637,6 +640,7 @@ pub fn run_collect_with_options(
             .has_diagnostic_flags()
             .then_some(cmdline_flags),
         stale_kdump_ignored: kdump_out.stale_ignored,
+        userspace_crashes,
     };
 
     let history_pattern = Some(scan_history_pattern(&cfg.state_dir, &report));
@@ -649,6 +653,7 @@ pub fn run_collect_with_options(
         hardware_health: report.hardware_health.as_ref(),
         blackbox_tail: report.blackbox_tail_summary.as_ref(),
         history_pattern: history_pattern.as_ref(),
+        userspace_crashes: report.userspace_crashes.as_ref(),
     }));
     report.history_pattern = history_pattern;
     report.attribution = attribution;
@@ -1431,7 +1436,7 @@ pub(crate) fn collect_edac_samples(sysfs: &dyn SysfsAccess) -> Vec<EdacDimmSampl
     samples
 }
 
-fn collect_edac(
+pub(crate) fn collect_edac(
     sysfs: &dyn SysfsAccess,
     dimms: &[SmbiosDimm],
     events: &mut Vec<FaultEvent>,
@@ -1568,7 +1573,7 @@ pub(crate) fn collect_block_samples(sysfs: &dyn SysfsAccess) -> Vec<BlockDeviceS
         .collect()
 }
 
-fn collect_pcie_aer(
+pub(crate) fn collect_pcie_aer(
     sysfs: &dyn SysfsAccess,
     events: &mut Vec<FaultEvent>,
     status: &mut Vec<CollectorStatus>,
@@ -2179,7 +2184,7 @@ fn read_proc_stat_btime(sysfs: &dyn SysfsAccess) -> Option<i64> {
     None
 }
 
-fn slice_blackbox_tail_ring_bytes(frames: &[IngestFrameV1]) -> (Vec<u8>, usize) {
+pub(crate) fn slice_blackbox_tail_ring_bytes(frames: &[IngestFrameV1]) -> (Vec<u8>, usize) {
     if frames.is_empty() {
         return (Vec::new(), 0);
     }
@@ -2387,7 +2392,7 @@ fn merge_software_faults(sources: &[(&str, &str)]) -> Vec<SoftwareFaultRecord> {
     out
 }
 
-fn detect_psu_redundancy_reported(
+pub(crate) fn detect_psu_redundancy_reported(
     blackbox_frames: &[IngestFrameV1],
     has_provider_baseline: bool,
 ) -> Option<bool> {
@@ -4823,5 +4828,65 @@ mod tests {
             2,
             "different CR2 addresses must remain distinct records: {kept_separate:?}"
         );
+    }
+
+    #[test]
+    fn collect_v050_populates_userspace_crashes_and_wires_attribution() {
+        let base = temp_dir("v050-userspace-crashes");
+        let sysroot = base.join("sysroot");
+        let state_dir = base.join("state");
+        fs::create_dir_all(sysroot.join("proc/sys/kernel/random")).expect("mkdir proc");
+        fs::create_dir_all(sysroot.join("var/log")).expect("mkdir var/log");
+
+        fs::write(
+            sysroot.join("proc/sys/kernel/random/boot_id"),
+            "55556666-7777-8888-9999-aaaabbbbcccc\n",
+        )
+        .expect("write boot_id");
+        fs::write(sysroot.join("proc/sys/kernel/hostname"), "node-sim-sdc\n").expect("write host");
+        fs::write(
+            sysroot.join("var/log/journal_prev.log"),
+            "\
+1796550100.000 node-sim-sdc kernel: worker_a[1001]: segfault at 7f1234560000 ip 00007f0000001000 sp 00007fff12345678 error 4 in worker_a[400000+10000]
+1796550101.000 node-sim-sdc kernel: worker_b[1002]: trap invalid opcode ip:401234 sp:7fff12345600 error:0 in worker_b[400000+10000]
+1796550102.000 node-sim-sdc kernel: worker_c[1003]: segfault at 000000005166fd48 ip 00007f0000002000 sp 00007fff5166fd38 error 4 in worker_c[400000+10000]
+",
+        )
+        .expect("write journal_prev");
+
+        let cfg = HwboxConfig {
+            state_dir: state_dir.clone(),
+            providers_dirs: Vec::new(),
+            enable_turbostat: false,
+            enable_sensors: false,
+            ..HwboxConfig::default()
+        };
+        let sysfs = RealSysfs::with_root(&sysroot);
+        let clock: Arc<dyn Clock> = Arc::new(MockClock::from_secs(1_796_550_200, 100));
+
+        let outcome = run_collect_with(&cfg, &sysfs, clock, false).expect("collect ok");
+        let CollectOutcome::Saved { report, .. } = outcome else {
+            panic!("expected CollectOutcome::Saved");
+        };
+
+        let uc = report
+            .userspace_crashes
+            .as_ref()
+            .expect("userspace_crashes must be populated");
+        assert_eq!(uc.total_crashes, 3);
+        assert!(uc.suspected_hw_storm);
+        let attr = report
+            .attribution
+            .as_ref()
+            .expect("attribution must be populated");
+        assert!(
+            attr.evidence
+                .iter()
+                .any(|e| e.code == "oc_userspace_crash_storm"),
+            "expected oc_userspace_crash_storm in attribution evidence: {:?}",
+            attr.evidence
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

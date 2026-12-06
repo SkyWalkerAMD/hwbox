@@ -9,17 +9,14 @@ Type=simple
 ExecStart=/usr/bin/hwbox watch
 Restart=on-failure
 RestartSec=5s
-MemoryMax=64M
 CPUQuota=5%
-ProtectSystem=strict
+ProtectSystem=full
 ProtectHome=true
 PrivateTmp=true
 NoNewPrivileges=true
 # PrivateDevices and closed device policies are intentionally omitted for read-only /dev/ipmi0, /dev/cpu/*/msr, /dev/hsmp, /sys, and drop-in provider access.
-StateDirectory=hwbox
+# Version-conditional hardening (10-hwbox-hardening.conf) is deployed from /usr/share/hwbox/systemd/.
 RuntimeDirectory=hwbox
-RuntimeDirectoryPreserve=yes
-ReadWritePaths=/var/lib/hwbox /run/hwbox
 KillSignal=SIGTERM
 TimeoutStopSec=10s
 StandardOutput=journal

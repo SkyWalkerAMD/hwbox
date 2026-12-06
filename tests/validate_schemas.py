@@ -385,13 +385,34 @@ def make_valid_v041_report() -> dict[str, Any]:
     return report
 
 
+def make_valid_v050_report() -> dict[str, Any]:
+    report = make_valid_v041_report()
+    report["incident_id"] = "20261206T090000Z-11111111"
+    report["created_at_s"] = 1796547600
+    report["userspace_crashes"] = {
+        "total_crashes": 4,
+        "sigsegv_count": 2,
+        "sigill_count": 1,
+        "sigbus_count": 1,
+        "pointer_anomaly_count": 1,
+        "distinct_binaries": ["worker_bin_a", "worker_bin_b"],
+        "suspected_hw_storm": True,
+        "storm_reason": "multi_binary_crash_storm",
+        "samples": [
+            "worker_bin_a[101]: segfault at 00007fff12345678 ip 000055aa11223344 sp 00007fff12345600 error 4 in worker_bin_a",
+            "traps: worker_bin_b[202] trap invalid opcode ip:55bb22334455 sp:7ffe11223344 error:0 in worker_bin_b",
+        ],
+    }
+    return report
+
+
 def make_valid_api_ok() -> dict[str, Any]:
     return {
         "api": 1,
         "action": "version",
         "ok": True,
         "product": "hwbox",
-        "product_version": "0.4.1",
+        "product_version": "0.5.0",
         "request_id": "req-01.abc_XYZ",
         "mode": "ro",
         "data": {
@@ -406,7 +427,7 @@ def make_valid_api_status_no_ring() -> dict[str, Any]:
         "action": "status",
         "ok": True,
         "product": "hwbox",
-        "product_version": "0.4.1",
+        "product_version": "0.5.0",
         "request_id": "status-no-ring",
         "mode": "ro",
         "data": {
@@ -429,7 +450,7 @@ def make_valid_api_status_active_turbostat() -> dict[str, Any]:
         "action": "status",
         "ok": True,
         "product": "hwbox",
-        "product_version": "0.4.1",
+        "product_version": "0.5.0",
         "request_id": "status-active-1",
         "mode": "ro",
         "data": {
@@ -452,7 +473,7 @@ def make_valid_api_status_degraded_native() -> dict[str, Any]:
         "action": "status",
         "ok": True,
         "product": "hwbox",
-        "product_version": "0.4.1",
+        "product_version": "0.5.0",
         "request_id": None,
         "mode": "ro",
         "data": {
@@ -475,7 +496,7 @@ def make_valid_api_err() -> dict[str, Any]:
         "action": "report",
         "ok": False,
         "product": "hwbox",
-        "product_version": "0.4.1",
+        "product_version": "0.5.0",
         "request_id": None,
         "mode": "ro",
         "error": {
@@ -556,6 +577,46 @@ def run_self_tests() -> int:
 
     v041_rep = make_valid_v041_report()
     expect_valid("report-v1 v0.4.1 with all 7 field-hardening optionals populated", report_validator, v041_rep)
+
+    v050_rep = make_valid_v050_report()
+    expect_valid("report-v1 v0.5.0 with userspace_crashes storm populated", report_validator, v050_rep)
+
+    v050_null_uc = copy.deepcopy(v050_rep)
+    v050_null_uc["userspace_crashes"] = None
+    expect_valid("report-v1 v0.5.0 with userspace_crashes null", report_validator, v050_null_uc)
+
+    v050_single_app = copy.deepcopy(v050_rep)
+    v050_single_app["userspace_crashes"] = {
+        "total_crashes": 5,
+        "sigsegv_count": 5,
+        "sigill_count": 0,
+        "sigbus_count": 0,
+        "pointer_anomaly_count": 0,
+        "distinct_binaries": ["app_sim"],
+        "suspected_hw_storm": False,
+        "samples": ["app_sim[42]: segfault at 0000000000000010 ip 000055aa00001234 sp 00007ffe00001000 error 4 in app_sim"],
+    }
+    expect_valid(
+        "report-v1 v0.5.0 single-app non-storm without storm_reason",
+        report_validator,
+        v050_single_app,
+    )
+
+    v050_single_app_null_reason = copy.deepcopy(v050_single_app)
+    v050_single_app_null_reason["userspace_crashes"]["storm_reason"] = None
+    expect_valid(
+        "report-v1 v0.5.0 single-app non-storm with storm_reason null",
+        report_validator,
+        v050_single_app_null_reason,
+    )
+
+    v050_gpf_sdc = copy.deepcopy(v050_rep)
+    v050_gpf_sdc["software_faults"][0]["hw_corruption_reason"] = "non_canonical_gpf_core_kernel"
+    expect_valid("report-v1 v0.5.0 non_canonical_gpf_core_kernel SDC reason", report_validator, v050_gpf_sdc)
+
+    v050_ud_sdc = copy.deepcopy(v050_rep)
+    v050_ud_sdc["software_faults"][0]["hw_corruption_reason"] = "invalid_opcode_core_kernel"
+    expect_valid("report-v1 v0.5.0 invalid_opcode_core_kernel SDC reason", report_validator, v050_ud_sdc)
 
     v041_single_bit_rep = copy.deepcopy(v041_rep)
     v041_single_bit_rep["software_faults"][0]["hw_corruption_reason"] = "single_bit_flip_kernel_ptr"
@@ -822,6 +883,39 @@ def run_self_tests() -> int:
     bad_rep_mca_sdc_leak = copy.deepcopy(v041_rep)
     bad_rep_mca_sdc_leak["mca_faults"][0]["suspected_hw_corruption"] = True
     expect_invalid("report-v1 McaFaultRecord rejects SoftwareFaultRecord SDC field", report_validator, bad_rep_mca_sdc_leak)
+
+    # v0.5.0 negative fixtures (userspace_crashes)
+    bad_uc_neg = copy.deepcopy(v050_rep)
+    bad_uc_neg["userspace_crashes"]["total_crashes"] = -1
+    expect_invalid("report-v1 userspace_crashes negative total_crashes rejected", report_validator, bad_uc_neg)
+
+    bad_uc_sigsegv_type = copy.deepcopy(v050_rep)
+    bad_uc_sigsegv_type["userspace_crashes"]["sigsegv_count"] = "2"
+    expect_invalid("report-v1 userspace_crashes string sigsegv_count rejected", report_validator, bad_uc_sigsegv_type)
+
+    bad_uc_storm_type = copy.deepcopy(v050_rep)
+    bad_uc_storm_type["userspace_crashes"]["suspected_hw_storm"] = "true"
+    expect_invalid("report-v1 userspace_crashes string suspected_hw_storm rejected", report_validator, bad_uc_storm_type)
+
+    bad_uc_reason_type = copy.deepcopy(v050_rep)
+    bad_uc_reason_type["userspace_crashes"]["storm_reason"] = 99
+    expect_invalid("report-v1 userspace_crashes integer storm_reason rejected", report_validator, bad_uc_reason_type)
+
+    bad_uc_bins_item = copy.deepcopy(v050_rep)
+    bad_uc_bins_item["userspace_crashes"]["distinct_binaries"] = [123]
+    expect_invalid("report-v1 userspace_crashes non-string distinct_binaries item rejected", report_validator, bad_uc_bins_item)
+
+    bad_uc_samples_item = copy.deepcopy(v050_rep)
+    bad_uc_samples_item["userspace_crashes"]["samples"] = [True]
+    expect_invalid("report-v1 userspace_crashes non-string samples item rejected", report_validator, bad_uc_samples_item)
+
+    bad_uc_missing_req = copy.deepcopy(v050_rep)
+    del bad_uc_missing_req["userspace_crashes"]["samples"]
+    expect_invalid("report-v1 userspace_crashes missing required samples rejected", report_validator, bad_uc_missing_req)
+
+    bad_uc_extra = copy.deepcopy(v050_rep)
+    bad_uc_extra["userspace_crashes"]["extra_field"] = "forbidden"
+    expect_invalid("report-v1 userspace_crashes extra property rejected", report_validator, bad_uc_extra)
 
     # --- hwbox-api-v1 positive & negative fixtures ---
     valid_ok = make_valid_api_ok()
