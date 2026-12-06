@@ -338,13 +338,60 @@ def make_valid_v040_report() -> dict[str, Any]:
     return report
 
 
+def make_valid_v041_report() -> dict[str, Any]:
+    report = make_valid_v040_report()
+    report["incident_id"] = "20261206T080000Z-11111111"
+    report["created_at_s"] = 1796544000
+    report["host"]["hostname"] = "node-sim-el7"
+    report["host"]["kernel"] = "3.10.0-1160.el7.x86_64"
+    report["software_faults"] = [
+        {
+            "kind": "kernel_oops_bug",
+            "culprit_module": None,
+            "rip_symbol": "__tlb_remove_page+0xa/0xa0",
+            "cpu_id": 4,
+            "task_comm": "worker-sim",
+            "source": "kdump_vmcore_dmesg",
+            "raw_excerpt": "BUG: unable to handle kernel paging request at 0000000037c53eb0",
+            "suspected_hw_corruption": True,
+            "hw_corruption_reason": "upper_32bit_zeroed_stack_ptr",
+            "cr2_hex": "0x0000000037c53eb0",
+            "rsp_hex": "0xffff952c37c53eb8",
+        }
+    ]
+    report["oc_posture"] = {
+        "status": "stock",
+        "signals": ["partial_baseline_no_power_telemetry"],
+        "spec_tdp_w": None,
+        "pl1_w": None,
+        "pl2_w": None,
+        "peak_observed_pkg_w": None,
+        "mem_rated_mts": 2933,
+        "mem_configured_mts": 2933,
+        "base_freq_mhz": 3000,
+        "peak_observed_freq_mhz": 3600,
+        "provider_meta": None,
+        "power_baseline_observed": False,
+    }
+    report["kernel_cmdline_flags"] = {
+        "idle_poll": True,
+        "mce_ignore_ce": True,
+        "nmi_watchdog_disabled": True,
+        "nosoftlockup": False,
+        "noht": True,
+        "flags": ["idle=poll", "mce=ignore_ce", "nmi_watchdog=0", "noht"],
+    }
+    report["stale_kdump_ignored"] = ["192.0.2.10-2026-11-28-03:12:00"]
+    return report
+
+
 def make_valid_api_ok() -> dict[str, Any]:
     return {
         "api": 1,
         "action": "version",
         "ok": True,
         "product": "hwbox",
-        "product_version": "0.4.0",
+        "product_version": "0.4.1",
         "request_id": "req-01.abc_XYZ",
         "mode": "ro",
         "data": {
@@ -359,7 +406,7 @@ def make_valid_api_status_no_ring() -> dict[str, Any]:
         "action": "status",
         "ok": True,
         "product": "hwbox",
-        "product_version": "0.4.0",
+        "product_version": "0.4.1",
         "request_id": "status-no-ring",
         "mode": "ro",
         "data": {
@@ -382,7 +429,7 @@ def make_valid_api_status_active_turbostat() -> dict[str, Any]:
         "action": "status",
         "ok": True,
         "product": "hwbox",
-        "product_version": "0.4.0",
+        "product_version": "0.4.1",
         "request_id": "status-active-1",
         "mode": "ro",
         "data": {
@@ -405,7 +452,7 @@ def make_valid_api_status_degraded_native() -> dict[str, Any]:
         "action": "status",
         "ok": True,
         "product": "hwbox",
-        "product_version": "0.4.0",
+        "product_version": "0.4.1",
         "request_id": None,
         "mode": "ro",
         "data": {
@@ -428,7 +475,7 @@ def make_valid_api_err() -> dict[str, Any]:
         "action": "report",
         "ok": False,
         "product": "hwbox",
-        "product_version": "0.4.0",
+        "product_version": "0.4.1",
         "request_id": None,
         "mode": "ro",
         "error": {
@@ -502,10 +549,29 @@ def run_self_tests() -> int:
     expect_valid("report-v1 legacy v0.3.1 without v0.3.2 optionals", report_validator, valid_rep)
 
     v032_rep = make_valid_v032_report()
-    expect_valid("report-v1 v0.3.2/v0.3.3 with 6 optional fields populated", report_validator, v032_rep)
+    expect_valid("report-v1 legacy v0.3.2/v0.3.3 backward-compat without v0.4.x optionals", report_validator, v032_rep)
 
     v040_rep = make_valid_v040_report()
-    expect_valid("report-v1 v0.4.0 with all attribution and telemetry optionals populated", report_validator, v040_rep)
+    expect_valid("report-v1 legacy v0.4.0 backward-compat without v0.4.1 optionals", report_validator, v040_rep)
+
+    v041_rep = make_valid_v041_report()
+    expect_valid("report-v1 v0.4.1 with all 7 field-hardening optionals populated", report_validator, v041_rep)
+
+    v041_single_bit_rep = copy.deepcopy(v041_rep)
+    v041_single_bit_rep["software_faults"][0]["hw_corruption_reason"] = "single_bit_flip_kernel_ptr"
+    v041_single_bit_rep["software_faults"][0]["cr2_hex"] = "0xffef952c37c53eb8"
+    v041_single_bit_rep["oc_posture"]["power_baseline_observed"] = True
+    expect_valid("report-v1 v0.4.1 single_bit_flip_kernel_ptr + power_baseline_observed=true", report_validator, v041_single_bit_rep)
+
+    v041_nullable_rep = copy.deepcopy(v041_rep)
+    v041_nullable_rep["software_faults"][0]["suspected_hw_corruption"] = False
+    v041_nullable_rep["software_faults"][0]["hw_corruption_reason"] = None
+    v041_nullable_rep["software_faults"][0]["cr2_hex"] = None
+    v041_nullable_rep["software_faults"][0]["rsp_hex"] = None
+    v041_nullable_rep["oc_posture"]["power_baseline_observed"] = None
+    v041_nullable_rep["kernel_cmdline_flags"] = None
+    v041_nullable_rep["stale_kdump_ignored"] = []
+    expect_valid("report-v1 v0.4.1 optionals null/empty/false", report_validator, v041_nullable_rep)
 
     v040_nullable_rep = copy.deepcopy(v032_rep)
     v040_nullable_rep["blackbox_tail_summary"]["slope_window_s"] = None
@@ -715,6 +781,47 @@ def run_self_tests() -> int:
     bad_rep_provider_meta_extra = copy.deepcopy(v040_rep)
     bad_rep_provider_meta_extra["oc_posture"]["provider_meta"]["secret_key"] = "nope"
     expect_invalid("report-v1 ProviderOcMetadata extra property rejected", report_validator, bad_rep_provider_meta_extra)
+
+    # v0.4.1 negative fixtures
+    bad_rep_sdc_bool = copy.deepcopy(v041_rep)
+    bad_rep_sdc_bool["software_faults"][0]["suspected_hw_corruption"] = "yes"
+    expect_invalid("report-v1 invalid suspected_hw_corruption type rejected", report_validator, bad_rep_sdc_bool)
+
+    bad_rep_sdc_reason = copy.deepcopy(v041_rep)
+    bad_rep_sdc_reason["software_faults"][0]["hw_corruption_reason"] = 42
+    expect_invalid("report-v1 invalid hw_corruption_reason type rejected", report_validator, bad_rep_sdc_reason)
+
+    bad_rep_cr2_type = copy.deepcopy(v041_rep)
+    bad_rep_cr2_type["software_faults"][0]["cr2_hex"] = 935673520
+    expect_invalid("report-v1 invalid cr2_hex type rejected", report_validator, bad_rep_cr2_type)
+
+    bad_rep_rsp_type = copy.deepcopy(v041_rep)
+    bad_rep_rsp_type["software_faults"][0]["rsp_hex"] = 935673528
+    expect_invalid("report-v1 invalid rsp_hex type rejected", report_validator, bad_rep_rsp_type)
+
+    bad_rep_power_baseline = copy.deepcopy(v041_rep)
+    bad_rep_power_baseline["oc_posture"]["power_baseline_observed"] = "false"
+    expect_invalid("report-v1 invalid power_baseline_observed type rejected", report_validator, bad_rep_power_baseline)
+
+    bad_rep_cmdline_extra = copy.deepcopy(v041_rep)
+    bad_rep_cmdline_extra["kernel_cmdline_flags"]["unknown_param"] = True
+    expect_invalid("report-v1 KernelCmdlineFlags extra property rejected", report_validator, bad_rep_cmdline_extra)
+
+    bad_rep_cmdline_bool = copy.deepcopy(v041_rep)
+    bad_rep_cmdline_bool["kernel_cmdline_flags"]["idle_poll"] = "true"
+    expect_invalid("report-v1 invalid kernel_cmdline_flags.idle_poll type rejected", report_validator, bad_rep_cmdline_bool)
+
+    bad_rep_cmdline_flags_item = copy.deepcopy(v041_rep)
+    bad_rep_cmdline_flags_item["kernel_cmdline_flags"]["flags"] = [123]
+    expect_invalid("report-v1 invalid kernel_cmdline_flags.flags item type rejected", report_validator, bad_rep_cmdline_flags_item)
+
+    bad_rep_stale_kdump = copy.deepcopy(v041_rep)
+    bad_rep_stale_kdump["stale_kdump_ignored"] = [123]
+    expect_invalid("report-v1 invalid stale_kdump_ignored item type rejected", report_validator, bad_rep_stale_kdump)
+
+    bad_rep_mca_sdc_leak = copy.deepcopy(v041_rep)
+    bad_rep_mca_sdc_leak["mca_faults"][0]["suspected_hw_corruption"] = True
+    expect_invalid("report-v1 McaFaultRecord rejects SoftwareFaultRecord SDC field", report_validator, bad_rep_mca_sdc_leak)
 
     # --- hwbox-api-v1 positive & negative fixtures ---
     valid_ok = make_valid_api_ok()

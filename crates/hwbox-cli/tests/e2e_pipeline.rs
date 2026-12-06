@@ -7984,7 +7984,7 @@ Memory controller iMC0 channel 1 DIMM_B1
 ";
         env.write_sysfs("var/log/mcelog", mcelog.as_bytes());
 
-        // Stock SMBIOS Type 17 (4800 == 4800) + EDAC UE on DIMM_B1
+        // Stock SMBIOS Type 17 (4800 == 4800) + Stock RAPL TDP/PL1 (350W == 350W) + EDAC UE on DIMM_B1
         let dmi = build_smbios_dmi_with_proc_and_dimm(
             4800,
             2400,
@@ -7996,6 +7996,14 @@ Memory controller iMC0 channel 1 DIMM_B1
             "SN-SIM-4402",
         );
         env.write_sysfs("sys/firmware/dmi/tables/DMI", &dmi);
+        env.write_sysfs(
+            "sys/class/powercap/intel-rapl_0/constraint_0_max_power_uw",
+            b"350000000\n",
+        );
+        env.write_sysfs(
+            "sys/class/powercap/intel-rapl_0/constraint_0_power_limit_uw",
+            b"350000000\n",
+        );
         env.write_sysfs(
             "sys/devices/system/edac/mc/mc0/dimm0/dimm_label",
             b"DIMM_B1\n",
@@ -9482,4 +9490,1578 @@ SOCKET 0 APIC 14
         serde_json::from_str(&reserialized).expect("deserialize roundtrip v0.3.3 report");
     assert_eq!(roundtrip, parsed);
     assert_json_stdin_matches_draft7_schema("schemas/report-v1.schema.json", &reserialized);
+}
+
+fn write_kdump_vmcore_dmesg_with_mtime(
+    env: &TestEnv,
+    crash_dir_name: &str,
+    content: &[u8],
+    mtime_epoch_s: u64,
+) {
+    let rel = format!("var/crash/{crash_dir_name}/vmcore-dmesg.txt");
+    env.write_sysfs(&rel, content);
+    let full = env.sysroot.join(&rel);
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(&full)
+        .expect("open vmcore-dmesg.txt for set_modified");
+    file.set_modified(UNIX_EPOCH + Duration::from_secs(mtime_epoch_s))
+        .expect("set_modified on vmcore-dmesg.txt");
+}
+
+#[test]
+fn e2e_52_stale_kdump_does_not_hijack_subsequent_graceful_reboot() {
+    let crash_entry = "127.0.0.1-2026-12-05-08_23_21";
+    let kdump_oops = "\
+[  412.100000] BUG: unable to handle kernel NULL pointer dereference at 0000000000000018
+[  412.100010] IP: [<ffffffffc0123456>] sim_nic_poll+0x18/0x60 [nic_sim]
+[  412.100020] CPU: 2 PID: 808 Comm: kworker/2:0 Tainted: G           OE
+[  412.100030] RIP: 0010:[<ffffffffc0123456>]  [<ffffffffc0123456>] sim_nic_poll+0x18/0x60 [nic_sim]
+[  412.100040] Call Trace:
+[  412.100050]  [<ffffffff85610500>] net_rx_action+0x110/0x220
+[  412.100060] Kernel panic - not syncing: Fatal exception
+";
+
+    // Subcase A (Rule A ledger ownership + same-boot --force reuse + cross-boot filtering):
+    // Keep vmcore-dmesg.txt mtime within Rules B & C bounds on Boot 3 so ONLY Rule A ownership
+    // filters the stale kdump on Boot 3 (clean mutation guard for M1).
+    {
+        let env = TestEnv::new("52a-v041-kdump-rule-a-ownership");
+        let boot1 = "b5200000-0000-0000-0000-000000000001";
+        let boot2 = "b5200000-0000-0000-0000-000000000002";
+        let boot3 = "b5200000-0000-0000-0000-000000000003";
+
+        let boot1_start_s = 1_700_519_000_i32;
+        let crash_ts_s = 1_700_520_000_u64;
+        let boot2_start_s = 1_700_520_030_i32;
+        let boot2_shutdown_s = 1_700_520_300_i32;
+        let boot3_start_s = 1_700_520_360_i32;
+
+        // Boot 2 collects after Boot 1 crash.
+        env.write_base_host(boot2, "node-sim-el7");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{boot1}\n"))
+            .expect("write boot1 last_boot_id");
+        write_kdump_vmcore_dmesg_with_mtime(&env, crash_entry, kdump_oops.as_bytes(), crash_ts_s);
+
+        let mut wtmp_boot2 = Vec::new();
+        wtmp_boot2.extend_from_slice(&make_utmp_record(
+            UT_BOOT_TIME,
+            0,
+            "~",
+            "reboot",
+            "3.10.0-sim.el7.x86_64",
+            boot1_start_s,
+        ));
+        wtmp_boot2.extend_from_slice(&make_utmp_record(
+            UT_BOOT_TIME,
+            0,
+            "~",
+            "reboot",
+            "3.10.0-sim.el7.x86_64",
+            boot2_start_s,
+        ));
+        env.write_sysfs("var/log/wtmp", &wtmp_boot2);
+
+        let mut b1_frame = IngestFrameV1::new_telemetry(
+            1,
+            boot1,
+            999_000_000_000,
+            (crash_ts_s as i64 - 1) * 1_000_000_000,
+        );
+        b1_frame.set_cpu_temp_max_mc(Some(62_000));
+        env.write_ring(&[b1_frame], 16);
+
+        env.run_collect();
+        let (_inc2_dir, rep2) = env.load_latest_report();
+        assert_eq!(rep2["boot_id"], boot2);
+        assert_eq!(rep2["verdict"]["priority"], "P3");
+        let sw2 = rep2["software_faults"]
+            .as_array()
+            .expect("boot2 software_faults");
+        assert!(
+            !sw2.is_empty(),
+            "Boot 2 must capture Boot 1 kdump software fault: {rep2}"
+        );
+        assert!(
+            rep2.get("stale_kdump_ignored")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty),
+            "Boot 2 must not mark fresh Boot 1 kdump stale: {rep2}"
+        );
+
+        let ledger_path = env.state_dir.join("kdump_ownership.json");
+        assert!(
+            ledger_path.is_file(),
+            "Boot 2 must create <state_dir>/kdump_ownership.json"
+        );
+        let ledger: Value =
+            serde_json::from_str(&fs::read_to_string(&ledger_path).expect("read ownership ledger"))
+                .expect("parse kdump_ownership.json");
+        let expected_key = format!("{crash_entry}:{crash_ts_s}");
+        assert_eq!(
+            ledger["owners"][expected_key.as_str()],
+            boot2,
+            "kdump_ownership.json must record Boot 2 ownership: {ledger}"
+        );
+
+        // Same-boot `collect --force` on Boot 2 MUST still include its own kdump.
+        env.run_collect_force();
+        let (_inc2f_dir, rep2f) = env.load_latest_report();
+        assert_eq!(rep2f["boot_id"], boot2);
+        assert_eq!(rep2f["same_boot_force"], true);
+        assert_eq!(rep2f["verdict"]["priority"], "P3");
+        assert!(
+            !rep2f["software_faults"]
+                .as_array()
+                .expect("boot2 --force software_faults")
+                .is_empty(),
+            "Same-boot --force on Boot 2 must retain Boot 2 owned kdump"
+        );
+        assert!(
+            rep2f
+                .get("stale_kdump_ignored")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty),
+            "Same-boot --force must not mark own kdump stale: {rep2f}"
+        );
+
+        // Simulate Boot 3 after a clean P0 graceful_shutdown of Boot 2, with old var/crash still
+        // sitting on disk. Notice crash_ts_s (1700520000) is within 60s of boot2_start_s
+        // (1700520030) and within 600s of boot2_shutdown_s (1700520300), so ONLY Rule A catches it.
+        env.write_base_host(boot3, "node-sim-el7");
+        let mut wtmp_boot3 = wtmp_boot2;
+        wtmp_boot3.extend_from_slice(&make_utmp_record(
+            UT_RUN_LVL,
+            0,
+            "~",
+            "shutdown",
+            "3.10.0-sim.el7.x86_64",
+            boot2_shutdown_s,
+        ));
+        wtmp_boot3.extend_from_slice(&make_utmp_record(
+            UT_BOOT_TIME,
+            0,
+            "~",
+            "reboot",
+            "3.10.0-sim.el7.x86_64",
+            boot3_start_s,
+        ));
+        env.write_sysfs("var/log/wtmp", &wtmp_boot3);
+
+        let mut b2_tel = IngestFrameV1::new_telemetry(
+            10,
+            boot2,
+            268_000_000_000,
+            i64::from(boot2_shutdown_s - 2) * 1_000_000_000,
+        );
+        b2_tel.set_cpu_temp_max_mc(Some(54_000));
+        let b2_sd = IngestFrameV1::new_marker(
+            11,
+            boot2,
+            270_000_000_000,
+            i64::from(boot2_shutdown_s) * 1_000_000_000,
+            MARKER_SHUTDOWN_SIGNAL,
+            "shutdown_signal",
+        );
+        env.write_ring(&[b2_tel, b2_sd], 16);
+
+        env.run_collect();
+        let (inc3_dir, rep3) = env.load_latest_report();
+        assert_matches_draft7_schema(
+            "schemas/report-v1.schema.json",
+            &inc3_dir.join("report.json"),
+        );
+        assert_eq!(rep3["boot_id"], boot3);
+        assert_eq!(rep3["verdict"]["priority"], "P0");
+        assert_eq!(rep3["verdict"]["category"], "graceful_shutdown");
+
+        let conflicts: Vec<&str> = rep3["verdict"]["conflicts"]
+            .as_array()
+            .expect("boot3 conflicts")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            !conflicts.iter().any(|c| c.contains("P3")),
+            "Boot 3 conflicts must contain NO 'P3' leak from stale kdump: {conflicts:?}"
+        );
+        assert!(
+            conflicts
+                .iter()
+                .any(|c| c.contains("stale kdump entry ignored") && c.contains(crash_entry)),
+            "Boot 3 conflicts must note stale kdump ignored: {conflicts:?}"
+        );
+
+        assert!(
+            rep3.get("software_faults")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty),
+            "Boot 3 software_faults must be empty when kdump is stale: {}",
+            rep3["software_faults"]
+        );
+        let ev_ids: Vec<&str> = rep3["events"]
+            .as_array()
+            .expect("boot3 events")
+            .iter()
+            .filter_map(|e| e["event_id"].as_str())
+            .collect();
+        for forbidden_prefix in ["kdump-", "pstore-vmcore-dmesg", "swfault-kdump_"] {
+            assert!(
+                !ev_ids.iter().any(|id| id.starts_with(forbidden_prefix)),
+                "Boot 3 events must not include stale '{forbidden_prefix}*' event: {ev_ids:?}"
+            );
+        }
+        assert!(
+            !inc3_dir.join("raw").join("kdump").exists(),
+            "Boot 3 must not archive stale kdump raw files"
+        );
+
+        let stale_list: Vec<&str> = rep3["stale_kdump_ignored"]
+            .as_array()
+            .expect("boot3 stale_kdump_ignored")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            stale_list.contains(&crash_entry),
+            "stale_kdump_ignored must contain '{crash_entry}': {stale_list:?}"
+        );
+        assert_eq!(rep3["attribution"]["primary"], "external_ops");
+        assert_eq!(rep3["attribution"]["confidence"], "high");
+    }
+
+    // Subcase B(i) (Rule B without kdump_ownership.json — fresh install):
+    // `entry_ts_s < prev_boot_start_s - 60` while `entry_ts_s + 600 >= prev_boot_end_s`
+    // -> ONLY Rule B filters it as stale (clean mutation guard for M2).
+    {
+        let env = TestEnv::new("52b1-v041-kdump-rule-b-predates-start");
+        let prev_boot = "b5200000-0000-0000-0000-000000000011";
+        let curr_boot = "b5200000-0000-0000-0000-000000000012";
+        env.write_base_host(curr_boot, "node-sim-el7");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+
+        let prev_start_s = 1_700_521_000_i32;
+        let prev_end_s = 1_700_521_050_i32;
+        let curr_start_s = 1_700_521_110_i32;
+        let stale_entry_ts = 1_700_520_800_u64; // +60 < prev_start_s, +600 >= prev_end_s
+
+        write_kdump_vmcore_dmesg_with_mtime(
+            &env,
+            crash_entry,
+            kdump_oops.as_bytes(),
+            stale_entry_ts,
+        );
+        let mut wtmp = Vec::new();
+        wtmp.extend_from_slice(&make_utmp_record(
+            UT_BOOT_TIME,
+            0,
+            "~",
+            "reboot",
+            "3.10.0-sim.el7.x86_64",
+            prev_start_s,
+        ));
+        wtmp.extend_from_slice(&make_utmp_record(
+            UT_RUN_LVL,
+            0,
+            "~",
+            "shutdown",
+            "3.10.0-sim.el7.x86_64",
+            prev_end_s,
+        ));
+        wtmp.extend_from_slice(&make_utmp_record(
+            UT_BOOT_TIME,
+            0,
+            "~",
+            "reboot",
+            "3.10.0-sim.el7.x86_64",
+            curr_start_s,
+        ));
+        env.write_sysfs("var/log/wtmp", &wtmp);
+
+        let sd = IngestFrameV1::new_marker(
+            2,
+            prev_boot,
+            50_000_000_000,
+            i64::from(prev_end_s) * 1_000_000_000,
+            MARKER_SHUTDOWN_SIGNAL,
+            "shutdown_signal",
+        );
+        env.write_ring(&[sd], 16);
+
+        assert!(!env.state_dir.join("kdump_ownership.json").exists());
+        env.run_collect();
+        let (_inc_dir, rep) = env.load_latest_report();
+        assert_eq!(rep["verdict"]["priority"], "P0");
+        assert_eq!(rep["verdict"]["category"], "graceful_shutdown");
+        assert!(
+            rep["stale_kdump_ignored"]
+                .as_array()
+                .expect("Rule B stale_kdump_ignored")
+                .iter()
+                .any(|v| v == crash_entry),
+            "Rule B must filter entry predating prev_boot_start_s - 60: {rep}"
+        );
+        assert!(
+            rep["verdict"]["conflicts"]
+                .as_array()
+                .expect("conflicts")
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|c| c.contains("predates prev boot start")),
+            "expected Rule B note in conflicts: {}",
+            rep["verdict"]["conflicts"]
+        );
+        assert_eq!(rep["attribution"]["primary"], "external_ops");
+        assert_eq!(rep["attribution"]["confidence"], "high");
+    }
+
+    // Subcase B(ii) (Rule C without kdump_ownership.json — fresh install):
+    // `entry_ts_s >= prev_boot_start_s` AND `entry_ts_s + 600 < prev_boot_end_s`
+    // (system stayed alive >10m after crash dump before graceful reboot) -> ONLY Rule C filters it.
+    {
+        let env = TestEnv::new("52b2-v041-kdump-rule-c-predates-end");
+        let prev_boot = "b5200000-0000-0000-0000-000000000021";
+        let curr_boot = "b5200000-0000-0000-0000-000000000022";
+        env.write_base_host(curr_boot, "node-sim-el7");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+
+        let prev_start_s = 1_700_522_000_i32;
+        let prev_end_s = 1_700_524_000_i32;
+        let curr_start_s = 1_700_524_060_i32;
+        let stale_entry_ts = 1_700_522_100_u64; // >= prev_start_s, +600 < prev_end_s
+
+        write_kdump_vmcore_dmesg_with_mtime(
+            &env,
+            crash_entry,
+            kdump_oops.as_bytes(),
+            stale_entry_ts,
+        );
+        let mut wtmp = Vec::new();
+        wtmp.extend_from_slice(&make_utmp_record(
+            UT_BOOT_TIME,
+            0,
+            "~",
+            "reboot",
+            "3.10.0-sim.el7.x86_64",
+            prev_start_s,
+        ));
+        wtmp.extend_from_slice(&make_utmp_record(
+            UT_RUN_LVL,
+            0,
+            "~",
+            "shutdown",
+            "3.10.0-sim.el7.x86_64",
+            prev_end_s,
+        ));
+        wtmp.extend_from_slice(&make_utmp_record(
+            UT_BOOT_TIME,
+            0,
+            "~",
+            "reboot",
+            "3.10.0-sim.el7.x86_64",
+            curr_start_s,
+        ));
+        env.write_sysfs("var/log/wtmp", &wtmp);
+
+        let sd = IngestFrameV1::new_marker(
+            2,
+            prev_boot,
+            2_000_000_000_000,
+            i64::from(prev_end_s) * 1_000_000_000,
+            MARKER_SHUTDOWN_SIGNAL,
+            "shutdown_signal",
+        );
+        env.write_ring(&[sd], 16);
+
+        assert!(!env.state_dir.join("kdump_ownership.json").exists());
+        env.run_collect();
+        let (_inc_dir, rep) = env.load_latest_report();
+        assert_eq!(rep["verdict"]["priority"], "P0");
+        assert_eq!(rep["verdict"]["category"], "graceful_shutdown");
+        assert!(
+            rep["stale_kdump_ignored"]
+                .as_array()
+                .expect("Rule C stale_kdump_ignored")
+                .iter()
+                .any(|v| v == crash_entry),
+            "Rule C must filter entry >10m before prev_boot_end_s: {rep}"
+        );
+        assert!(
+            rep["verdict"]["conflicts"]
+                .as_array()
+                .expect("conflicts")
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|c| c.contains("predates prev boot end by >10m")),
+            "expected Rule C note in conflicts: {}",
+            rep["verdict"]["conflicts"]
+        );
+        assert_eq!(rep["attribution"]["primary"], "external_ops");
+        assert_eq!(rep["attribution"]["confidence"], "high");
+    }
+
+    // Subcase B(iii) (Anti-FP: true crash followed by 10-hour power-off before reboot):
+    // `prev_boot_end_s ≈ entry_ts_s` while `curr_boot_start_s = entry_ts_s + 36000`
+    // -> MUST NOT be falsely filtered!
+    {
+        let env = TestEnv::new("52b3-v041-kdump-10h-poweroff-not-stale");
+        let prev_boot = "b5200000-0000-0000-0000-000000000031";
+        let curr_boot = "b5200000-0000-0000-0000-000000000032";
+        env.write_base_host(curr_boot, "node-sim-el7");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+
+        let prev_start_s = 1_700_500_000_i32;
+        let crash_ts_s = 1_700_510_000_u64;
+        let curr_start_s = (crash_ts_s as i32) + 36_000; // 10 hours later
+
+        write_kdump_vmcore_dmesg_with_mtime(&env, crash_entry, kdump_oops.as_bytes(), crash_ts_s);
+        let mut wtmp = Vec::new();
+        wtmp.extend_from_slice(&make_utmp_record(
+            UT_BOOT_TIME,
+            0,
+            "~",
+            "reboot",
+            "3.10.0-sim.el7.x86_64",
+            prev_start_s,
+        ));
+        wtmp.extend_from_slice(&make_utmp_record(
+            UT_BOOT_TIME,
+            0,
+            "~",
+            "reboot",
+            "3.10.0-sim.el7.x86_64",
+            curr_start_s,
+        ));
+        env.write_sysfs("var/log/wtmp", &wtmp);
+
+        let mut prev_tail = IngestFrameV1::new_telemetry(
+            1,
+            prev_boot,
+            9_998_000_000_000,
+            (crash_ts_s as i64 - 2) * 1_000_000_000,
+        );
+        prev_tail.set_cpu_temp_max_mc(Some(66_000));
+        env.write_ring(&[prev_tail], 16);
+
+        assert!(!env.state_dir.join("kdump_ownership.json").exists());
+        env.run_collect();
+        let (_inc_dir, rep) = env.load_latest_report();
+        assert_eq!(rep["boot_continuity"]["downtime_s"], 36_002);
+        assert_eq!(rep["verdict"]["priority"], "P3");
+        assert!(
+            !rep["software_faults"]
+                .as_array()
+                .expect("10h-poweroff software_faults")
+                .is_empty(),
+            "True crash followed by 10h power-off MUST capture kdump: {rep}"
+        );
+        assert!(
+            rep.get("stale_kdump_ignored")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty),
+            "True crash followed by 10h power-off MUST NOT be marked stale: {rep}"
+        );
+        assert!(
+            env.state_dir.join("kdump_ownership.json").is_file(),
+            "Accepted kdump after 10h power-off must be recorded in kdump_ownership.json"
+        );
+    }
+}
+
+#[test]
+fn e2e_53_el7_rip_symbol_and_call_trace_culprit_module() {
+    // Subcase A: EL7 kernel 3.10 IP:/RIP: dual-bracket format + `Modules linked in: net_accel_drv(OE) nic_sim`
+    // + pure core-kernel `Call Trace:` -> `rip_symbol == "__tlb_remove_page+0xa/0xa0"`,
+    // `culprit_module == None` (NEVER `"net_accel_drv"`!), and `hwbox triage` prints `module=core_kernel`.
+    {
+        let env = TestEnv::new("53a-v041-el7-core-kernel-rip");
+        let prev_boot = "b5300000-0000-0000-0000-000000000001";
+        let curr_boot = "b5300000-0000-0000-0000-000000000002";
+        env.write_base_host(curr_boot, "node-sim-el7");
+        env.write_sysfs("proc/sys/kernel/osrelease", b"3.10.0-sim.el7.x86_64\n");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+
+        let el7_core_oops = "\
+[12345.100000] BUG: unable to handle kernel NULL pointer dereference at 0000000000000010
+[12345.100010] IP: [<ffffffff857ef64a>] __tlb_remove_page+0xa/0xa0
+[12345.100020] Oops: 0000 [#1] SMP
+[12345.100030] Modules linked in: net_accel_drv(OE) nic_sim
+[12345.100040] CPU: 4 PID: 2345 Comm: sim_worker Tainted: G           OE  3.10.0-sim.el7.x86_64 #1
+[12345.100050] RIP: 0010:[<ffffffff857ef64a>]  [<ffffffff857ef64a>] __tlb_remove_page+0xa/0xa0
+[12345.100060] RSP: 0018:ffffa0431e033c60  EFLAGS: 00010202
+[12345.100070] Call Trace:
+[12345.100080]  [<ffffffff857ef910>] free_pgtables+0x80/0x110
+[12345.100090]  [<ffffffff857f3020>] exit_mmap+0xd0/0x1a0
+[12345.100100]  [<ffffffff85697110>] mmput+0x60/0xf0
+[12345.100110] Code: 48 89 fb 48 8b 47 08 48 85 c0
+[12345.100120] RIP  [<ffffffff857ef64a>] __tlb_remove_page+0xa/0xa0
+";
+        env.write_sysfs(
+            "var/log/journal_prev_kernel_err.log",
+            el7_core_oops.as_bytes(),
+        );
+
+        env.run_collect();
+        let (inc_dir, report) = env.load_latest_report();
+        assert_matches_draft7_schema(
+            "schemas/report-v1.schema.json",
+            &inc_dir.join("report.json"),
+        );
+
+        let sw_list = report["software_faults"]
+            .as_array()
+            .expect("software_faults array");
+        assert_eq!(sw_list.len(), 1, "expected 1 software fault: {sw_list:?}");
+        let sw = &sw_list[0];
+        assert_eq!(sw["kind"], "kernel_oops_bug");
+        assert_eq!(sw["rip_symbol"], "__tlb_remove_page+0xa/0xa0");
+        assert!(
+            sw.get("culprit_module").is_none() || sw["culprit_module"].is_null(),
+            "Modules linked in must NEVER populate culprit_module for core-kernel Oops: {sw}"
+        );
+
+        let cfg = env.config_path.to_string_lossy().into_owned();
+        let state = env.state_dir.to_string_lossy().into_owned();
+        let triage = env.run_hwbox(&["triage", "--config", &cfg, "--state-dir", &state]);
+        assert!(
+            triage.status.success(),
+            "hwbox triage failed: {}",
+            String::from_utf8_lossy(&triage.stderr)
+        );
+        let triage_txt = String::from_utf8_lossy(&triage.stdout);
+        assert!(
+            triage_txt.contains("module=core_kernel"),
+            "expected 'module=core_kernel' in triage output:\n{triage_txt}"
+        );
+        assert!(
+            triage_txt.contains("rip=__tlb_remove_page+0xa/0xa0"),
+            "expected EL7 RIP symbol in triage output:\n{triage_txt}"
+        );
+        assert!(
+            !triage_txt.contains("module=net_accel_drv"),
+            "triage must never blame unrelated Modules linked in driver:\n{triage_txt}"
+        );
+    }
+
+    // Subcase B: Core-kernel `RIP:` + `Modules linked in: net_accel_drv(OE) nic_sim` + `Call Trace:`
+    // frame in `[nic_sim]` -> `culprit_module == Some("nic_sim")` (NOT `"net_accel_drv"`!).
+    {
+        let env = TestEnv::new("53b-v041-call-trace-culprit-module");
+        let prev_boot = "b5300000-0000-0000-0000-000000000003";
+        let curr_boot = "b5300000-0000-0000-0000-000000000004";
+        env.write_base_host(curr_boot, "node-sim-el7");
+        env.write_sysfs("proc/sys/kernel/osrelease", b"3.10.0-sim.el7.x86_64\n");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+
+        let el7_call_trace_oops = "\
+[12345.200000] BUG: unable to handle kernel NULL pointer dereference at 0000000000000020
+[12345.200010] IP: [<ffffffff85610200>] skb_release_data+0x30/0x120
+[12345.200020] Oops: 0000 [#1] SMP
+[12345.200030] Modules linked in: net_accel_drv(OE) nic_sim
+[12345.200040] CPU: 6 PID: 2400 Comm: ksoftirqd/6 Tainted: G           OE  3.10.0-sim.el7.x86_64 #1
+[12345.200050] RIP: 0010:[<ffffffff85610200>]  [<ffffffff85610200>] skb_release_data+0x30/0x120
+[12345.200060] RSP: 0018:ffffa0431e033c60  EFLAGS: 00010202
+[12345.200070] Call Trace:
+[12345.200080]  [<ffffffff85610500>] consume_skb+0x30/0x90
+[12345.200090]  [<ffffffffc0123456>] sim_driver_xmit+0x30/0x90 [nic_sim]
+[12345.200100]  [<ffffffff85910000>] dev_hard_start_xmit+0x120/0x200
+[12345.200110] Code: 48 8b 07 48 85 c0
+";
+        env.write_sysfs(
+            "var/log/journal_prev_kernel_err.log",
+            el7_call_trace_oops.as_bytes(),
+        );
+
+        env.run_collect();
+        let (_inc_dir, report) = env.load_latest_report();
+        let sw_list = report["software_faults"]
+            .as_array()
+            .expect("software_faults array");
+        assert_eq!(sw_list.len(), 1, "expected 1 software fault: {sw_list:?}");
+        let sw = &sw_list[0];
+        assert_eq!(sw["rip_symbol"], "skb_release_data+0x30/0x120");
+        assert_eq!(
+            sw["culprit_module"], "nic_sim",
+            "Call Trace must resolve culprit_module to nic_sim, never net_accel_drv: {sw}"
+        );
+
+        let cfg = env.config_path.to_string_lossy().into_owned();
+        let state = env.state_dir.to_string_lossy().into_owned();
+        let triage = env.run_hwbox(&["triage", "--config", &cfg, "--state-dir", &state]);
+        assert!(triage.status.success());
+        let triage_txt = String::from_utf8_lossy(&triage.stdout);
+        assert!(
+            triage_txt.contains("module=nic_sim"),
+            "expected 'module=nic_sim' in triage output:\n{triage_txt}"
+        );
+    }
+}
+
+#[test]
+fn e2e_54_core_kernel_pointer_sdc_vs_null_deref() {
+    let upper32_sdc_oops = "\
+[98765.100000] BUG: unable to handle kernel paging request at 000000001e033df8
+[98765.100005] IP: [<ffffffff857ef64a>] __tlb_remove_page+0xa/0xa0
+[98765.100010] Oops: 0000 [#1] SMP
+[98765.100015] Modules linked in: net_accel_drv(OE) nic_sim
+[98765.100020] CPU: 12 PID: 4200 Comm: sim_compute Tainted: G           OE  3.10.0-sim.el7.x86_64 #1
+[98765.100025] task: ffffa060c3fc3180 ti: ffffa0431e030000 task.ti: ffffa0431e030000
+[98765.100030] RIP: 0010:[<ffffffff857ef64a>]  [<ffffffff857ef64a>] __tlb_remove_page+0xa/0xa0
+[98765.100035] RSP: 0018:ffffa0431e033c60  EFLAGS: 00010202
+[98765.100040] RAX: 0000000000000000 RBX: ffffa0431e033dc0 RCX: 0000000000000001
+[98765.100045] RDX: 0000000000000000 RSI: ffffa0431e033dd0 RDI: 000000001e033dd0
+[98765.100050] CR2: 000000001e033df8 CR3: 0000001234560000 CR4: 00000000003607e0
+[98765.100055] Call Trace:
+[98765.100060]  [<ffffffff857ef910>] free_pgtables+0x80/0x110
+[98765.100065]  [<ffffffff857f3020>] exit_mmap+0xd0/0x1a0
+[98765.100070] Code: 48 89 fb 48 8b 47 08
+[98765.100075] Kernel panic - not syncing: Fatal exception
+";
+
+    // Case A1 (Upper-32 zeroing SDC standalone): must flag SDC, dedup trailing panic,
+    // NEVER attribute to `software_kernel`, and render `[SUSPECTED_HW_SDC: upper_32bit_zeroed_stack_ptr]`.
+    {
+        let env = TestEnv::new("54a1-v041-sdc-upper32-standalone");
+        let prev_boot = "b5400000-0000-0000-0000-000000000001";
+        let curr_boot = "b5400000-0000-0000-0000-000000000002";
+        env.write_base_host(curr_boot, "node-sim-el7");
+        env.write_sysfs("proc/sys/kernel/osrelease", b"3.10.0-sim.el7.x86_64\n");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+
+        env.write_sysfs(
+            "var/log/journal_prev_kernel_err.log",
+            upper32_sdc_oops.as_bytes(),
+        );
+
+        env.run_collect();
+        let (inc_dir, report) = env.load_latest_report();
+        assert_matches_draft7_schema(
+            "schemas/report-v1.schema.json",
+            &inc_dir.join("report.json"),
+        );
+
+        let sw_list = report["software_faults"]
+            .as_array()
+            .expect("software_faults array");
+        assert_eq!(
+            sw_list.len(),
+            1,
+            "trailing Kernel panic must be deduplicated into the SDC Oops record: {sw_list:?}"
+        );
+        let sw = &sw_list[0];
+        assert_eq!(sw["suspected_hw_corruption"], true);
+        assert_eq!(sw["hw_corruption_reason"], "upper_32bit_zeroed_stack_ptr");
+        assert_eq!(sw["cr2_hex"], "0x000000001e033df8");
+        assert_eq!(sw["rsp_hex"], "0xffffa0431e033c60");
+        assert!(
+            sw.get("culprit_module").is_none() || sw["culprit_module"].is_null(),
+            "pure core-kernel SDC Oops must keep culprit_module == None: {sw}"
+        );
+        assert_ne!(
+            report["attribution"]["primary"], "software_kernel",
+            "SDC Oops must NEVER attribute to software_kernel: {}",
+            report["attribution"]
+        );
+
+        let cfg = env.config_path.to_string_lossy().into_owned();
+        let state = env.state_dir.to_string_lossy().into_owned();
+        let triage = env.run_hwbox(&["triage", "--config", &cfg, "--state-dir", &state]);
+        assert!(triage.status.success());
+        let triage_txt = String::from_utf8_lossy(&triage.stdout);
+        assert!(
+            triage_txt.contains("[SUSPECTED_HW_SDC: upper_32bit_zeroed_stack_ptr]"),
+            "missing SDC marker in triage output:\n{triage_txt}"
+        );
+        assert!(
+            triage_txt.contains("module=core_kernel"),
+            "missing module=core_kernel in triage output:\n{triage_txt}"
+        );
+    }
+
+    // Case A2 (SDC + strong OC posture converges cleanly to `hardware_oc_suspected`).
+    {
+        let env = TestEnv::new("54a2-v041-sdc-with-oc-converges");
+        let prev_boot = "b5400000-0000-0000-0000-000000000011";
+        let curr_boot = "b5400000-0000-0000-0000-000000000012";
+        env.write_base_host(curr_boot, "node-sim-w790");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+
+        env.write_sysfs(
+            "var/log/journal_prev_kernel_err.log",
+            upper32_sdc_oops.as_bytes(),
+        );
+        let dmi = build_smbios_dmi_with_proc_and_dimm(
+            4800,
+            2600,
+            0x001A,
+            65536,
+            4800,
+            6000,
+            "DIMM_A1",
+            "SN-SIM-5401",
+        );
+        env.write_sysfs("sys/firmware/dmi/tables/DMI", &dmi);
+        env.write_sysfs(
+            "sys/devices/system/edac/mc/mc0/dimm0/dimm_label",
+            b"DIMM_A1\n",
+        );
+        env.write_sysfs("sys/devices/system/edac/mc/mc0/dimm0/dimm_ce_count", b"0\n");
+        env.write_sysfs("sys/devices/system/edac/mc/mc0/dimm0/dimm_ue_count", b"0\n");
+        write_block_fixture(&env, "nvme0n1", 0, 1_000_000_000, Some(0), "0x0");
+        write_pcie_fixture(
+            &env,
+            "0000_01_00.0",
+            "0x1022",
+            "0x1483",
+            "0x010802",
+            4,
+            4,
+            None,
+            None,
+        );
+
+        let mut frames = Vec::new();
+        let base_wall = 1_700_540_000_i64;
+        for i in 0..6u64 {
+            let mut f = IngestFrameV1::new_telemetry(
+                1 + i,
+                prev_boot,
+                (100 + i) * 1_000_000_000,
+                (base_wall + i as i64) * 1_000_000_000,
+            );
+            f.set_pkg_power_mw(Some(320_000));
+            f.set_psu_input_mw(Some(510_000));
+            f.set_cpu_temp_max_mc(Some(74_000));
+            f.set_tjmax_mc(Some(100_000));
+            f.set_cpu_busy_bp(Some(9_600));
+            f.set_throttle_flags(Some(0));
+            frames.push(f);
+        }
+        env.write_ring(&frames, 32);
+
+        env.run_collect();
+        let (_inc_dir, report) = env.load_latest_report();
+        assert_eq!(report["oc_posture"]["status"], "overclocked");
+        assert_eq!(
+            report["attribution"]["primary"], "hardware_oc_suspected",
+            "SDC + active OC posture + high load + clean peripherals must converge to hardware_oc_suspected: {}",
+            report["attribution"]
+        );
+        assert_eq!(report["attribution"]["confidence"], "high");
+    }
+
+    // Case B (Single-bit flip SDC): CR2 differs from canonical RSP by exactly 1 bit.
+    {
+        let env = TestEnv::new("54b-v041-sdc-single-bit-flip");
+        let prev_boot = "b5400000-0000-0000-0000-000000000021";
+        let curr_boot = "b5400000-0000-0000-0000-000000000022";
+        env.write_base_host(curr_boot, "node-sim-el7");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+
+        let bitflip_oops = "\
+[98765.200000] BUG: unable to handle kernel paging request at ffffa0431e033c61
+[98765.200010] IP: [<ffffffff857ef64a>] __tlb_remove_page+0xa/0xa0
+[98765.200020] CPU: 3 PID: 4210 Comm: sim_compute Not tainted
+[98765.200030] RIP: 0010:[<ffffffff857ef64a>]  [<ffffffff857ef64a>] __tlb_remove_page+0xa/0xa0
+[98765.200040] RSP: 0018:ffffa0431e033c60  EFLAGS: 00010202
+[98765.200050] CR2: ffffa0431e033c61 CR3: 0000001234560000 CR4: 00000000003607e0
+[98765.200060] Call Trace:
+[98765.200070]  [<ffffffff857ef910>] free_pgtables+0x80/0x110
+[98765.200080] Kernel panic - not syncing: Fatal exception
+";
+        env.write_sysfs(
+            "var/log/journal_prev_kernel_err.log",
+            bitflip_oops.as_bytes(),
+        );
+
+        env.run_collect();
+        let (_inc_dir, report) = env.load_latest_report();
+        let sw_list = report["software_faults"]
+            .as_array()
+            .expect("software_faults array");
+        assert_eq!(sw_list.len(), 1);
+        let sw = &sw_list[0];
+        assert_eq!(sw["suspected_hw_corruption"], true);
+        assert_eq!(sw["hw_corruption_reason"], "single_bit_flip_kernel_ptr");
+        assert_eq!(sw["cr2_hex"], "0xffffa0431e033c61");
+        assert_eq!(sw["rsp_hex"], "0xffffa0431e033c60");
+        assert_ne!(report["attribution"]["primary"], "software_kernel");
+    }
+
+    // Case C (Negative NULL-deref exclusion — CRITICAL for M6):
+    // Both standard RSP (`ffffa0431e033c60`) and low-32-proximate RSP (`ffffa04300000060`)
+    // with `CR2 = 0x28` MUST keep `suspected_hw_corruption == false` and attribute to
+    // `software_kernel` with `confidence == "high"`.
+    for (idx, rsp_val) in ["ffffa0431e033c60", "ffffa04300000060"].iter().enumerate() {
+        let env = TestEnv::new(&format!("54c{idx}-v041-null-deref-exclusion"));
+        let prev_boot = format!("b5400000-0000-0000-0000-00000000003{idx}");
+        let curr_boot = format!("b5400000-0000-0000-0000-00000000004{idx}");
+        env.write_base_host(&curr_boot, "node-sim-el7");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+
+        let null_deref_oops = format!(
+            "\
+[98765.300000] BUG: unable to handle kernel NULL pointer dereference at 0000000000000028
+[98765.300010] IP: [<ffffffff857ef64a>] __tlb_remove_page+0xa/0xa0
+[98765.300020] CPU: 5 PID: 4220 Comm: sim_worker Not tainted
+[98765.300030] RIP: 0010:[<ffffffff857ef64a>]  [<ffffffff857ef64a>] __tlb_remove_page+0xa/0xa0
+[98765.300040] RSP: 0018:{rsp_val}  EFLAGS: 00010202
+[98765.300050] CR2: 0000000000000028 CR3: 0000001234560000 CR4: 00000000003607e0
+[98765.300060] Call Trace:
+[98765.300070]  [<ffffffff857ef910>] free_pgtables+0x80/0x110
+[98765.300080] Kernel panic - not syncing: Fatal exception
+"
+        );
+        env.write_sysfs(
+            "var/log/journal_prev_kernel_err.log",
+            null_deref_oops.as_bytes(),
+        );
+
+        env.run_collect();
+        let (_inc_dir, report) = env.load_latest_report();
+        let sw_list = report["software_faults"]
+            .as_array()
+            .expect("software_faults array");
+        assert_eq!(sw_list.len(), 1);
+        let sw = &sw_list[0];
+        let is_sdc = sw
+            .get("suspected_hw_corruption")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        assert!(
+            !is_sdc,
+            "NULL pointer dereference at 0x28 (rsp={rsp_val}) must NEVER trigger SDC: {sw}"
+        );
+        assert!(
+            sw.get("hw_corruption_reason").is_none() || sw["hw_corruption_reason"].is_null(),
+            "NULL dereference must have no hw_corruption_reason: {sw}"
+        );
+        assert_eq!(report["attribution"]["primary"], "software_kernel");
+        assert_eq!(report["attribution"]["confidence"], "high");
+    }
+}
+
+#[test]
+fn e2e_55_cmdline_idle_poll_mce_ignore_ce_and_partial_stock_downweight() {
+    let env = TestEnv::new("55-v041-cmdline-partial-stock");
+    let prev_boot = "b5500000-0000-0000-0000-000000000001";
+    let curr_boot = "b5500000-0000-0000-0000-000000000002";
+    env.write_base_host(curr_boot, "node-sim-el7");
+    fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+        .expect("write last_boot_id");
+
+    // Kernel cmdline with all 5 diagnostic-affecting boot flags; NO RAPL/powercap.
+    env.write_sysfs(
+        "proc/cmdline",
+        b"BOOT_IMAGE=/vmlinuz ro idle=poll mce=ignore_ce nmi_watchdog=0 nosoftlockup noht\n",
+    );
+
+    // Only SMBIOS Type 17 (4800 == 4800), zero RAPL and zero pkg_power_w telemetry.
+    let dmi = build_smbios_dmi_with_dimm(
+        0x0011,
+        65536,
+        4800,
+        4800,
+        "DIMM_A1",
+        "NODE 0 CHANNEL 0",
+        "SimMem",
+        "SN-SIM-5501",
+        "PN-SIM-DDR5",
+    );
+    env.write_sysfs("sys/firmware/dmi/tables/DMI", &dmi);
+
+    // Ring tail frames with cpu_busy_bp = 10000 (100% pinned by idle=poll) and NO pkg_power_mw.
+    let mut frames = Vec::new();
+    let base_wall = 1_700_550_000_i64;
+    for i in 0..6u64 {
+        let mut f = IngestFrameV1::new_telemetry(
+            1 + i,
+            prev_boot,
+            (100 + i) * 1_000_000_000,
+            (base_wall + i as i64) * 1_000_000_000,
+        );
+        f.set_cpu_temp_max_mc(Some(58_000));
+        f.set_cpu_busy_bp(Some(10_000));
+        frames.push(f);
+    }
+    env.write_ring(&frames, 32);
+
+    let cfg = env.config_path.to_string_lossy().into_owned();
+    let state = env.state_dir.to_string_lossy().into_owned();
+
+    // 1. `hwbox doctor` reports [INFO] kernel_cmdline mentioning idle=poll & mce=ignore_ce.
+    let doctor = env.run_hwbox(&["doctor", "--config", &cfg, "--state-dir", &state]);
+    assert!(
+        doctor.status.success(),
+        "hwbox doctor failed: {}",
+        String::from_utf8_lossy(&doctor.stderr)
+    );
+    let doctor_txt = String::from_utf8_lossy(&doctor.stdout);
+    let cmdline_line = doctor_txt
+        .lines()
+        .find(|l| l.contains("kernel_cmdline"))
+        .unwrap_or_else(|| panic!("missing kernel_cmdline line in doctor output:\n{doctor_txt}"));
+    assert!(
+        cmdline_line.contains("[INFO]"),
+        "expected [INFO] status on kernel_cmdline line: {cmdline_line}"
+    );
+    assert!(
+        cmdline_line.contains("idle=poll") && cmdline_line.contains("mce=ignore_ce"),
+        "expected idle=poll and mce=ignore_ce in doctor kernel_cmdline line: {cmdline_line}"
+    );
+
+    // 2. `hwbox collect` records kernel_cmdline_flags, downgrades idle=poll waveform to `normal`,
+    //    sets `power_baseline_observed == false` with `partial_baseline_no_power_telemetry`,
+    //    and applies `-10` (NOT `-30`!) partial stock downweight to `hardware_oc_suspected`.
+    env.run_collect();
+    let (inc_dir, report) = env.load_latest_report();
+    assert_matches_draft7_schema(
+        "schemas/report-v1.schema.json",
+        &inc_dir.join("report.json"),
+    );
+
+    assert_eq!(report["verdict"]["priority"], "P4");
+    assert_eq!(report["verdict"]["category"], "silent_hard_reset");
+
+    let kcmd = &report["kernel_cmdline_flags"];
+    assert_eq!(kcmd["idle_poll"], true);
+    assert_eq!(kcmd["mce_ignore_ce"], true);
+    assert_eq!(kcmd["nmi_watchdog_disabled"], true);
+    assert_eq!(kcmd["nosoftlockup"], true);
+    assert_eq!(kcmd["noht"], true);
+
+    assert_eq!(
+        report["blackbox_tail_summary"]["load_waveform"], "normal",
+        "idle=poll without pkg_power_w must degrade 100% Busy% to normal, NEVER steady_high_load: {}",
+        report["blackbox_tail_summary"]
+    );
+
+    assert_eq!(report["oc_posture"]["status"], "stock");
+    assert_eq!(report["oc_posture"]["power_baseline_observed"], false);
+    let signals: Vec<&str> = report["oc_posture"]["signals"]
+        .as_array()
+        .expect("oc_posture.signals")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        signals.contains(&"partial_baseline_no_power_telemetry"),
+        "expected partial_baseline_no_power_telemetry in signals: {signals:?}"
+    );
+
+    let evidence = report["attribution"]["evidence"]
+        .as_array()
+        .expect("attribution.evidence");
+    assert!(
+        evidence.iter().any(|e| {
+            e["code"] == "oc_contradicted_by_partial_stock_posture"
+                && e["target"] == "hardware_oc_suspected"
+                && e["delta"] == -10
+        }),
+        "expected -10 oc_contradicted_by_partial_stock_posture in evidence: {evidence:?}"
+    );
+    assert!(
+        !evidence
+            .iter()
+            .any(|e| e["code"] == "oc_contradicted_by_stock_posture" || e["delta"] == -30),
+        "partial stock without power telemetry must NOT apply full -30 penalty: {evidence:?}"
+    );
+}
+
+#[test]
+fn e2e_56_hardware_health_pcie_firmware_first_matches_doctor() {
+    let env = TestEnv::new("56-v041-pcie-firmware-first");
+    let prev_boot = "b5600000-0000-0000-0000-000000000001";
+    let curr_boot = "b5600000-0000-0000-0000-000000000002";
+    env.write_base_host(curr_boot, "node-sim-el7");
+    fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+        .expect("write last_boot_id");
+
+    // ACPI HEST present + PCIe endpoint with static link-width mismatch (4 < 8) and ZERO sysfs
+    // `aer_dev_fatal` / `aer_dev_correctable` files (forces `static_zero_aer == true` info event).
+    env.write_sysfs("sys/firmware/acpi/tables/HEST", b"HEST\x28\x00\x00\x00");
+    let base = "sys/bus/pci/devices/0000_3b_00.0";
+    env.write_sysfs(&format!("{base}/vendor"), b"0x144d\n");
+    env.write_sysfs(&format!("{base}/device"), b"0xa808\n");
+    env.write_sysfs(&format!("{base}/class"), b"0x010802\n");
+    env.write_sysfs(&format!("{base}/current_link_speed"), b"16.0 GT/s PCIe\n");
+    env.write_sysfs(&format!("{base}/max_link_speed"), b"16.0 GT/s PCIe\n");
+    env.write_sysfs(&format!("{base}/current_link_width"), b"4\n");
+    env.write_sysfs(&format!("{base}/max_link_width"), b"8\n");
+
+    let cfg = env.config_path.to_string_lossy().into_owned();
+    let state = env.state_dir.to_string_lossy().into_owned();
+
+    // 1. `hwbox doctor` reports APEI/HEST firmware-first.
+    let doctor = env.run_hwbox(&["doctor", "--config", &cfg, "--state-dir", &state]);
+    assert!(
+        doctor.status.success(),
+        "hwbox doctor failed: {}",
+        String::from_utf8_lossy(&doctor.stderr)
+    );
+    let doctor_txt = String::from_utf8_lossy(&doctor.stdout);
+    assert!(
+        doctor_txt.contains("APEI/HEST firmware-first"),
+        "expected APEI/HEST firmware-first in doctor output:\n{doctor_txt}"
+    );
+
+    // 2. `hwbox collect` sets `hardware_health.pcie_aer == "firmware_first"` even with `static_zero_aer`.
+    env.run_collect();
+    let (inc_dir, report) = env.load_latest_report();
+    assert_matches_draft7_schema(
+        "schemas/report-v1.schema.json",
+        &inc_dir.join("report.json"),
+    );
+
+    let events = report["events"].as_array().expect("events array");
+    assert!(
+        events.iter().any(|e| {
+            e["code"] == "PCIE_LINK_WIDTH_STATIC_MISMATCH"
+                && e["details"]["static_zero_aer"] == true
+        }),
+        "expected static_zero_aer PCIE_LINK_WIDTH_STATIC_MISMATCH event in fixture: {events:?}"
+    );
+    assert_eq!(
+        report["hardware_health"]["pcie_aer"], "firmware_first",
+        "PCIe health must match doctor firmware_first when HEST present and 0 sysfs AER counters: {}",
+        report["hardware_health"]
+    );
+
+    // 3. `hwbox triage` displays `PCIe=firmware_first` (NEVER `PCIe=clean`).
+    let triage = env.run_hwbox(&["triage", "--config", &cfg, "--state-dir", &state]);
+    assert!(triage.status.success());
+    let triage_txt = String::from_utf8_lossy(&triage.stdout);
+    assert!(
+        triage_txt.contains("PCIe=firmware_first"),
+        "expected PCIe=firmware_first in triage output:\n{triage_txt}"
+    );
+    assert!(
+        !triage_txt.contains("PCIe=clean"),
+        "triage must NEVER display PCIe=clean under HEST firmware-first:\n{triage_txt}"
+    );
+}
+
+#[test]
+fn e2e_57_api_status_and_analyze_ring_skip_marker_frames() {
+    // Subcase A: Telemetry frames (`turbostat` in boot 1, `exec_json` in boot 2) followed by
+    // trailing marker frames -> `api status` and `analyze --ring` skip marker frames for provider
+    // detection while preserving `last_seq` / `tail_seq` on the final marker frame.
+    {
+        let env = TestEnv::new("57a-v041-skip-markers");
+        let boot1 = "b5700000-0000-0000-0000-000000000001";
+        let boot2 = "b5700000-0000-0000-0000-000000000002";
+        env.write_base_host(boot2, "node-sim-01");
+
+        let base_wall = 1_700_570_000_i64;
+        let b1_start = IngestFrameV1::new_marker(
+            1,
+            boot1,
+            10_000_000_000,
+            base_wall * 1_000_000_000,
+            MARKER_WATCH_START,
+            "watch_start",
+        );
+        let mut b1_tel1 =
+            IngestFrameV1::new_telemetry(2, boot1, 11_000_000_000, (base_wall + 1) * 1_000_000_000);
+        b1_tel1.provider_kind = PROVIDER_TURBOSTAT;
+        b1_tel1.provider_state = PROVIDER_STATE_OK;
+        b1_tel1.set_pkg_power_mw(Some(210_000));
+        b1_tel1.set_cpu_temp_max_mc(Some(64_000));
+
+        let mut b1_tel2 =
+            IngestFrameV1::new_telemetry(3, boot1, 12_000_000_000, (base_wall + 2) * 1_000_000_000);
+        b1_tel2.provider_kind = PROVIDER_TURBOSTAT;
+        b1_tel2.provider_state = PROVIDER_STATE_OK;
+        b1_tel2.set_pkg_power_mw(Some(225_000));
+        b1_tel2.set_cpu_temp_max_mc(Some(66_000));
+
+        let b1_shutdown = IngestFrameV1::new_marker(
+            4,
+            boot1,
+            13_000_000_000,
+            (base_wall + 3) * 1_000_000_000,
+            MARKER_SHUTDOWN_SIGNAL,
+            "shutdown_signal",
+        );
+
+        let b2_start = IngestFrameV1::new_marker(
+            5,
+            boot2,
+            5_000_000_000,
+            (base_wall + 120) * 1_000_000_000,
+            MARKER_WATCH_START,
+            "watch_start",
+        );
+        let mut b2_tel = IngestFrameV1::new_telemetry(
+            6,
+            boot2,
+            6_000_000_000,
+            (base_wall + 121) * 1_000_000_000,
+        );
+        b2_tel.provider_kind = PROVIDER_EXEC_JSON;
+        b2_tel.provider_state = PROVIDER_STATE_OK;
+        b2_tel.set_pkg_power_mw(Some(180_000));
+        b2_tel.set_cpu_temp_max_mc(Some(58_000));
+
+        let b2_stop = IngestFrameV1::new_marker(
+            7,
+            boot2,
+            7_000_000_000,
+            (base_wall + 122) * 1_000_000_000,
+            MARKER_SERVICE_STOP,
+            "service_stop",
+        );
+
+        env.write_ring(
+            &[
+                b1_start,
+                b1_tel1,
+                b1_tel2,
+                b1_shutdown,
+                b2_start,
+                b2_tel,
+                b2_stop,
+            ],
+            32,
+        );
+
+        let cfg = env.config_path.to_string_lossy().into_owned();
+        let state = env.state_dir.to_string_lossy().into_owned();
+        let ring_str = env
+            .state_dir
+            .join("blackbox.ring")
+            .to_string_lossy()
+            .into_owned();
+
+        // 1. `hwbox api status --api 1`: 0 bytes stderr, provider = exec_json / ok, last_seq = 7.
+        let api_out = env.run_hwbox(&[
+            "api",
+            "status",
+            "--api",
+            "1",
+            "--request-id",
+            "e2e57-status",
+            "--config",
+            &cfg,
+            "--state-dir",
+            &state,
+        ]);
+        assert!(
+            api_out.stderr.is_empty(),
+            "hwbox api status MUST emit 0 bytes stderr: {:?}",
+            String::from_utf8_lossy(&api_out.stderr)
+        );
+        assert_eq!(api_out.status.code(), Some(0));
+        let api_line = String::from_utf8(api_out.stdout)
+            .expect("utf8 api stdout")
+            .trim_end_matches('\n')
+            .to_string();
+        assert_json_stdin_matches_draft7_schema("schemas/hwbox-api-v1.schema.json", &api_line);
+        let api_val: Value = serde_json::from_str(&api_line).expect("parse api status");
+        assert_eq!(api_val["ok"], true);
+        assert_eq!(api_val["data"]["active_provider_kind"], "exec_json");
+        assert_eq!(api_val["data"]["provider_state"], "ok");
+        assert_eq!(api_val["data"]["last_seq"], 7);
+
+        // 2. `hwbox analyze --ring <ring> --prev-boot --json`: skips boot 1 trailing shutdown marker
+        //    to report `turbostat`, while `tail_seq == 4` stays on the final marker!
+        let prev_json_out =
+            env.run_hwbox(&["analyze", "--ring", &ring_str, "--prev-boot", "--json"]);
+        assert!(
+            prev_json_out.status.success(),
+            "analyze --ring --prev-boot --json failed: {}",
+            String::from_utf8_lossy(&prev_json_out.stderr)
+        );
+        let prev_json: Value =
+            serde_json::from_slice(&prev_json_out.stdout).expect("parse analyze --prev-boot json");
+        assert_eq!(prev_json["tail_provider_kind"], "turbostat");
+        assert_eq!(prev_json["tail_provider_state"], "ok");
+        assert_eq!(prev_json["tail_seq"], 4);
+
+        // 3. Human output of `hwbox analyze --ring <ring> --prev-boot`.
+        let prev_human_out = env.run_hwbox(&["analyze", "--ring", &ring_str, "--prev-boot"]);
+        assert!(prev_human_out.status.success());
+        let prev_human = String::from_utf8_lossy(&prev_human_out.stdout);
+        assert!(
+            prev_human.contains("Provider:    turbostat (state=ok)"),
+            "expected 'Provider:    turbostat (state=ok)' in human analyze output:\n{prev_human}"
+        );
+        assert!(
+            prev_human.contains("Tail Seq:    4"),
+            "expected 'Tail Seq:    4' in human analyze output:\n{prev_human}"
+        );
+    }
+
+    // Subcase B: Marker-only ring (0 telemetry frames) -> honestly reports `"unknown"`.
+    {
+        let env = TestEnv::new("57b-v041-marker-only-ring");
+        let boot1 = "b5700000-0000-0000-0000-000000000099";
+        env.write_base_host(boot1, "node-sim-01");
+
+        let base_wall = 1_700_571_000_i64;
+        let m1 = IngestFrameV1::new_marker(
+            1,
+            boot1,
+            10_000_000_000,
+            base_wall * 1_000_000_000,
+            MARKER_WATCH_START,
+            "watch_start",
+        );
+        let m2 = IngestFrameV1::new_marker(
+            2,
+            boot1,
+            12_000_000_000,
+            (base_wall + 2) * 1_000_000_000,
+            MARKER_SHUTDOWN_SIGNAL,
+            "shutdown_signal",
+        );
+        env.write_ring(&[m1, m2], 16);
+
+        let cfg = env.config_path.to_string_lossy().into_owned();
+        let state = env.state_dir.to_string_lossy().into_owned();
+        let ring_str = env
+            .state_dir
+            .join("blackbox.ring")
+            .to_string_lossy()
+            .into_owned();
+
+        let api_out = env.run_hwbox(&[
+            "api",
+            "status",
+            "--api",
+            "1",
+            "--config",
+            &cfg,
+            "--state-dir",
+            &state,
+        ]);
+        assert!(api_out.stderr.is_empty());
+        assert_eq!(api_out.status.code(), Some(0));
+        let api_val: Value = serde_json::from_slice(&api_out.stdout).expect("parse api status");
+        assert_eq!(api_val["data"]["active_provider_kind"], "unknown");
+        assert_eq!(api_val["data"]["last_seq"], 2);
+
+        let ring_out = env.run_hwbox(&["analyze", "--ring", &ring_str, "--json"]);
+        assert!(ring_out.status.success());
+        let ring_val: Value = serde_json::from_slice(&ring_out.stdout).expect("parse ring json");
+        assert_eq!(ring_val["tail_provider_kind"], "unknown");
+        assert_eq!(ring_val["tail_seq"], 2);
+    }
+}
+
+#[test]
+fn e2e_58_v041_schema_and_backward_compat_v040_v033() {
+    // 1. Live v0.4.1 report exercising SDC + kernel_cmdline_flags + stale_kdump_ignored
+    //    + power_baseline_observed + firmware_first PCIe health -> validate against Draft-07
+    //    schema AND verify lossless Rust IncidentReport serde round-trip.
+    {
+        let env = TestEnv::new("58-v041-live-schema-roundtrip");
+        let prev_boot = "b5800000-0000-0000-0000-000000000001";
+        let curr_boot = "b5800000-0000-0000-0000-000000000002";
+        env.write_base_host(curr_boot, "node-sim-el7");
+        env.write_sysfs("proc/sys/kernel/osrelease", b"3.10.0-sim.el7.x86_64\n");
+        fs::write(env.state_dir.join("last_boot_id"), format!("{prev_boot}\n"))
+            .expect("write last_boot_id");
+
+        env.write_sysfs(
+            "proc/cmdline",
+            b"BOOT_IMAGE=/vmlinuz ro idle=poll mce=ignore_ce nmi_watchdog=0 nosoftlockup noht\n",
+        );
+
+        let dmi = build_smbios_dmi_with_dimm(
+            0x0012,
+            65536,
+            4800,
+            4800,
+            "DIMM_A1",
+            "NODE 0 CHANNEL 0",
+            "SimMem",
+            "SN-SIM-5801",
+            "PN-SIM-DDR5",
+        );
+        env.write_sysfs("sys/firmware/dmi/tables/DMI", &dmi);
+
+        // ACPI HEST + PCIe without sysfs AER counters -> firmware_first.
+        env.write_sysfs("sys/firmware/acpi/tables/HEST", b"HEST\x28\x00\x00\x00");
+        env.write_sysfs("sys/bus/pci/devices/0000_3b_00.0/vendor", b"0x144d\n");
+        env.write_sysfs("sys/bus/pci/devices/0000_3b_00.0/device", b"0xa808\n");
+        env.write_sysfs("sys/bus/pci/devices/0000_3b_00.0/class", b"0x010802\n");
+        env.write_sysfs(
+            "sys/bus/pci/devices/0000_3b_00.0/current_link_width",
+            b"4\n",
+        );
+        env.write_sysfs("sys/bus/pci/devices/0000_3b_00.0/max_link_width", b"8\n");
+
+        // Stale /var/crash entry predating prev_boot_start_s - 60 -> populates stale_kdump_ignored.
+        let prev_start_s = 1_700_580_000_i32;
+        let curr_start_s = 1_700_580_500_i32;
+        let mut wtmp = Vec::new();
+        wtmp.extend_from_slice(&make_utmp_record(
+            UT_BOOT_TIME,
+            0,
+            "~",
+            "reboot",
+            "3.10.0-sim.el7.x86_64",
+            prev_start_s,
+        ));
+        wtmp.extend_from_slice(&make_utmp_record(
+            UT_BOOT_TIME,
+            0,
+            "~",
+            "reboot",
+            "3.10.0-sim.el7.x86_64",
+            curr_start_s,
+        ));
+        env.write_sysfs("var/log/wtmp", &wtmp);
+        write_kdump_vmcore_dmesg_with_mtime(
+            &env,
+            "127.0.0.1-2026-12-05-08_23_21",
+            b"[ 100.000000] Kernel panic - not syncing: old stale crash\n",
+            1_700_579_500_u64,
+        );
+
+        // Previous-boot core-kernel upper-32 zeroed pointer SDC Oops.
+        let sdc_oops = "\
+[  400.100000] BUG: unable to handle kernel paging request at 000000001e033df8
+[  400.100010] IP: [<ffffffff857ef64a>] __tlb_remove_page+0xa/0xa0
+[  400.100020] CPU: 8 PID: 3100 Comm: sim_compute Not tainted
+[  400.100025] task: ffffa060c3fc3180 ti: ffffa0431e030000 task.ti: ffffa0431e030000
+[  400.100030] RIP: 0010:[<ffffffff857ef64a>]  [<ffffffff857ef64a>] __tlb_remove_page+0xa/0xa0
+[  400.100035] RSP: 0018:ffffa0431e033c60  EFLAGS: 00010202
+[  400.100040] CR2: 000000001e033df8 CR3: 0000001234560000 CR4: 00000000003607e0
+[  400.100045] Call Trace:
+[  400.100050]  [<ffffffff857ef910>] free_pgtables+0x80/0x110
+[  400.100055] Kernel panic - not syncing: Fatal exception
+";
+        env.write_sysfs("var/log/journal_prev_kernel_err.log", sdc_oops.as_bytes());
+
+        env.run_collect();
+        let (inc_dir, report_val) = env.load_latest_report();
+        let report_path = inc_dir.join("report.json");
+        assert_matches_draft7_schema("schemas/report-v1.schema.json", &report_path);
+
+        assert_eq!(
+            report_val["software_faults"][0]["suspected_hw_corruption"],
+            true
+        );
+        assert_eq!(
+            report_val["software_faults"][0]["hw_corruption_reason"],
+            "upper_32bit_zeroed_stack_ptr"
+        );
+        assert_eq!(report_val["kernel_cmdline_flags"]["idle_poll"], true);
+        assert_eq!(report_val["kernel_cmdline_flags"]["mce_ignore_ce"], true);
+        assert_eq!(
+            report_val["stale_kdump_ignored"][0],
+            "127.0.0.1-2026-12-05-08_23_21"
+        );
+        assert_eq!(report_val["oc_posture"]["power_baseline_observed"], false);
+        assert_eq!(report_val["hardware_health"]["pcie_aer"], "firmware_first");
+
+        let raw_json = fs::read_to_string(&report_path).expect("read live v0.4.1 report.json");
+        let parsed_live: IncidentReport =
+            serde_json::from_str(&raw_json).expect("deserialize live v0.4.1 IncidentReport");
+        let reserialized_live =
+            serde_json::to_string(&parsed_live).expect("reserialize live v0.4.1 report");
+        let roundtrip_live: IncidentReport = serde_json::from_str(&reserialized_live)
+            .expect("roundtrip deserialize live v0.4.1 report");
+        assert_eq!(roundtrip_live, parsed_live);
+        assert_json_stdin_matches_draft7_schema(
+            "schemas/report-v1.schema.json",
+            &reserialized_live,
+        );
+    }
+
+    // 2. Realistic v0.4.0 JSON fixture (has v0.4.0 attribution/oc_posture/software_faults,
+    //    omits ALL v0.4.1 fields) -> lossless deserialization + round-trip + schema valid.
+    let v040_json = r#"{
+  "schema_version": 1,
+  "incident_id": "20261202T090000Z-0001-b4000000",
+  "kind": "boot_collect",
+  "created_at_s": 1764666000,
+  "boot_id": "b4000000-0000-0000-0000-000000000002",
+  "prev_boot_id": "b4000000-0000-0000-0000-000000000001",
+  "host": {
+    "hostname": "node-sim-01",
+    "kernel": "6.8.0-sim",
+    "arch": "x86_64",
+    "lockdown": "none",
+    "secure_boot": false
+  },
+  "verdict": {
+    "priority": "P3",
+    "category": "kernel_software_fault",
+    "confidence": "medium",
+    "summary": "P3 kernel_software_fault: v0.4.0 legacy report",
+    "primary_evidence_ids": ["swfault-0"],
+    "secondary_evidence_ids": [],
+    "conflicts": []
+  },
+  "bmc_clock": {
+    "bmc_present": false,
+    "bmc_clock_valid": false,
+    "delta_s": null,
+    "host_sample_s": null,
+    "bmc_sample_s": null
+  },
+  "silent_reset_summary": null,
+  "blackbox_tail_summary": {
+    "boot_id_hash": 987654321,
+    "matched_frames": 4,
+    "window_sec": 10,
+    "window_frames": 4,
+    "tail_wall_utc": "2026-12-02T08:59:50Z",
+    "tail_mono_ns": 40000000000,
+    "provider_kind": "turbostat",
+    "provider_state": "ok",
+    "pkg_power_w": 220.0,
+    "psu_input_w": null,
+    "cpu_temp_c": 66.0,
+    "dimm_temp_c": null,
+    "vrm_temp_c": null,
+    "core_freq_mhz": 4100,
+    "min_vcore_mv": 1150,
+    "delta_pkg_power_w": 5.0,
+    "delta_cpu_busy_pct": 1.0,
+    "throttle_flags": 0,
+    "throttle_reported": true,
+    "missing_metrics": ["psu_input_w", "dimm_temp_c", "vrm_temp_c"],
+    "precursor_soft_errors_5m": [],
+    "slope_window_s": 3,
+    "load_waveform": "normal"
+  },
+  "baseline_snapshot": null,
+  "correlations": [],
+  "timeline": [],
+  "events": [],
+  "collectors_status": [],
+  "attribution": {
+    "primary": "software_kernel",
+    "confidence": "high",
+    "scores": {
+      "software_kernel": 70,
+      "hardware_oc_suspected": 0,
+      "hardware_stock_defect": 0,
+      "external_ops": 0
+    },
+    "evidence": [
+      {
+        "target": "software_kernel",
+        "delta": 70,
+        "code": "sw_fatal_without_hw",
+        "reason": "Fatal kernel/driver software fault observed with no P1/P2 hardware fault"
+      }
+    ],
+    "summary": "Attributed to software_kernel (confidence=high, score=70, runner-up=0)"
+  },
+  "software_faults": [
+    {
+      "kind": "kernel_oops_bug",
+      "culprit_module": "nic_sim",
+      "rip_symbol": "sim_nic_poll+0x18/0x60",
+      "cpu_id": 2,
+      "task_comm": "kworker/2:0",
+      "source": "journal_kernel_err",
+      "raw_excerpt": "BUG: unable to handle kernel NULL pointer dereference at 0000000000000018"
+    }
+  ],
+  "oc_posture": {
+    "status": "stock",
+    "signals": [],
+    "mem_rated_mts": 4800,
+    "mem_configured_mts": 4800
+  },
+  "hardware_health": {
+    "ecc": "clean",
+    "nvme": "clean",
+    "pcie_aer": "firmware_first",
+    "psu": "unknown",
+    "summary_line": "ECC=clean | NVMe=clean | PCIe=firmware_first | PSU=unknown | ThermalMargin=n/a"
+  }
+}"#;
+
+    assert_json_stdin_matches_draft7_schema("schemas/report-v1.schema.json", v040_json);
+    let parsed_v040: IncidentReport =
+        serde_json::from_str(v040_json).expect("deserialize v0.4.0 IncidentReport");
+    assert!(parsed_v040.kernel_cmdline_flags.is_none());
+    assert!(parsed_v040.stale_kdump_ignored.is_empty());
+    assert!(parsed_v040
+        .oc_posture
+        .as_ref()
+        .expect("v0.4.0 oc_posture")
+        .power_baseline_observed
+        .is_none());
+    assert_eq!(parsed_v040.software_faults.len(), 1);
+    assert!(!parsed_v040.software_faults[0].suspected_hw_corruption);
+    assert!(parsed_v040.software_faults[0]
+        .hw_corruption_reason
+        .is_none());
+    assert!(parsed_v040.software_faults[0].cr2_hex.is_none());
+    assert!(parsed_v040.software_faults[0].rsp_hex.is_none());
+    let reserialized_v040 = serde_json::to_string(&parsed_v040).expect("reserialize v0.4.0");
+    let roundtrip_v040: IncidentReport =
+        serde_json::from_str(&reserialized_v040).expect("roundtrip v0.4.0");
+    assert_eq!(roundtrip_v040, parsed_v040);
+    assert_json_stdin_matches_draft7_schema("schemas/report-v1.schema.json", &reserialized_v040);
+
+    // 3. Realistic v0.3.3 JSON fixture (omits ALL v0.4.0 and v0.4.1 fields).
+    let v033_json = r#"{
+  "schema_version": 1,
+  "incident_id": "20261115T080000Z-0001-a1b2c3d4",
+  "kind": "boot_collect",
+  "created_at_s": 1763193600,
+  "boot_id": "a1b2c3d4-0000-0000-0000-000000000002",
+  "prev_boot_id": "a1b2c3d4-0000-0000-0000-000000000001",
+  "host": {
+    "hostname": "node-sim-01",
+    "kernel": "6.8.0-sim",
+    "arch": "x86_64",
+    "lockdown": "none",
+    "secure_boot": false
+  },
+  "verdict": {
+    "priority": "P4",
+    "category": "silent_hard_reset",
+    "confidence": "low",
+    "summary": "P4 silent_hard_reset: legacy v0.3.3 report",
+    "primary_evidence_ids": [],
+    "secondary_evidence_ids": [],
+    "conflicts": []
+  },
+  "bmc_clock": {
+    "bmc_present": false,
+    "bmc_clock_valid": false,
+    "delta_s": null,
+    "host_sample_s": null,
+    "bmc_sample_s": null
+  },
+  "silent_reset_summary": null,
+  "baseline_snapshot": null,
+  "correlations": [],
+  "timeline": [],
+  "events": [],
+  "collectors_status": []
+}"#;
+
+    assert_json_stdin_matches_draft7_schema("schemas/report-v1.schema.json", v033_json);
+    let parsed_v033: IncidentReport =
+        serde_json::from_str(v033_json).expect("deserialize v0.3.3 IncidentReport");
+    assert!(parsed_v033.attribution.is_none());
+    assert!(parsed_v033.oc_posture.is_none());
+    assert!(parsed_v033.hardware_health.is_none());
+    assert!(parsed_v033.kernel_cmdline_flags.is_none());
+    assert!(parsed_v033.stale_kdump_ignored.is_empty());
+    let reserialized_v033 = serde_json::to_string(&parsed_v033).expect("reserialize v0.3.3");
+    let roundtrip_v033: IncidentReport =
+        serde_json::from_str(&reserialized_v033).expect("roundtrip v0.3.3");
+    assert_eq!(roundtrip_v033, parsed_v033);
+    assert_json_stdin_matches_draft7_schema("schemas/report-v1.schema.json", &reserialized_v033);
 }

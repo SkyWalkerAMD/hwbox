@@ -4,6 +4,7 @@ mod blackbox;
 mod commands;
 mod config;
 mod history;
+mod kdump_ownership;
 mod oc_baseline;
 mod store;
 mod telemetry;

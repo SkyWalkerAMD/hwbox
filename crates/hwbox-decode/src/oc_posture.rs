@@ -104,6 +104,14 @@ pub fn evaluate_oc_posture(input: &OcPostureInput) -> OcPosture {
             .as_ref()
             .is_some_and(ProviderOcMetadata::has_oc_fields);
 
+    let power_baseline_observed = spec_tdp.is_some()
+        || pl1.is_some()
+        || peak_pkg.is_some()
+        || input
+            .provider_meta
+            .as_ref()
+            .is_some_and(ProviderOcMetadata::has_oc_fields);
+
     let status = if is_overclocked {
         OcPostureStatus::Overclocked
     } else if is_undervolted {
@@ -115,6 +123,10 @@ pub fn evaluate_oc_posture(input: &OcPostureInput) -> OcPosture {
     } else {
         OcPostureStatus::Unknown
     };
+
+    if status == OcPostureStatus::Stock && !power_baseline_observed {
+        signals.push("partial_baseline_no_power_telemetry".to_string());
+    }
 
     OcPosture {
         status,
@@ -128,6 +140,7 @@ pub fn evaluate_oc_posture(input: &OcPostureInput) -> OcPosture {
         base_freq_mhz: input.base_freq_mhz,
         peak_observed_freq_mhz: input.peak_observed_freq_mhz,
         provider_meta: input.provider_meta.clone(),
+        power_baseline_observed: Some(power_baseline_observed),
     }
 }
 
@@ -235,6 +248,69 @@ mod tests {
             ..OcPostureInput::default()
         });
         assert_eq!(posture.status, OcPostureStatus::Stock);
+        assert_eq!(posture.power_baseline_observed, Some(true));
         assert!(posture.signals.is_empty());
+    }
+
+    #[test]
+    fn v041_partial_stock_baseline_without_power_telemetry_records_signal() {
+        // Legacy kernel (e.g. EL7) with only SMBIOS memory + base freq and zero RAPL/provider data.
+        let partial = evaluate_oc_posture(&OcPostureInput {
+            mem_rated_mts: Some(2666),
+            mem_configured_mts: Some(2666),
+            base_freq_mhz: Some(2400),
+            ..OcPostureInput::default()
+        });
+        assert_eq!(partial.status, OcPostureStatus::Stock);
+        assert_eq!(partial.power_baseline_observed, Some(false));
+        assert_eq!(
+            partial.signals,
+            vec!["partial_baseline_no_power_telemetry".to_string()]
+        );
+
+        // With RAPL/power baseline observed, full Stock has no partial signal.
+        let full = evaluate_oc_posture(&OcPostureInput {
+            spec_tdp_w: Some(205.0),
+            mem_rated_mts: Some(2666),
+            mem_configured_mts: Some(2666),
+            ..OcPostureInput::default()
+        });
+        assert_eq!(full.status, OcPostureStatus::Stock);
+        assert_eq!(full.power_baseline_observed, Some(true));
+        assert!(full.signals.is_empty());
+
+        // Overclocked memory without power telemetry stays Overclocked without partial stock signal.
+        let mem_oc = evaluate_oc_posture(&OcPostureInput {
+            mem_rated_mts: Some(4800),
+            mem_configured_mts: Some(6400),
+            ..OcPostureInput::default()
+        });
+        assert_eq!(mem_oc.status, OcPostureStatus::Overclocked);
+        assert_eq!(mem_oc.power_baseline_observed, Some(false));
+        assert_eq!(mem_oc.signals, vec!["mem_oc".to_string()]);
+
+        // Empty input stays Unknown with power_baseline_observed == Some(false) and no signals.
+        let unk = evaluate_oc_posture(&OcPostureInput::default());
+        assert_eq!(unk.status, OcPostureStatus::Unknown);
+        assert_eq!(unk.power_baseline_observed, Some(false));
+        assert!(unk.signals.is_empty());
+
+        // RT-04: Empty ProviderOcMetadata::default() (no OC fields) stays partial stock (Some(false)).
+        let empty_meta = evaluate_oc_posture(&OcPostureInput {
+            mem_rated_mts: Some(4800),
+            mem_configured_mts: Some(4800),
+            provider_meta: Some(ProviderOcMetadata {
+                provider_name: Some("sim_provider".to_string()),
+                observed_wall_s: Some(1_700_000_000),
+                ..ProviderOcMetadata::default()
+            }),
+            ..OcPostureInput::default()
+        });
+        assert_eq!(empty_meta.status, OcPostureStatus::Stock);
+        assert_eq!(empty_meta.power_baseline_observed, Some(false));
+        assert_eq!(
+            empty_meta.signals,
+            vec!["partial_baseline_no_power_telemetry".to_string()]
+        );
     }
 }

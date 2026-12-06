@@ -16,7 +16,7 @@ use hwbox_proto::ingest::{
 };
 use hwbox_proto::report::{
     BlackboxTailSummary, BootContinuity, Confidence, IncidentKind, IncidentReport,
-    SilentResetSummary, Verdict,
+    KernelCmdlineFlags, SilentResetSummary, SoftwareFaultRecord, Verdict,
 };
 use serde::{Deserialize, Serialize};
 
@@ -552,6 +552,11 @@ fn analyze_ring_file_with_frames(
     });
 
     let tail = boot_frames.last();
+    let latest_telemetry = boot_frames
+        .iter()
+        .rev()
+        .find(|f| f.frame_type == FRAME_TYPE_TELEMETRY && f.provider_kind != 0);
+    let provider_frame = latest_telemetry.or(tail);
     let tail_wall_ns = tail.map(|f| f.wall_ns);
     let tail_wall_iso8601 = tail.and_then(|f| {
         (f.wall_ns > 0).then(|| format_utc_iso8601(f.wall_ns.div_euclid(1_000_000_000)))
@@ -566,8 +571,9 @@ fn analyze_ring_file_with_frames(
         tail_mono_ns: tail.map(|f| f.mono_ns),
         tail_wall_ns,
         tail_wall_iso8601,
-        tail_provider_kind: tail.map(|f| provider_kind_name(f.provider_kind).to_string()),
-        tail_provider_state: tail.map(|f| provider_state_name(f.provider_state).to_string()),
+        tail_provider_kind: provider_frame.map(|f| provider_kind_name(f.provider_kind).to_string()),
+        tail_provider_state: provider_frame
+            .map(|f| provider_state_name(f.provider_state).to_string()),
         verdict: class_out.verdict,
         silent_reset_summary,
         tail_sec: Some(opts.tail_sec),
@@ -1165,6 +1171,13 @@ pub fn render_report(report: &IncidentReport) -> String {
             out.push_str(&format!("  [CONFLICT] {conflict}\n"));
         }
     }
+    if !report.stale_kdump_ignored.is_empty() {
+        out.push_str(&format!(
+            "Stale Kdump:     ignored {} stale /var/crash entry(ies): {}\n",
+            report.stale_kdump_ignored.len(),
+            report.stale_kdump_ignored.join(", ")
+        ));
+    }
     if let Some(ref attr) = report.attribution {
         out.push_str(&format!(
             "Attribution: {} (confidence={}, scores: sw={} oc={} stock={} ops={})\n",
@@ -1199,6 +1212,23 @@ pub fn render_report(report: &IncidentReport) -> String {
     }
     if let Some(ref hh) = report.hardware_health {
         out.push_str(&format!("Hardware Health: {}\n", hh.summary_line));
+    }
+    if let Some(ref cmd) = report.kernel_cmdline_flags {
+        if cmd.has_diagnostic_flags() {
+            out.push_str(&format!(
+                "Kernel Cmdline:  {}\n",
+                format_kernel_cmdline_flags(cmd)
+            ));
+        }
+    }
+    if !report.software_faults.is_empty() {
+        out.push_str(&format!(
+            "Software Faults: {} record(s)\n",
+            report.software_faults.len()
+        ));
+        for sw in report.software_faults.iter().take(5) {
+            out.push_str(&format_software_fault_line(sw));
+        }
     }
     if let Some(ref hp) = report.history_pattern {
         if hp.examined_incidents > 0 {
@@ -1272,6 +1302,67 @@ pub fn render_report(report: &IncidentReport) -> String {
     }
 
     out
+}
+
+/// Format active diagnostic kernel boot flags as a space-separated string (shared with `triage.rs`).
+pub(crate) fn format_kernel_cmdline_flags(cmd: &KernelCmdlineFlags) -> String {
+    if !cmd.flags.is_empty() {
+        return cmd.flags.join(" ");
+    }
+    let mut parts = Vec::new();
+    if cmd.idle_poll {
+        parts.push("idle=poll");
+    }
+    if cmd.mce_ignore_ce {
+        parts.push("mce=ignore_ce");
+    }
+    if cmd.nmi_watchdog_disabled {
+        parts.push("nmi_watchdog=0");
+    }
+    if cmd.nosoftlockup {
+        parts.push("nosoftlockup");
+    }
+    if cmd.noht {
+        parts.push("noht");
+    }
+    parts.join(" ")
+}
+
+/// Format a single `SoftwareFaultRecord` bullet line with explicit `module=core_kernel`
+/// fallback and `[SUSPECTED_HW_SDC: <reason>]` annotation (shared with `triage.rs`).
+pub(crate) fn format_software_fault_line(sw: &SoftwareFaultRecord) -> String {
+    let mut meta = Vec::new();
+    let module_name = sw
+        .culprit_module
+        .as_deref()
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or("core_kernel");
+    meta.push(format!("module={module_name}"));
+    if let Some(ref rip) = sw.rip_symbol {
+        meta.push(format!("rip={rip}"));
+    }
+    if let Some(cpu) = sw.cpu_id {
+        meta.push(format!("cpu={cpu}"));
+    }
+    if let Some(ref comm) = sw.task_comm {
+        meta.push(format!("task={comm}"));
+    }
+    let sdc_suffix = if sw.suspected_hw_corruption {
+        let reason = sw
+            .hw_corruption_reason
+            .as_deref()
+            .filter(|r| !r.trim().is_empty())
+            .unwrap_or("pointer_corruption");
+        format!(" [SUSPECTED_HW_SDC: {reason}]")
+    } else {
+        String::new()
+    };
+    format!(
+        "  - [{}] {} ({}){sdc_suffix}\n",
+        sw.kind.as_str(),
+        meta.join(" "),
+        sw.source
+    )
 }
 
 pub(crate) fn format_throttle_flags(flags: u32) -> String {
@@ -1677,6 +1768,9 @@ mod tests {
         let p0_report = analyze_ring_file(&p0_path).expect("analyze p0");
         assert_eq!(p0_report.verdict.priority, VerdictPriority::P0);
         assert_eq!(p0_report.verdict.category, RebootCategory::GracefulShutdown);
+        assert_eq!(p0_report.tail_seq, Some(2));
+        assert_eq!(p0_report.tail_provider_kind.as_deref(), Some("native"));
+        assert_eq!(p0_report.tail_provider_state.as_deref(), Some("ok"));
         let p0_srs = p0_report
             .silent_reset_summary
             .expect("p0 ring still exposes telemetry summary");
@@ -1762,6 +1856,8 @@ mod tests {
             oc_posture: None,
             hardware_health: None,
             history_pattern: None,
+            kernel_cmdline_flags: None,
+            stale_kdump_ignored: Vec::new(),
         };
 
         let text = render_report(&report);
@@ -1892,6 +1988,7 @@ mod tests {
                 base_freq_mhz: None,
                 peak_observed_freq_mhz: None,
                 provider_meta: None,
+                power_baseline_observed: None,
             }),
             hardware_health: Some(HardwareHealthSummary {
                 ecc: HealthState::Clean,
@@ -1913,6 +2010,8 @@ mod tests {
                 recurring_software_module: None,
                 summary: "3 prior incidents: 2 high-load silent resets across mixed cores".to_string(),
             }),
+            kernel_cmdline_flags: None,
+            stale_kdump_ignored: Vec::new(),
         };
 
         let text = render_report(&report);
@@ -1934,5 +2033,200 @@ mod tests {
             !text.contains("extra_sixth_item_trimmed"),
             "Attr Evidence must display at most Top 5 items:\n{text}"
         );
+    }
+
+    #[test]
+    fn analyze_ring_skips_trailing_markers_for_provider_and_falls_back_when_marker_only() {
+        use hwbox_proto::ingest::{
+            MARKER_SERVICE_STOP, MARKER_WATCH_START, PROVIDER_STATE_FALLBACK, PROVIDER_TURBOSTAT,
+            PROVIDER_UNKNOWN,
+        };
+
+        let dir = temp_dir("marker-provider-skip");
+        let boot_id = "aaaa1111-bbbb-2222-cccc-333344445555";
+
+        // (a) Telemetry followed by unknown-provider telemetry and marker frames:
+        // tail_seq/mono/wall come from tail marker, provider comes from latest real telemetry.
+        let mixed_path = dir.join("mixed.ring");
+        {
+            let mut ring = RingBuffer::open_or_create(&mixed_path, FRAME_SIZE * 16).expect("ring");
+            let mut f1 = make_tel_frame(
+                boot_id,
+                TelSample {
+                    seq: 10,
+                    mono_s: 100,
+                    wall_s: 1_796_500_100,
+                    pkg_mw: 220_000,
+                    cpu_mc: 70_000,
+                    core_mhz: 4100,
+                    vcore_mv: 1200,
+                    busy_bp: 5500,
+                    throttle_flags: 0,
+                },
+            );
+            f1.provider_kind = PROVIDER_TURBOSTAT;
+            f1.provider_state = PROVIDER_STATE_FALLBACK;
+            ring.write_frame(&f1).expect("f1");
+
+            let mut f2 = make_tel_frame(
+                boot_id,
+                TelSample {
+                    seq: 11,
+                    mono_s: 101,
+                    wall_s: 1_796_500_101,
+                    pkg_mw: 225_000,
+                    cpu_mc: 71_000,
+                    core_mhz: 4100,
+                    vcore_mv: 1200,
+                    busy_bp: 5600,
+                    throttle_flags: 0,
+                },
+            );
+            f2.provider_kind = PROVIDER_UNKNOWN;
+            f2.provider_state = PROVIDER_STATE_OK;
+            ring.write_frame(&f2).expect("f2");
+
+            let m1 = IngestFrameV1::new_marker(
+                12,
+                boot_id,
+                102_000_000_000,
+                1_796_500_102_000_000_000,
+                MARKER_SERVICE_STOP,
+                "service-stop",
+            );
+            ring.write_frame(&m1).expect("m1");
+        }
+        let mixed_rep = analyze_ring_file(&mixed_path).expect("analyze mixed");
+        assert_eq!(mixed_rep.tail_seq, Some(12));
+        assert_eq!(mixed_rep.tail_mono_ns, Some(102_000_000_000));
+        assert_eq!(mixed_rep.tail_wall_ns, Some(1_796_500_102_000_000_000));
+        assert!(mixed_rep.tail_wall_iso8601.is_some());
+        assert_eq!(mixed_rep.tail_provider_kind.as_deref(), Some("turbostat"));
+        assert_eq!(mixed_rep.tail_provider_state.as_deref(), Some("fallback"));
+
+        // (b) Marker-only ring -> falls back to tail ("unknown" / "ok")
+        let marker_only_path = dir.join("marker_only.ring");
+        {
+            let mut ring =
+                RingBuffer::open_or_create(&marker_only_path, FRAME_SIZE * 8).expect("ring");
+            let m = IngestFrameV1::new_marker(
+                1,
+                boot_id,
+                5_000_000_000,
+                1_796_500_200_000_000_000,
+                MARKER_WATCH_START,
+                "watch-start",
+            );
+            ring.write_frame(&m).expect("m");
+        }
+        let mo_rep = analyze_ring_file(&marker_only_path).expect("analyze marker-only");
+        assert_eq!(mo_rep.tail_seq, Some(1));
+        assert_eq!(mo_rep.tail_provider_kind.as_deref(), Some("unknown"));
+        assert_eq!(mo_rep.tail_provider_state.as_deref(), Some("ok"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_report_renders_v041_stale_kdump_cmdline_core_kernel_and_sdc() {
+        use hwbox_proto::report::SoftwareFaultKind;
+
+        let report = IncidentReport {
+            schema_version: REPORT_SCHEMA_VERSION,
+            incident_id: "20261206T080000Z-0000-aa11bb22".to_string(),
+            kind: IncidentKind::BootCollect,
+            created_at_s: 1_796_544_000,
+            boot_id: "aa11bb22".to_string(),
+            prev_boot_id: Some("99887766".to_string()),
+            host: HostSummary {
+                hostname: "node-sim-el7".to_string(),
+                kernel: "3.10.0-sim.el7.x86_64".to_string(),
+                arch: "x86_64".to_string(),
+                lockdown: "none".to_string(),
+                secure_boot: Some(false),
+            },
+            verdict: Verdict {
+                priority: VerdictPriority::P3,
+                category: RebootCategory::KernelSoftwareFault,
+                confidence: Confidence::Medium,
+                summary: "Core kernel Oops with suspected hardware pointer corruption".to_string(),
+                primary_evidence_ids: vec!["sw-1".to_string()],
+                secondary_evidence_ids: Vec::new(),
+                conflicts: vec![
+                    "stale kdump entry ignored (already owned by earlier boot): 192.0.2.10-2026-12-01"
+                        .to_string(),
+                ],
+                recovered_via: None,
+            },
+            bmc_clock: BmcClockInfo::default(),
+            silent_reset_summary: None,
+            blackbox_tail_summary: None,
+            same_boot_force: false,
+            boot_continuity: None,
+            raw_snapshots: Vec::new(),
+            baseline_snapshot: None,
+            correlations: Vec::new(),
+            timeline: Vec::new(),
+            events: Vec::new(),
+            collectors_status: Vec::new(),
+            attribution: None,
+            software_faults: vec![
+                SoftwareFaultRecord {
+                    kind: SoftwareFaultKind::KernelOopsBug,
+                    culprit_module: None,
+                    rip_symbol: Some("__tlb_remove_page+0xa/0xa0".to_string()),
+                    cpu_id: Some(4),
+                    task_comm: Some("worker".to_string()),
+                    source: "kdump".to_string(),
+                    raw_excerpt: "BUG: unable to handle kernel paging request at 000000005166fd48"
+                        .to_string(),
+                    suspected_hw_corruption: true,
+                    hw_corruption_reason: Some("upper_32bit_zeroed_stack_ptr".to_string()),
+                    cr2_hex: Some("0x000000005166fd48".to_string()),
+                    rsp_hex: Some("0xffff88515166fd38".to_string()),
+                },
+                SoftwareFaultRecord {
+                    kind: SoftwareFaultKind::KernelOopsBug,
+                    culprit_module: None,
+                    rip_symbol: Some("schedule+0x28/0x70".to_string()),
+                    cpu_id: Some(2),
+                    task_comm: None,
+                    source: "pstore".to_string(),
+                    raw_excerpt: "general protection fault".to_string(),
+                    suspected_hw_corruption: true,
+                    hw_corruption_reason: None,
+                    cr2_hex: None,
+                    rsp_hex: None,
+                },
+            ],
+            mca_faults: Vec::new(),
+            oc_posture: None,
+            hardware_health: None,
+            history_pattern: None,
+            kernel_cmdline_flags: Some(KernelCmdlineFlags {
+                idle_poll: true,
+                mce_ignore_ce: true,
+                nmi_watchdog_disabled: true,
+                nosoftlockup: false,
+                noht: false,
+                flags: vec![
+                    "idle=poll".to_string(),
+                    "mce=ignore_ce".to_string(),
+                    "nmi_watchdog=0".to_string(),
+                ],
+            }),
+            stale_kdump_ignored: vec!["192.0.2.10-2026-12-01".to_string()],
+        };
+
+        let text = render_report(&report);
+        for expected in [
+            "Stale Kdump:     ignored 1 stale /var/crash entry(ies): 192.0.2.10-2026-12-01",
+            "Kernel Cmdline:  idle=poll mce=ignore_ce nmi_watchdog=0",
+            "Software Faults: 2 record(s)",
+            "[kernel_oops_bug] module=core_kernel rip=__tlb_remove_page+0xa/0xa0 cpu=4 task=worker (kdump) [SUSPECTED_HW_SDC: upper_32bit_zeroed_stack_ptr]",
+            "[kernel_oops_bug] module=core_kernel rip=schedule+0x28/0x70 cpu=2 (pstore) [SUSPECTED_HW_SDC: pointer_corruption]",
+        ] {
+            assert!(text.contains(expected), "missing '{expected}' in:\n{text}");
+        }
     }
 }

@@ -117,6 +117,13 @@ impl SysfsAccess for RealSysfs {
 
     fn read_bytes(&self, rel_path: &str) -> Result<Vec<u8>, OsError> {
         let full_path = self.resolve_path(rel_path)?;
+        if let Ok(meta) = fs::symlink_metadata(&full_path) {
+            if meta.file_type().is_symlink() {
+                return Err(OsError::SecurityViolation(format!(
+                    "refused to follow symlink leaf at {rel_path}"
+                )));
+            }
+        }
         let mut opts = OpenOptions::new();
         opts.read(true);
 
@@ -149,6 +156,13 @@ impl SysfsAccess for RealSysfs {
     fn read_bytes_bounded(&self, rel_path: &str, max_bytes: usize) -> Result<Vec<u8>, OsError> {
         let capped = max_bytes.min(MAX_SYSFS_READ_BYTES);
         let full_path = self.resolve_path(rel_path)?;
+        if let Ok(meta) = fs::symlink_metadata(&full_path) {
+            if meta.file_type().is_symlink() {
+                return Err(OsError::SecurityViolation(format!(
+                    "refused to follow symlink leaf at {rel_path}"
+                )));
+            }
+        }
         let mut opts = OpenOptions::new();
         opts.read(true);
 
@@ -194,6 +208,27 @@ impl SysfsAccess for RealSysfs {
         let target = fs::read_link(&full_path).map_err(|e| map_io_error(rel_path, e))?;
         Ok(target.to_string_lossy().into_owned())
     }
+}
+
+/// Check whether the ACPI HEST table (`/sys/firmware/acpi/tables/HEST`) is exposed.
+pub fn has_acpi_hest(sysfs: &dyn SysfsAccess) -> bool {
+    sysfs.exists("sys/firmware/acpi/tables/HEST")
+}
+
+/// Count PCIe devices under `sys/bus/pci/devices` that expose sysfs AER counters
+/// (`aer_dev_fatal` or `aer_dev_correctable`).
+pub fn count_sysfs_pcie_aer_devices(sysfs: &dyn SysfsAccess) -> usize {
+    sysfs
+        .list_dir("sys/bus/pci/devices")
+        .map(|devs| {
+            devs.into_iter()
+                .filter(|bdf| {
+                    sysfs.exists(&format!("sys/bus/pci/devices/{bdf}/aer_dev_fatal"))
+                        || sysfs.exists(&format!("sys/bus/pci/devices/{bdf}/aer_dev_correctable"))
+                })
+                .count()
+        })
+        .unwrap_or(0)
 }
 
 /// Read a PCIe device or parent bridge's `max_link_width` from `sys/bus/pci/devices/<entry>/max_link_width`.
@@ -444,6 +479,60 @@ mod tests {
                 },
             ]
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probes_acpi_hest_and_counts_sysfs_pcie_aer_devices() {
+        let dir = temp_root("hest-aer-count");
+        let sysfs = RealSysfs::with_root(&dir);
+
+        assert!(!has_acpi_hest(&sysfs));
+        assert_eq!(count_sysfs_pcie_aer_devices(&sysfs), 0);
+
+        fs::create_dir_all(dir.join("sys/firmware/acpi/tables")).unwrap();
+        fs::write(dir.join("sys/firmware/acpi/tables/HEST"), b"HEST").unwrap();
+        assert!(has_acpi_hest(&sysfs));
+
+        // Device 1: no AER files -> not counted
+        fs::create_dir_all(dir.join("sys/bus/pci/devices/0000_00_01.0")).unwrap();
+        fs::write(
+            dir.join("sys/bus/pci/devices/0000_00_01.0/vendor"),
+            b"0x8086\n",
+        )
+        .unwrap();
+
+        // Device 2: aer_dev_fatal only -> counted once
+        fs::create_dir_all(dir.join("sys/bus/pci/devices/0000_00_02.0")).unwrap();
+        fs::write(
+            dir.join("sys/bus/pci/devices/0000_00_02.0/aer_dev_fatal"),
+            b"TOTAL_ERR_FATAL 0\n",
+        )
+        .unwrap();
+
+        // Device 3: aer_dev_correctable only -> counted once
+        fs::create_dir_all(dir.join("sys/bus/pci/devices/0000_00_03.0")).unwrap();
+        fs::write(
+            dir.join("sys/bus/pci/devices/0000_00_03.0/aer_dev_correctable"),
+            b"TOTAL_ERR_COR 0\n",
+        )
+        .unwrap();
+
+        // Device 4: both aer_dev_fatal and aer_dev_correctable -> still counted once
+        fs::create_dir_all(dir.join("sys/bus/pci/devices/0000_00_04.0")).unwrap();
+        fs::write(
+            dir.join("sys/bus/pci/devices/0000_00_04.0/aer_dev_fatal"),
+            b"TOTAL_ERR_FATAL 0\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("sys/bus/pci/devices/0000_00_04.0/aer_dev_correctable"),
+            b"TOTAL_ERR_COR 0\n",
+        )
+        .unwrap();
+
+        assert_eq!(count_sysfs_pcie_aer_devices(&sysfs), 3);
 
         let _ = fs::remove_dir_all(&dir);
     }

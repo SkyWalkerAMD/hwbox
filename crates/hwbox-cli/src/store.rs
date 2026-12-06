@@ -499,6 +499,8 @@ mod tests {
             oc_posture: None,
             hardware_health: None,
             history_pattern: None,
+            kernel_cmdline_flags: None,
+            stale_kdump_ignored: Vec::new(),
         }
     }
 

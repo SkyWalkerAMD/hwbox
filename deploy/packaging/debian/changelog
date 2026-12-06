@@ -1,3 +1,23 @@
+hwbox (0.4.1-1) unstable; urgency=medium
+
+  * Release v0.4.1:
+    - Add stale /var/crash kdump anti-reuse with cross-boot kdump_ownership.json
+      ledger (<= 16 KiB, 32 entries LRU, 0644) and prev_boot_start_s /
+      prev_boot_end_s temporal causality filtering (stale_kdump_ignored).
+    - Fix EL7 IP:/RIP: Oops symbol parsing (40-line lookahead + Oops/panic
+      deduplication) and strict 2-tier culprit_module resolution (RIP/IP ->
+      Call Trace, dropping Modules linked in: fallback; module=core_kernel).
+    - Add core kernel pointer SDC heuristic (upper_32bit_zeroed_stack_ptr and
+      single_bit_flip_kernel_ptr, strictly excluding NULL < 0x10000) with
+      balanced attribution weights preventing Vmin/SDC misattribution.
+    - Add bounded <= 8 KiB /proc/cmdline probe (idle=poll, mce=ignore_ce,
+      nmi_watchdog=0, nosoftlockup, noht) in doctor/triage with idle=poll
+      waveform guard, OcPosture.power_baseline_observed partial-stock weighting,
+      unified APEI/HEST pcie_aer alignment, and marker-frame skipping in
+      `hwbox api status` and `hwbox analyze --ring`.
+
+ -- hwbox Maintainers <maintainers@example.invalid>  Sun, 06 Dec 2026 08:00:00 +0900
+
 hwbox (0.4.0-1) unstable; urgency=medium
 
   * Release v0.4.0:

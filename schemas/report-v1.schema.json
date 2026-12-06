@@ -170,6 +170,22 @@
           "$ref": "#/definitions/HistoryPattern"
         }
       ]
+    },
+    "kernel_cmdline_flags": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/definitions/KernelCmdlineFlags"
+        }
+      ]
+    },
+    "stale_kdump_ignored": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
     }
   },
   "definitions": {
@@ -885,6 +901,18 @@
         },
         "raw_excerpt": {
           "type": "string"
+        },
+        "suspected_hw_corruption": {
+          "type": "boolean"
+        },
+        "hw_corruption_reason": {
+          "type": ["string", "null"]
+        },
+        "cr2_hex": {
+          "type": ["string", "null"]
+        },
+        "rsp_hex": {
+          "type": ["string", "null"]
         }
       }
     },
@@ -1072,6 +1100,9 @@
             { "type": "null" },
             { "$ref": "#/definitions/ProviderOcMetadata" }
           ]
+        },
+        "power_baseline_observed": {
+          "type": ["boolean", "null"]
         }
       }
     },
@@ -1252,6 +1283,33 @@
         },
         "summary": {
           "type": "string"
+        }
+      }
+    },
+    "KernelCmdlineFlags": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "idle_poll": {
+          "type": "boolean"
+        },
+        "mce_ignore_ce": {
+          "type": "boolean"
+        },
+        "nmi_watchdog_disabled": {
+          "type": "boolean"
+        },
+        "nosoftlockup": {
+          "type": "boolean"
+        },
+        "noht": {
+          "type": "boolean"
+        },
+        "flags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       }
     }

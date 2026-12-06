@@ -14,7 +14,7 @@ use hwbox_proto::api::{
     is_valid_request_id, parse_api_version, ApiEnvelope, ApiErrorCode, ApiMode,
     SUPPORTED_API_VERSION,
 };
-use hwbox_proto::ingest::{provider_kind_name, provider_state_name};
+use hwbox_proto::ingest::{provider_kind_name, provider_state_name, FRAME_TYPE_TELEMETRY};
 use serde_json::json;
 
 use crate::blackbox::ring::RingBuffer;
@@ -323,8 +323,15 @@ pub(crate) fn handle_status_with_clock(
                 .max(0)
         })
     });
-    let active_provider_kind: Option<&str> = tail.map(|f| provider_kind_name(f.provider_kind));
-    let provider_state: Option<&str> = tail.map(|f| provider_state_name(f.provider_state));
+    let latest_telemetry = frames
+        .iter()
+        .rev()
+        .find(|f| f.frame_type == FRAME_TYPE_TELEMETRY && f.provider_kind != 0);
+    let provider_frame = latest_telemetry.or(tail);
+    let active_provider_kind: Option<&str> =
+        provider_frame.map(|f| provider_kind_name(f.provider_kind));
+    let provider_state: Option<&str> =
+        provider_frame.map(|f| provider_state_name(f.provider_state));
 
     let mut data = json!({
         "state_dir": store.state_dir().to_string_lossy().to_string(),
@@ -874,6 +881,8 @@ mod tests {
             oc_posture: None,
             hardware_health: None,
             history_pattern: None,
+            kernel_cmdline_flags: None,
+            stale_kdump_ignored: Vec::new(),
         };
         store.save_incident(&report, &[]).expect("save report");
 
@@ -1133,6 +1142,8 @@ mod tests {
             oc_posture: None,
             hardware_health: None,
             history_pattern: None,
+            kernel_cmdline_flags: None,
+            stale_kdump_ignored: Vec::new(),
         };
         store.save_incident(&report_old, &[]).expect("save old");
 
@@ -1174,5 +1185,158 @@ mod tests {
         assert!(!dir.join("blackbox.ring").exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_skips_trailing_marker_frames_for_provider_and_falls_back_on_marker_only_ring() {
+        use hwbox_os::MockClock;
+        use hwbox_proto::ingest::{
+            IngestFrameV1, FRAME_SIZE, MARKER_SERVICE_STOP, MARKER_SHUTDOWN_SIGNAL,
+            MARKER_WATCH_START, PROVIDER_EXEC_JSON, PROVIDER_NATIVE, PROVIDER_STATE_FALLBACK,
+            PROVIDER_STATE_OK, PROVIDER_TURBOSTAT, PROVIDER_UNKNOWN,
+        };
+
+        let clock = MockClock::from_secs(1_700_000_100, 100);
+
+        // (a) Telemetry frames followed by unknown-provider telemetry and marker frames:
+        // last_seq & last_frame_age_s must track tail marker, while active_provider_kind
+        // and provider_state must resolve from latest telemetry with provider_kind != 0.
+        let dir_mixed = temp_dir("status-marker-skip");
+        let ring_mixed = dir_mixed.join("blackbox.ring");
+        {
+            let mut ring = RingBuffer::open_or_create(&ring_mixed, 8 * FRAME_SIZE).expect("ring");
+            let mut f1 = IngestFrameV1::new_telemetry(
+                1,
+                "boot-el7",
+                1_000_000_000,
+                1_700_000_080i64 * 1_000_000_000,
+            );
+            f1.provider_kind = PROVIDER_EXEC_JSON;
+            f1.provider_state = PROVIDER_STATE_OK;
+            ring.write_frame(&f1).expect("w1");
+
+            let mut f2 = IngestFrameV1::new_telemetry(
+                2,
+                "boot-el7",
+                2_000_000_000,
+                1_700_000_090i64 * 1_000_000_000,
+            );
+            f2.provider_kind = PROVIDER_TURBOSTAT;
+            f2.provider_state = PROVIDER_STATE_FALLBACK;
+            ring.write_frame(&f2).expect("w2");
+
+            let mut f3 = IngestFrameV1::new_telemetry(
+                3,
+                "boot-el7",
+                3_000_000_000,
+                1_700_000_095i64 * 1_000_000_000,
+            );
+            f3.provider_kind = PROVIDER_UNKNOWN;
+            f3.provider_state = PROVIDER_STATE_OK;
+            ring.write_frame(&f3).expect("w3");
+
+            let m1 = IngestFrameV1::new_marker(
+                4,
+                "boot-el7",
+                4_000_000_000,
+                1_700_000_098i64 * 1_000_000_000,
+                MARKER_SERVICE_STOP,
+                "service-stop",
+            );
+            ring.write_frame(&m1).expect("m1");
+
+            let m2 = IngestFrameV1::new_marker(
+                5,
+                "boot-el7",
+                5_000_000_000,
+                1_700_000_099i64 * 1_000_000_000,
+                MARKER_SHUTDOWN_SIGNAL,
+                "shutdown",
+            );
+            ring.write_frame(&m2).expect("m2");
+        }
+        let store_mixed = IncidentStore::new(dir_mixed.clone(), 50);
+        let (env_m, code_m) = handle_status_with_clock(&store_mixed, &clock, Some("req-m".into()));
+        assert_eq!(code_m, 0);
+        assert!(env_m.ok);
+        assert!(!env_m.to_single_line_json().contains('\n'));
+        let dm = env_m.data.as_ref().unwrap();
+        assert_eq!(dm["ring_valid_frames"], 5);
+        assert_eq!(dm["last_seq"], 5);
+        assert_eq!(dm["last_frame_age_s"], 1);
+        assert_eq!(dm["active_provider_kind"], "turbostat");
+        assert_eq!(dm["provider_state"], "fallback");
+        let _ = fs::remove_dir_all(&dir_mixed);
+
+        // (b) Marker-only ring (zero telemetry frames) -> falls back to tail ("unknown" / "ok")
+        let dir_marker_only = temp_dir("status-marker-only");
+        let ring_marker_only = dir_marker_only.join("blackbox.ring");
+        {
+            let mut ring =
+                RingBuffer::open_or_create(&ring_marker_only, 4 * FRAME_SIZE).expect("ring");
+            let m1 = IngestFrameV1::new_marker(
+                1,
+                "boot-el7",
+                1_000_000_000,
+                1_700_000_092i64 * 1_000_000_000,
+                MARKER_WATCH_START,
+                "watch-start",
+            );
+            ring.write_frame(&m1).expect("m1");
+            let m2 = IngestFrameV1::new_marker(
+                2,
+                "boot-el7",
+                2_000_000_000,
+                1_700_000_096i64 * 1_000_000_000,
+                MARKER_SERVICE_STOP,
+                "service-stop",
+            );
+            ring.write_frame(&m2).expect("m2");
+        }
+        let store_marker_only = IncidentStore::new(dir_marker_only.clone(), 50);
+        let (env_mo, code_mo) = handle_status_with_clock(&store_marker_only, &clock, None);
+        assert_eq!(code_mo, 0);
+        assert!(env_mo.ok);
+        let dmo = env_mo.data.as_ref().unwrap();
+        assert_eq!(dmo["ring_valid_frames"], 2);
+        assert_eq!(dmo["last_seq"], 2);
+        assert_eq!(dmo["last_frame_age_s"], 4);
+        assert_eq!(dmo["active_provider_kind"], "unknown");
+        assert_eq!(dmo["provider_state"], "ok");
+        let _ = fs::remove_dir_all(&dir_marker_only);
+
+        // (c) Single telemetry frame followed by marker -> keeps native/ok
+        let dir_single = temp_dir("status-native-marker");
+        let ring_single = dir_single.join("blackbox.ring");
+        {
+            let mut ring = RingBuffer::open_or_create(&ring_single, 4 * FRAME_SIZE).expect("ring");
+            let mut f1 = IngestFrameV1::new_telemetry(
+                10,
+                "boot-el7",
+                1_000_000_000,
+                1_700_000_090i64 * 1_000_000_000,
+            );
+            f1.provider_kind = PROVIDER_NATIVE;
+            f1.provider_state = PROVIDER_STATE_OK;
+            ring.write_frame(&f1).expect("f1");
+            let m1 = IngestFrameV1::new_marker(
+                11,
+                "boot-el7",
+                2_000_000_000,
+                1_700_000_097i64 * 1_000_000_000,
+                MARKER_SERVICE_STOP,
+                "stop",
+            );
+            ring.write_frame(&m1).expect("m1");
+        }
+        let store_single = IncidentStore::new(dir_single.clone(), 50);
+        let (env_s, code_s) = handle_status_with_clock(&store_single, &clock, None);
+        assert_eq!(code_s, 0);
+        let ds = env_s.data.as_ref().unwrap();
+        assert_eq!(ds["last_seq"], 11);
+        assert_eq!(ds["last_frame_age_s"], 3);
+        assert_eq!(ds["active_provider_kind"], "native");
+        assert_eq!(ds["provider_state"], "ok");
+        let _ = fs::remove_dir_all(&dir_single);
     }
 }

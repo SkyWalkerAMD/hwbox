@@ -5,7 +5,7 @@
 [English](README.md) | 简体中文
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Version: 0.4.0](https://img.shields.io/badge/Version-0.4.0-brightgreen.svg)](CHANGELOG.md)
+[![Version: 0.4.1](https://img.shields.io/badge/Version-0.4.1-brightgreen.svg)](CHANGELOG.md)
 
 `hwbox` 是面向 Linux 服务器与工作站的单文件静态 Rust 二进制工具。它以极低开销常驻运行，将宕机前的功耗、温度、频率、电压与降频告警遥测持续写入固定大小的本地环形缓冲区（并支持加密认证的远程 UDP 实时镜像）；在机器异常重启后的下次启动早期自动汇聚固件、内核与 BMC 多源证据，按确定性的 **P0–P4** 优先级体系裁决重启根因，并提供一键故障诊断报告与默认脱敏的支持诊断包。
 
@@ -116,8 +116,11 @@
   - **`[3/6] HARDWARE RESET & BMC`** 追加 `OC Posture:`（姿态与触发信号；正常 Turbo/PBO 睿频绝不单独误判为 `overclocked`）、`Hardware Health:`（`ECC | NVMe | PCIe | PSU | ThermalMargin` 排除清单），以及非空时的 `MCA Faults:` 与 `Software Faults:` 摘要。
   - **`[4/6] PRE-DEATH BLACKBOX`** 自动按实际自适应窗口展示 `{slope_window_s}s dPkg Power` / `dCPU Busy` 以及 `Load Waveform:`。
 
-### 核心取证精度保证（v0.4.0）
+### 核心取证精度保证（v0.4.1）
 
+- **纯核心内核指针静默损坏（SDC）启发式与两级模块归责（`v0.4.1`）**：将 Oops 向前扫描窗口扩展至 40 行并同时解析现代 `RIP:` 与旧版 EL7 `IP:` 行；`culprit_module` 严格按两级提取（先取故障 IP 行尾 `[module]`，否则取 `Call Trace:` 首个有效 `[module]`，彻底移除易误甩锅的 `Modules linked in:` 回退，纯核心内核崩溃显式输出 `module=core_kernel`）。对纯核心内核 Oops（`culprit_module == None`、规范高半区内核栈 `RSP >= 0xffff_8000_0000_0000`）在严格排除空指针解引用（`CR2 < 0x10000`）的前提下，识别高 32 位清零（`upper_32bit_zeroed_stack_ptr`）与单比特翻转（`single_bit_flip_kernel_ptr`）两类硬件 SDC 指针特征，置位 `suspected_hw_corruption = true`（输出 `[SUSPECTED_HW_SDC: ...]`）并将归因权重从 `+70` 纯软件替换为均衡分摊权重（`+25 sw / +25 oc / +20 stock`），防止硬件 Vmin/SDC 不稳被误判为 `software_kernel (high)`。
+- **陈旧 `/var/crash` Kdump 防复用机制（`v0.4.1`）**：结合跨启动归属台账（`<state_dir>/kdump_ownership.json`，上限 `<= 16 KiB`、最多 32 条 LRU、权限 `0644`）与基于 `boot_continuity`（`prev_boot_start_s` / `prev_boot_end_s`）的因果时间窗过滤。对已归属更早启动、或早于上次启动起点 `> 60 s`、或早于上次启动结束 `> 10 分钟`的历史 `/var/crash` 目录实施全链路排除，杜绝残留转储污染后续无关重启并误判 `P3`，同时将忽略条目审计记录在 `report.stale_kdump_ignored` 与 `triage`/`analyze` 的 `Stale Kdump:` 行中（同启动 `collect --force` 仍正常允许当前启动归属的转储）。
+- **低延迟内核启动参数识别、部分默频基线降权与标记帧跳过（`v0.4.1`）**：以纯安全 Rust 读取 `/proc/cmdline`（上限 `<= 8 KiB`），自动检测 `idle=poll`、`mce=ignore_ce`、`nmi_watchdog=0`、`nosoftlockup` 与 `noht`（写入 `report.kernel_cmdline_flags` 并在零子进程 `hwbox doctor` 与 `triage` 中提示）。开启 `idle=poll` 且缺失真实 `pkg_power_w` 遥测时自动抑制 `~100%` 利用率导致的 `steady_high_load` 误判；在 EL7 等缺少 RAPL 功耗遥测的旧内核上记录 `OcPosture.power_baseline_observed = false` 并自动调降部分默频归因权重（`-10 / +10`，对比完整默频 `-30 / +25`）；统一 `doctor` 与 `collect` 的 APEI/HEST Firmware-First `pcie_aer` 判定；并在 `api status` 与 `analyze --ring` 解析 `active_provider_kind`/`provider_state` 时自动跳过末尾生命周期标记帧。
 - **致命硬件与内核软件故障优先于人工 BMC 复位恢复（`verdict.recovered_via`）**：当主机因确认的 P1/P2 硬件故障（如 `CATERR`、致命 `MCE`、`CPER`、`EDAC UE`、过热跳闸或电源故障）或 P3 致命内核软件死锁/崩溃（`kernel_software_fault` / `kernel_panic`）僵死，随后运维人员通过 BMC 下发硬复位/断电重启将其拉起时，`hwbox` 会将主根因裁决为底层真实故障，写入 `verdict.recovered_via = "remote_bmc_reset"`，并将 BMC 复位记录归入 `secondary_evidence_ids`。同样地，当存在带时间戳的 P2 硬件故障时，无时间戳的锁存标志 `IPMI_CHASSIS_AC_FAILED` 会被自动降级，避免掩盖真实硬件故障。
 - **`SIGTERM` 干净中断保护（零伪造降级帧）**：当 `hwbox-watch.service` 在 `exec-json` 探针执行中途收到 `SIGTERM`/`SIGINT` 时，立即中断子进程并退出采样循环，绝不滑落到 `native`/`fallback` 写入伪造的降级遥测帧，直接干净落盘 `MARKER_SERVICE_STOP`（或真实关机时的 `MARKER_SHUTDOWN_SIGNAL`）。
 - **杜绝用户会话退出导致的 P0 误判**：仅 PID-1（`systemd[1]:`）发出且时间落在上一次启动末尾窗口内的系统关机序列才会判定为 `graceful_shutdown`。非 PID-1 的 `user@<uid>.service`（`systemd[<pid!=1>]:`）会话停止日志以及陈旧关机日志（落后上次活动时间 `> 60 s` 或早于后续持续遥测 `> 15 s`）均会被自动过滤。
@@ -143,9 +146,9 @@
 ## 3. 安装部署
 
 每个发布版本均提供 `x86_64` Linux 预编译包及 `SHA256SUMS` 校验清单：
-- RPM 包：`hwbox-0.4.0-1.x86_64.rpm`（CentOS 7.9、Rocky Linux 8/9/10、RHEL 7–10、AlmaLinux）
-- DEB 包：`hwbox_0.4.0-1_amd64.deb`（Debian 12+、Ubuntu 22.04 / 24.04 / 26.04）
-- 静态二进制压缩包：`hwbox-0.4.0-x86_64-unknown-linux-musl.tar.gz`（任意 Linux `x86_64` 内核，零 `glibc` 依赖）
+- RPM 包：`hwbox-0.4.1-1.x86_64.rpm`（CentOS 7.9、Rocky Linux 8/9/10、RHEL 7–10、AlmaLinux）
+- DEB 包：`hwbox_0.4.1-1_amd64.deb`（Debian 12+、Ubuntu 22.04 / 24.04 / 26.04）
+- 静态二进制压缩包：`hwbox-0.4.1-x86_64-unknown-linux-musl.tar.gz`（任意 Linux `x86_64` 内核，零 `glibc` 依赖）
 
 安装前建议先校验 SHA-256：
 
@@ -157,25 +160,25 @@ sha256sum -c SHA256SUMS --ignore-missing
 
 ```bash
 # Rocky Linux 8/9/10 或 RHEL 8+
-sudo dnf install ./hwbox-0.4.0-1.x86_64.rpm
+sudo dnf install ./hwbox-0.4.1-1.x86_64.rpm
 
 # CentOS 7.9
-sudo yum localinstall ./hwbox-0.4.0-1.x86_64.rpm
+sudo yum localinstall ./hwbox-0.4.1-1.x86_64.rpm
 ```
 
 ### 方式 B：DEB 安装（Debian 12 / Ubuntu 22.04–26.04）
 
 ```bash
-sudo apt install ./hwbox_0.4.0-1_amd64.deb
+sudo apt install ./hwbox_0.4.1-1_amd64.deb
 # 或直接使用 dpkg（零外部运行时依赖）：
-sudo dpkg -i ./hwbox_0.4.0-1_amd64.deb
+sudo dpkg -i ./hwbox_0.4.1-1_amd64.deb
 ```
 
 ### 方式 C：静态 musl 压缩包（`install.sh` / `uninstall.sh`）
 
 ```bash
-tar -xzf hwbox-0.4.0-x86_64-unknown-linux-musl.tar.gz
-cd hwbox-0.4.0-x86_64-unknown-linux-musl
+tar -xzf hwbox-0.4.1-x86_64-unknown-linux-musl.tar.gz
+cd hwbox-0.4.1-x86_64-unknown-linux-musl
 
 # 安装 /usr/bin/hwbox、/etc/hwbox 示例配置、状态目录及 systemd 单元
 # 加上 --enable 可立即启用 hwbox-collect.service 并启动 hwbox-watch.service
@@ -291,9 +294,9 @@ sudo hwbox triage [OPTIONS]
 **运行行为与 6 大输出模块**：
 - 当本机当前启动尚未采集过事件（且未指定 `--incident` 或 `--refresh`）时，`triage` 自动执行一次幂等 `collect`；同一开机周期内的后续调用均为**零写入纯只读**。
 - 固定按顺序输出 6 个结构化模块：
-  1. **Verdict & Conflicts**：裁决优先级（`P0`–`P4`）、根因类别、置信度、`recovered_via`、证据冲突说明，以及 `v0.4.0+` **Attribution**（主归因、置信度、4 路评分、`Attr Reason` 与前 5 条带符号 `Attr Evidence`）。
+  1. **Verdict & Conflicts**：裁决优先级（`P0`–`P4`）、根因类别、置信度、`recovered_via`、证据冲突说明、已忽略的历史 `/var/crash` 审计行 `Stale Kdump:`（`v0.4.1+`），以及 `v0.4.0+` **Attribution**（主归因、置信度、4 路评分、`Attr Reason` 与前 5 条带符号 `Attr Evidence`）。
   2. **Boot Continuity**：上一次启动 ID、当前启动 ID、上次启动最后活跃时间、本次启动起始时间、估算宕机间隔，以及存在历史事件时的跨启动 **History Pattern**。
-  3. **Hardware Reset & BMC**：芯片组复位寄存器（AMD FCH `S5_RESET_STATUS` / Intel PCH / watchdog）、BMC SEL 摘要（含双时钟标注）、`/dev/ipmi0` 缺失时的带外提示，以及 **OC Posture**、**Hardware Health**、**MCA Faults** 与 **Software Faults** 摘要。
+  3. **Hardware Reset & BMC**：芯片组复位寄存器（AMD FCH `S5_RESET_STATUS` / Intel PCH / watchdog）、BMC SEL 摘要（含双时钟标注）、`/dev/ipmi0` 缺失时的带外提示、`Kernel Cmdline:` 诊断影响参数（`v0.4.1+`），以及 **OC Posture**、**Hardware Health**、**MCA Faults** 与 **Software Faults**（纯核心内核崩溃显式标出 `module=core_kernel`，触发 SDC 启发式时附加 `[SUSPECTED_HW_SDC: <reason>]`）。
   4. **Pre-Death Blackbox (Last 10s)**：临终前 10 秒功耗、CPU/DIMM/VRM 温度、频率、电压、利用率、自适应 `{slope_window_s}s` 功率/CPU 变化率、**Load Waveform**、降频告警标志（显式区分 `(none)` 与 `(not reported by provider)`）、缺失指标清单，以及启用 `--frames [N]` 时的逐帧表格。
   5. **Prev Boot Last Words**：经过重复刷屏行折叠处理后的上次启动内核/系统日志遗言。
   6. **Doctor Warnings**：零子进程方式检测出的宿主机取证能力告警。
@@ -414,7 +417,7 @@ sudo hwbox doctor [--config PATH] [--json] [--state-dir DIR] [--test-providers]
 | `--config <PATH>` | 指定配置文件路径（覆盖 `/etc/hwbox/hwbox.toml`）。 |
 | `--state-dir <DIR>` | 指定状态目录（覆盖 `/var/lib/hwbox`）。 |
 
-- **默认零子进程**：不带 `--test-providers` 时不启动任何外部子进程，安全检查 `/dev/ipmi0`、ACPI `BERT`/`data/BERT`、`pstore`、`kdump`、持久化 `journald`、EDAC、PCIe AER（检测到 APEI/HEST Firmware-First 接管时自动将缺失内核 sysfs AER 降级为 `info`）、`watchdog`、`lockdown`、`blackbox_ring`、`remote_udp`（独立执行 `hwbox doctor` 时校验 `0600` 权限及 `>= 16` 字节 PSK 长度，而 `hwbox bundle` 内嵌检查严格仅走元数据，对 `psk_file` 零 `open()`/`read()` 系统调用）以及数据源注册链。
+- **默认零子进程**：不带 `--test-providers` 时不启动任何外部子进程，安全检查 `/dev/ipmi0`、ACPI `BERT`/`data/BERT`、`pstore`、`kdump`、持久化 `journald`、EDAC、PCIe AER（检测到 APEI/HEST Firmware-First 接管时自动将缺失内核 sysfs AER 降级为 `info`，与 `collect` 共享同一套探测函数）、`watchdog`、`lockdown`、`kernel_cmdline`（`v0.4.1+`：识别 `idle=poll`、`mce=ignore_ce`、`nmi_watchdog=0`、`nosoftlockup`、`noht` 等影响诊断的启动参数并以 `info` 提示）、`blackbox_ring`、`remote_udp`（独立执行 `hwbox doctor` 时校验 `0600` 权限及 `>= 16` 字节 PSK 长度，而 `hwbox bundle` 内嵌检查严格仅走元数据，对 `psk_file` 零 `open()`/`read()` 系统调用）以及数据源注册链。
 - **耗时余量与采样节奏检测（`--test-providers`）**：当外部探针耗时达到 `timeout_ms` 的 `>= 55%` 或剩余余量 `< 1500 ms` 时给出 `latency_warning` 与建议 `recommended_timeout_ms`；当单次执行耗时 `>= 1400 ms` 时给出 `cadence_note` 提示。
 
 ---
@@ -451,7 +454,7 @@ sudo hwbox api <version|status|latest|list|report> --api <V> [OPTIONS]
 | Action | 必需/可选参数 | 返回内容 |
 | :--- | :--- | :--- |
 | `version` | `--api <V>`（接受任意正整数） | 支持的 API 版本列表（`{"api_versions":[1]}`）。 |
-| `status` | `--api 1` | `state_dir`、`incident_count`、`latest_incident_id`、`ring_exists`、`ring_valid_frames`、`last_seq`、`last_frame_age_s`、`active_provider_kind`、`provider_state`，以及可选 `latest_attribution`（`v0.4.0+`，无值时省略）。 |
+| `status` | `--api 1` | `state_dir`、`incident_count`、`latest_incident_id`、`ring_exists`、`ring_valid_frames`、`last_seq`、`last_frame_age_s`、`active_provider_kind`、`provider_state`（`v0.4.1+`：解析数据源时自动跳过末尾标记帧），以及可选 `latest_attribution`（`v0.4.0+`，无值时省略）。 |
 | `latest` | `--api 1` | 最新一条事件的摘要与根因裁决。 |
 | `list` | `--api 1 [--limit N]` | 按时间倒序（最新在前）的事件 ID 列表。 |
 | `report` | `--api 1 --incident <ID\|latest>` | 完整的已落盘 `IncidentReport` JSON。 |
@@ -755,7 +758,7 @@ sudo hwbox analyze --ring /var/lib/hwbox/receiver/node-01/blackbox.ring --tail-s
 ### SELinux 与 CentOS 7.9（EL7）注意事项
 
 - **SELinux**：`hwbox` 严格遵循 FHS 标准路径（`/usr/bin/hwbox`、`/etc/hwbox`、`/var/lib/hwbox`、`/run/hwbox`）且仅对 sysfs/procfs/设备节点执行只读操作，Rocky Linux 8/9/10 默认 `targeted` 策略下开箱即用。若你将自定义 drop-in 可执行文件放在 `/usr/local/bin` 或 `/usr/bin` 之外的目录，请确保其具备 `bin_t` 上下文（例如 `chcon -t bin_t /path/to/probe` 或使用 `semanage fcontext` + `restorecon`）。
-- **CentOS 7.9（EL7）**：发布 RPM 使用兼容 EL7 的 `w2.xzdio` 载荷压缩格式（`AutoReqProv: no`，零 `rpmlib(PayloadIsZstd)` / `rpmlib(LargeFiles)` 依赖），内置全静态链接 musl 二进制，不依赖新版 `glibc`。注意低于 Linux `5.10` 的旧内核可能仅暴露 `/sys/firmware/acpi/tables/BERT` 而缺少 `/sys/firmware/acpi/tables/data/BERT`，`hwbox` 会安全标记为 `bert_data_unavailable_old_kernel` 而绝不触碰 `/dev/mem`。
+- **CentOS 7.9（EL7）**：发布 RPM 使用兼容 EL7 的 `w2.xzdio` 载荷压缩格式（`AutoReqProv: no`，零 `rpmlib(PayloadIsZstd)` / `rpmlib(LargeFiles)` 依赖），内置全静态链接 musl 二进制，不依赖新版 `glibc`。注意低于 Linux `5.10` 的旧内核可能仅暴露 `/sys/firmware/acpi/tables/BERT` 而缺少 `/sys/firmware/acpi/tables/data/BERT`，`hwbox` 会安全标记为 `bert_data_unavailable_old_kernel` 而绝不触碰 `/dev/mem`。`v0.4.1+` 原生支持 EL7 `3.10` `IP:`/`RIP:` Oops 符号解析，并在缺少 RAPL 功耗遥测时自动记录 `OcPosture.power_baseline_observed = false`（`partial_baseline_no_power_telemetry`）以平滑降权部分默频归因。
 
 ---
 

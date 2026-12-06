@@ -446,6 +446,8 @@ mod tests {
             oc_posture: None,
             hardware_health: None,
             history_pattern: None,
+            kernel_cmdline_flags: None,
+            stale_kdump_ignored: Vec::new(),
         }
     }
 
@@ -722,6 +724,10 @@ mod tests {
             task_comm: None,
             source: "journald".to_string(),
             raw_excerpt: "hard lockup".to_string(),
+            suspected_hw_corruption: false,
+            hw_corruption_reason: None,
+            cr2_hex: None,
+            rsp_hex: None,
         });
         write_incident(&dir5, &prev_sw);
 
@@ -740,6 +746,10 @@ mod tests {
             task_comm: None,
             source: "journald".to_string(),
             raw_excerpt: "soft lockup".to_string(),
+            suspected_hw_corruption: false,
+            hw_corruption_reason: None,
+            cr2_hex: None,
+            rsp_hex: None,
         });
         let pat5 = scan_history_pattern(&dir5, &curr_sw);
         assert_eq!(pat5.recurring_software_module.as_deref(), Some("net_drv"));

@@ -1,7 +1,7 @@
 //! `hwbox collect` subcommand: early-boot oneshot forensic collector and P0-P4 classifier.
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hwbox_decode::attribution::{assess_attribution, AttributionInput};
@@ -10,7 +10,7 @@ use hwbox_decode::chipset_reset::{
     decode_intel_gen_pmcon, intel_chipset_reset_to_fault_events,
 };
 use hwbox_decode::classifier::{
-    build_hardware_health, classify_incident_with_journal_tail, ClassificationInput,
+    build_hardware_health, classify_incident_with_journal_tail_and_cmdline, ClassificationInput,
     HardwareHealthInput,
 };
 use hwbox_decode::cper::{
@@ -54,14 +54,17 @@ use hwbox_os::ipmi_ioctl::{LinuxIpmiDevice, IPMI_SESSION_DEADLINE_MS};
 use hwbox_os::kmsg_reader::read_boot_kmsg_head;
 use hwbox_os::nvme_ioctl::LinuxNvmeDevice;
 use hwbox_os::pstore_kdump::{
-    probe_block_devices, probe_host_power_freq_baseline, probe_hwmon_snapshot, probe_kdump_dir,
-    probe_thermal_throttle, probe_watchdog_bootstatus, read_current_boot_kernel_journal_head,
-    read_mcelog_tail, read_previous_journald_kernel_err, read_previous_journald_kernel_logs,
+    probe_block_devices, probe_host_power_freq_baseline, probe_hwmon_snapshot,
+    probe_kdump_entries_with_mtime, probe_kernel_cmdline, probe_thermal_throttle,
+    probe_watchdog_bootstatus, read_current_boot_kernel_journal_head, read_mcelog_tail,
+    read_previous_journald_kernel_err, read_previous_journald_kernel_logs,
     read_previous_journald_last_line, read_previous_journald_logs,
     read_previous_journald_pid1_logs, read_previous_journald_tail, read_wtmp_bytes, salvage_pstore,
     truncate_utf8_bytes,
 };
-use hwbox_os::sysfs::{read_pcie_parent_max_link_width, RealSysfs};
+use hwbox_os::sysfs::{
+    count_sysfs_pcie_aer_devices, has_acpi_hest, read_pcie_parent_max_link_width, RealSysfs,
+};
 use hwbox_os::{Clock, IpmiTransport, NvmeTransport, ReadOnlyIpmiCmd, SysfsAccess, SystemClock};
 use hwbox_proto::api::sanitize_control_chars;
 use hwbox_proto::fault::{FaultEvent, Severity, Subsystem};
@@ -78,6 +81,7 @@ use serde_json::json;
 use crate::blackbox::ring::RingBuffer;
 use crate::config::HwboxConfig;
 use crate::history::scan_history_pattern;
+use crate::kdump_ownership::{lookup_kdump_owner, record_kdump_owners};
 use crate::oc_baseline::lookup_boot_oc_metadata;
 use crate::store::IncidentStore;
 use crate::telemetry::TelemetryManager;
@@ -251,10 +255,7 @@ pub fn run_collect_with_options(
         &mut collectors_status,
     );
 
-    // 4. kdump (/var/crash)
-    let kdump_texts = collect_kdump(sysfs, &mut events, &mut raw_files, &mut collectors_status);
-
-    // 5. wtmp
+    // 4. wtmp (kdump runs after boot_continuity so stale /var/crash entries can be filtered)
     let wtmp_summary = collect_wtmp(sysfs, &mut events, &mut collectors_status);
 
     // 6. journald -b -1 (PID 1 + kernel logs, or var/log/journal_prev.log under custom sysfs root)
@@ -385,6 +386,44 @@ pub fn run_collect_with_options(
         (Vec::new(), false)
     };
 
+    // 14b. Boot continuity summary (wtmp + strictly anchored prev-boot blackbox/journal tail)
+    // Computed prior to kdump collection so temporal causality bounds filter stale /var/crash dumps.
+    let created_at_s = clock.now_realtime_s();
+    let curr_boot_start_hint_s = wtmp_summary
+        .as_ref()
+        .and_then(|s| s.last_boot_s)
+        .or_else(|| read_proc_stat_btime(sysfs));
+    let curr_boot_fallback_s = read_proc_stat_btime(sysfs).or(Some(created_at_s));
+
+    let blackbox_tail_wall_s = if anchored_to_prev_boot {
+        blackbox_frames
+            .iter()
+            .max_by_key(|f| (f.seq, f.mono_ns))
+            .and_then(|f| (f.wall_ns > 0).then(|| f.wall_ns.div_euclid(1_000_000_000)))
+            .filter(|&ts| curr_boot_start_hint_s.is_none_or(|curr| ts <= curr))
+    } else {
+        None
+    };
+    let valid_journal_tail_s =
+        last_journal_ts_s.filter(|&ts| curr_boot_start_hint_s.is_none_or(|curr| ts <= curr));
+    let (prev_tail_s, prev_tail_src) = match (blackbox_tail_wall_s, valid_journal_tail_s) {
+        (Some(ts), _) => (Some(ts), Some("blackbox_ring")),
+        (None, Some(ts)) => (Some(ts), Some("journald")),
+        (None, None) => (None, None),
+    };
+    let boot_continuity = if wtmp_summary.is_some() || prev_tail_s.is_some() {
+        let empty = WtmpSummary::default();
+        let wtmp_ref = wtmp_summary.as_ref().unwrap_or(&empty);
+        Some(compute_boot_continuity(
+            wtmp_ref,
+            prev_tail_s,
+            prev_tail_src,
+            curr_boot_fallback_s,
+        ))
+    } else {
+        None
+    };
+
     // 15. Optional drop-in baseline snapshot (read-only: never touch live watch ingest socket)
     let tm = TelemetryManager::new_readonly(cfg, clock.clone());
     let (baseline_snapshot, baseline_oc_meta, baseline_errors) =
@@ -403,7 +442,22 @@ pub fn run_collect_with_options(
         });
     }
 
-    // 15b. Probe host CPU/RAPL baseline + parse software faults & MCA fault records BEFORE classification
+    // 15a. kdump (/var/crash) with cross-boot ownership ledger & temporal causality stale filtering
+    let prev_boot_start_s = boot_continuity.as_ref().and_then(|bc| bc.prev_boot_start_s);
+    let prev_boot_end_s = boot_continuity.as_ref().and_then(|bc| bc.prev_boot_end_s);
+    let kdump_out = collect_kdump(
+        sysfs,
+        &cfg.state_dir,
+        &boot_id,
+        prev_boot_start_s,
+        prev_boot_end_s,
+        &mut events,
+        &mut raw_files,
+        &mut collectors_status,
+    );
+
+    // 15b. Probe kernel cmdline & host CPU/RAPL baseline + parse software faults & MCA records BEFORE classification
+    let cmdline_flags = probe_kernel_cmdline(sysfs);
     let host_baseline = probe_host_power_freq_baseline(sysfs);
     let mut text_sources: Vec<(&str, &str)> = Vec::new();
     if let Some(ref kerr) = prev_boot_kernel_err_raw {
@@ -415,7 +469,7 @@ pub fn run_collect_with_options(
     for (src, txt) in &pstore_texts {
         text_sources.push((src.as_str(), txt.as_str()));
     }
-    for (src, txt) in &kdump_texts {
+    for (src, txt) in &kdump_out.texts {
         text_sources.push((src.as_str(), txt.as_str()));
     }
 
@@ -436,7 +490,7 @@ pub fn run_collect_with_options(
     // Correlate, build timeline, classify P0-P4
     let correlations = build_correlations(&events, dimms);
     let timeline = build_timeline(&events);
-    let mut class_out = classify_incident_with_journal_tail(
+    let mut class_out = classify_incident_with_journal_tail_and_cmdline(
         &ClassificationInput {
             kind: IncidentKind::BootCollect,
             events: &events,
@@ -446,6 +500,7 @@ pub fn run_collect_with_options(
             boot_changed,
         },
         last_journal_ts_s,
+        cmdline_flags.idle_poll,
     );
 
     if bmc_clock.dual_clock_detected
@@ -459,6 +514,11 @@ pub fn run_collect_with_options(
             .verdict
             .conflicts
             .push("bmc_sel_dual_clock_detected".to_string());
+    }
+    for note in &kdump_out.stale_notes {
+        if !class_out.verdict.conflicts.iter().any(|c| c == note) {
+            class_out.verdict.conflicts.push(note.clone());
+        }
     }
 
     // 15c. Evaluate OC posture & hardware health exclusion checklist
@@ -515,7 +575,8 @@ pub fn run_collect_with_options(
         provider_meta,
     }));
 
-    let has_acpi_hest = sysfs.exists("sys/firmware/acpi/tables/HEST");
+    let has_acpi_hest_flag = has_acpi_hest(sysfs);
+    let pcie_aer_sysfs_devices = Some(count_sysfs_pcie_aer_devices(sysfs));
     let psu_redundancy_ok_reported =
         detect_psu_redundancy_reported(&blackbox_frames, baseline_snapshot.is_some());
     let hardware_health = Some(build_hardware_health(&HardwareHealthInput {
@@ -524,46 +585,10 @@ pub fn run_collect_with_options(
         collectors_status: &collectors_status,
         blackbox_frames: &blackbox_frames,
         blackbox_tail: class_out.blackbox_tail_summary.as_ref(),
-        has_acpi_hest,
+        has_acpi_hest: has_acpi_hest_flag,
         psu_redundancy_ok_reported,
+        pcie_aer_sysfs_devices,
     }));
-
-    // Boot continuity summary (wtmp + strictly anchored prev-boot blackbox/journal tail)
-    let created_at_s = clock.now_realtime_s();
-    let curr_boot_start_hint_s = wtmp_summary
-        .as_ref()
-        .and_then(|s| s.last_boot_s)
-        .or_else(|| read_proc_stat_btime(sysfs));
-    let curr_boot_fallback_s = read_proc_stat_btime(sysfs).or(Some(created_at_s));
-
-    let blackbox_tail_wall_s = if anchored_to_prev_boot {
-        blackbox_frames
-            .iter()
-            .max_by_key(|f| (f.seq, f.mono_ns))
-            .and_then(|f| (f.wall_ns > 0).then(|| f.wall_ns.div_euclid(1_000_000_000)))
-            .filter(|&ts| curr_boot_start_hint_s.is_none_or(|curr| ts <= curr))
-    } else {
-        None
-    };
-    let valid_journal_tail_s =
-        last_journal_ts_s.filter(|&ts| curr_boot_start_hint_s.is_none_or(|curr| ts <= curr));
-    let (prev_tail_s, prev_tail_src) = match (blackbox_tail_wall_s, valid_journal_tail_s) {
-        (Some(ts), _) => (Some(ts), Some("blackbox_ring")),
-        (None, Some(ts)) => (Some(ts), Some("journald")),
-        (None, None) => (None, None),
-    };
-    let boot_continuity = if wtmp_summary.is_some() || prev_tail_s.is_some() {
-        let empty = WtmpSummary::default();
-        let wtmp_ref = wtmp_summary.as_ref().unwrap_or(&empty);
-        Some(compute_boot_continuity(
-            wtmp_ref,
-            prev_tail_s,
-            prev_tail_src,
-            curr_boot_fallback_s,
-        ))
-    } else {
-        None
-    };
 
     // 16. Feature 7.1: 6 bounded raw snapshots (independent <= 512 KiB budget)
     let raw_snapshots = if no_raw_snapshots {
@@ -608,6 +633,10 @@ pub fn run_collect_with_options(
         oc_posture,
         hardware_health,
         history_pattern: None,
+        kernel_cmdline_flags: cmdline_flags
+            .has_diagnostic_flags()
+            .then_some(cmdline_flags),
+        stale_kdump_ignored: kdump_out.stale_ignored,
     };
 
     let history_pattern = Some(scan_history_pattern(&cfg.state_dir, &report));
@@ -625,6 +654,9 @@ pub fn run_collect_with_options(
     report.attribution = attribution;
 
     let path = store.save_incident(&report, &raw_files)?;
+    if !kdump_out.accepted_entries.is_empty() {
+        let _ = record_kdump_owners(&cfg.state_dir, &kdump_out.accepted_entries, &boot_id);
+    }
     if boot_changed {
         if let Some(ref prev) = effective_prev_boot_id {
             store.write_prev_boot_id(prev)?;
@@ -1017,14 +1049,27 @@ fn collect_pstore(
     texts
 }
 
+#[derive(Debug, Default)]
+struct KdumpCollectOutput {
+    texts: Vec<(String, String)>,
+    accepted_entries: Vec<(String, Option<i64>)>,
+    stale_ignored: Vec<String>,
+    stale_notes: Vec<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_kdump(
-    sysfs: &dyn SysfsAccess,
+    sysfs: &RealSysfs,
+    state_dir: &Path,
+    current_boot_id: &str,
+    prev_boot_start_s: Option<i64>,
+    prev_boot_end_s: Option<i64>,
     events: &mut Vec<FaultEvent>,
     raw_files: &mut Vec<(String, Vec<u8>)>,
     status: &mut Vec<CollectorStatus>,
-) -> Vec<(String, String)> {
-    let mut texts = Vec::new();
-    let entries = probe_kdump_dir(sysfs);
+) -> KdumpCollectOutput {
+    let mut out = KdumpCollectOutput::default();
+    let entries = probe_kdump_entries_with_mtime(sysfs);
     if entries.is_empty() {
         status.push(CollectorStatus {
             name: "kdump".to_string(),
@@ -1035,27 +1080,72 @@ fn collect_kdump(
             },
             detail: Some("0 crash dumps".to_string()),
         });
-        return texts;
+        return out;
     }
 
     for (idx, entry) in entries.iter().enumerate() {
-        let dmesg_rel = format!("var/crash/{entry}/vmcore-dmesg.txt");
-        let mut extracted_panic = false;
-        if let Ok(bytes) = sysfs.read_bytes(&dmesg_rel) {
-            raw_files.push((format!("kdump/{entry}-vmcore-dmesg.txt"), bytes.clone()));
-            let lossy = String::from_utf8_lossy(&bytes).into_owned();
-            if !lossy.trim().is_empty() {
-                texts.push((format!("kdump:{entry}"), lossy));
-            }
-            if let Ok(decoded) = decode_pstore_file("vmcore-dmesg.txt", &bytes) {
-                let evs = pstore_to_fault_events(&decoded);
-                if !evs.is_empty() {
-                    extracted_panic = true;
-                    events.extend(evs);
+        let stale_reason: Option<&'static str> =
+            match lookup_kdump_owner(state_dir, &entry.name, entry.mtime_s) {
+                Some(owner) if owner != current_boot_id => Some("already owned by earlier boot"),
+                Some(_) => None, // Already owned by current_boot_id (same-boot --force) -> allowed
+                None => {
+                    if let (Some(ts), Some(prev_start)) = (entry.mtime_s, prev_boot_start_s) {
+                        if ts.saturating_add(60) < prev_start {
+                            Some("predates prev boot start")
+                        } else if let Some(prev_end) = prev_boot_end_s {
+                            if ts.saturating_add(600) < prev_end {
+                                Some("predates prev boot end by >10m")
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else if let (Some(ts), Some(prev_end)) = (entry.mtime_s, prev_boot_end_s) {
+                        if ts.saturating_add(600) < prev_end {
+                            Some("predates prev boot end by >10m")
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
                 }
-            }
-            if let Ok(text) = std::str::from_utf8(&bytes) {
-                events.extend(parse_kernel_logs("kdump", text, None));
+            };
+
+        if let Some(reason) = stale_reason {
+            let clean_name = sanitize_control_chars(&entry.name);
+            out.stale_ignored.push(clean_name.clone());
+            out.stale_notes.push(format!(
+                "stale kdump entry ignored ({reason}): {clean_name}"
+            ));
+            continue;
+        }
+
+        out.accepted_entries
+            .push((entry.name.clone(), entry.mtime_s));
+        let mut extracted_panic = false;
+        if entry.has_vmcore_dmesg {
+            let dmesg_rel = format!("var/crash/{}/vmcore-dmesg.txt", entry.name);
+            if let Ok(bytes) = sysfs.read_bytes(&dmesg_rel) {
+                raw_files.push((
+                    format!("kdump/{}-vmcore-dmesg.txt", entry.name),
+                    bytes.clone(),
+                ));
+                let lossy = String::from_utf8_lossy(&bytes).into_owned();
+                if !lossy.trim().is_empty() {
+                    out.texts.push((format!("kdump:{}", entry.name), lossy));
+                }
+                if let Ok(decoded) = decode_pstore_file("vmcore-dmesg.txt", &bytes) {
+                    let evs = pstore_to_fault_events(&decoded);
+                    if !evs.is_empty() {
+                        extracted_panic = true;
+                        events.extend(evs);
+                    }
+                }
+                if let Ok(text) = std::str::from_utf8(&bytes) {
+                    events.extend(parse_kernel_logs("kdump", text, None));
+                }
             }
         }
         if !extracted_panic {
@@ -1064,22 +1154,31 @@ fn collect_kdump(
                 Subsystem::KernelCrash,
                 Severity::Fatal,
                 "KERNEL_PANIC",
-                format!("kdump crash artifact present: {entry}"),
+                format!("kdump crash artifact present: {}", entry.name),
             );
             ev.details = json!({
                 "source": "kdump",
-                "crash_entry": entry,
+                "crash_entry": entry.name,
             });
             events.push(ev);
         }
     }
 
+    let detail = if out.stale_ignored.is_empty() {
+        format!("{} crash entries detected", out.accepted_entries.len())
+    } else {
+        format!(
+            "{} crash entries detected ({} stale ignored)",
+            out.accepted_entries.len(),
+            out.stale_ignored.len()
+        )
+    };
     status.push(CollectorStatus {
         name: "kdump".to_string(),
         status: CollectorState::Ok,
-        detail: Some(format!("{} crash entries detected", entries.len())),
+        detail: Some(detail),
     });
-    texts
+    out
 }
 
 fn collect_wtmp(
@@ -2239,20 +2338,44 @@ fn merge_software_faults(sources: &[(&str, &str)]) -> Vec<SoftwareFaultRecord> {
         for rec in parse_software_faults(src, text) {
             if let Some(existing) = out.iter_mut().find(|e| {
                 e.kind == rec.kind
-                    && e.cpu_id == rec.cpu_id
-                    && e.task_comm == rec.task_comm
+                    && (e.cpu_id == rec.cpu_id || e.cpu_id.is_none() || rec.cpu_id.is_none())
+                    && (e.task_comm == rec.task_comm
+                        || e.task_comm.is_none()
+                        || rec.task_comm.is_none())
                     && (e.culprit_module == rec.culprit_module
                         || e.culprit_module.is_none()
                         || rec.culprit_module.is_none())
                     && (e.rip_symbol == rec.rip_symbol
                         || e.rip_symbol.is_none()
                         || rec.rip_symbol.is_none())
+                    && (e.cr2_hex == rec.cr2_hex || e.cr2_hex.is_none() || rec.cr2_hex.is_none())
             }) {
+                if existing.cpu_id.is_none() && rec.cpu_id.is_some() {
+                    existing.cpu_id = rec.cpu_id;
+                }
+                if existing.task_comm.is_none() && rec.task_comm.is_some() {
+                    existing.task_comm = rec.task_comm;
+                }
                 if existing.culprit_module.is_none() && rec.culprit_module.is_some() {
                     existing.culprit_module = rec.culprit_module;
+                    existing.suspected_hw_corruption = false;
+                    existing.hw_corruption_reason = None;
                 }
                 if existing.rip_symbol.is_none() && rec.rip_symbol.is_some() {
                     existing.rip_symbol = rec.rip_symbol;
+                }
+                if existing.cr2_hex.is_none() && rec.cr2_hex.is_some() {
+                    existing.cr2_hex = rec.cr2_hex;
+                }
+                if existing.rsp_hex.is_none() && rec.rsp_hex.is_some() {
+                    existing.rsp_hex = rec.rsp_hex;
+                }
+                if !existing.suspected_hw_corruption
+                    && existing.culprit_module.is_none()
+                    && rec.suspected_hw_corruption
+                {
+                    existing.suspected_hw_corruption = true;
+                    existing.hw_corruption_reason = rec.hw_corruption_reason;
                 }
                 continue;
             }
@@ -4201,5 +4324,504 @@ mod tests {
         assert_eq!(attr.primary, AttributionClass::HardwareOcSuspected);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collect_v041_stale_kdump_rule_a_cross_boot_and_same_boot_force() {
+        use crate::kdump_ownership::{lookup_kdump_owner, KDUMP_OWNERSHIP_FILENAME};
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let make_wtmp_records = |records: &[(i32, &str, i32)]| -> Vec<u8> {
+            let mut out = vec![0u8; 384 * records.len()];
+            for (idx, &(ut_type, user, ts)) in records.iter().enumerate() {
+                let off = idx * 384;
+                out[off..off + 4].copy_from_slice(&ut_type.to_le_bytes());
+                out[off + 8..off + 10].copy_from_slice(b"~~");
+                let ub = user.as_bytes();
+                out[off + 44..off + 44 + ub.len()].copy_from_slice(ub);
+                out[off + 340..off + 344].copy_from_slice(&ts.to_le_bytes());
+            }
+            out
+        };
+
+        let base = temp_dir("v041-kdump-rule-a");
+        let sysroot = base.join("sysroot");
+        let state_dir = base.join("state");
+        let run_dir = base.join("run");
+        fs::create_dir_all(&sysroot).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let boot_1 = "e0410001-1111-2222-3333-444455556666";
+        let boot_2 = "e0410002-1111-2222-3333-444455556666";
+        let crash_entry = "192.0.2.10-2026-12-05-01_02_03";
+        let crash_ts_s = 1_700_000_900i64;
+
+        write_fixture(&sysroot, "proc/sys/kernel/hostname", b"node-sim-el7\n");
+        write_fixture(
+            &sysroot,
+            "proc/sys/kernel/random/boot_id",
+            format!("{boot_1}\n").as_bytes(),
+        );
+        write_fixture(&sysroot, "proc/stat", b"cpu 0 0 0 0\nbtime 1700001000\n");
+        write_fixture(
+            &sysroot,
+            "var/log/wtmp",
+            &make_wtmp_records(&[(2, "reboot", 1_700_000_100), (2, "reboot", 1_700_001_000)]),
+        );
+
+        let dmesg_dir = sysroot.join("var/crash").join(crash_entry);
+        fs::create_dir_all(&dmesg_dir).unwrap();
+        let dmesg_path = dmesg_dir.join("vmcore-dmesg.txt");
+        fs::write(
+            &dmesg_path,
+            b"[  800.100000] BUG: unable to handle kernel paging request at 00000000deadbeef\n\
+              [  800.100010] RIP: 0010:net_accel_tx+0x14/0x40 [net_accel_drv]\n\
+              [  800.100020] CPU: 2 PID: 400 Comm: worker\n\
+              [  800.100030] Kernel panic - not syncing: Fatal exception\n\
+              [  800.100040] mce: [Hardware Error]: CPU 2: Machine Check Exception: 5 Bank 4: be00000000800400\n",
+        )
+        .unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&dmesg_path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(crash_ts_s as u64))
+            .unwrap();
+
+        let cfg = HwboxConfig {
+            state_dir: state_dir.clone(),
+            run_dir,
+            providers_dirs: Vec::new(),
+            enable_turbostat: false,
+            enable_sensors: false,
+            ..HwboxConfig::default()
+        };
+        let sysfs = RealSysfs::with_root(&sysroot);
+        let clock: Arc<dyn Clock> = Arc::new(MockClock::from_secs(1_700_001_050, 50));
+
+        // 1. Boot 1 collects valid kdump and records ownership in kdump_ownership.json
+        let CollectOutcome::Saved {
+            report: rep1,
+            path: path1,
+        } = run_collect_with_options(&cfg, &sysfs, clock.clone(), false, true)
+            .expect("boot 1 collect")
+        else {
+            panic!("expected Saved on boot 1");
+        };
+        assert!(rep1.stale_kdump_ignored.is_empty());
+        assert!(path1
+            .join(format!("raw/kdump/{crash_entry}-vmcore-dmesg.txt"))
+            .is_file());
+        assert!(state_dir.join(KDUMP_OWNERSHIP_FILENAME).is_file());
+        assert_eq!(
+            lookup_kdump_owner(&state_dir, crash_entry, Some(crash_ts_s)).as_deref(),
+            Some(boot_1)
+        );
+        assert!(!rep1.software_faults.is_empty());
+        assert!(!rep1.mca_faults.is_empty());
+
+        // 2. Same-boot --force on boot 1 still allows its own kdump entry
+        let CollectOutcome::Saved {
+            report: rep1_force,
+            path: path1_force,
+        } = run_collect_with_options(&cfg, &sysfs, clock.clone(), true, true)
+            .expect("boot 1 force collect")
+        else {
+            panic!("expected Saved on boot 1 force");
+        };
+        assert!(rep1_force.stale_kdump_ignored.is_empty());
+        assert!(path1_force
+            .join(format!("raw/kdump/{crash_entry}-vmcore-dmesg.txt"))
+            .is_file());
+
+        // 3. Boot 2 after graceful shutdown with the same untouched /var/crash entry on disk:
+        //    Rule A MUST completely filter it across raw_files, events, software_faults, and mca_faults!
+        write_fixture(
+            &sysroot,
+            "proc/sys/kernel/random/boot_id",
+            format!("{boot_2}\n").as_bytes(),
+        );
+        write_fixture(&sysroot, "proc/stat", b"cpu 0 0 0 0\nbtime 1700005000\n");
+        write_fixture(
+            &sysroot,
+            "var/log/wtmp",
+            &make_wtmp_records(&[
+                (2, "reboot", 1_700_000_100),
+                (2, "reboot", 1_700_001_000),
+                (1, "shutdown", 1_700_004_900),
+                (2, "reboot", 1_700_005_000),
+            ]),
+        );
+
+        let clock2: Arc<dyn Clock> = Arc::new(MockClock::from_secs(1_700_005_050, 50));
+        let CollectOutcome::Saved {
+            report: rep2,
+            path: path2,
+        } = run_collect_with_options(&cfg, &sysfs, clock2, false, true).expect("boot 2 collect")
+        else {
+            panic!("expected Saved on boot 2");
+        };
+
+        assert_eq!(rep2.stale_kdump_ignored, vec![crash_entry.to_string()]);
+        assert_eq!(rep2.verdict.priority, VerdictPriority::P0);
+        assert_eq!(rep2.verdict.category, RebootCategory::GracefulShutdown);
+        assert!(!path2
+            .join(format!("raw/kdump/{crash_entry}-vmcore-dmesg.txt"))
+            .exists());
+        assert!(
+            !rep2.events.iter().any(|e| {
+                e.event_id.starts_with("kdump-")
+                    || e.event_id.starts_with("pstore-vmcore-dmesg")
+                    || e.event_id.starts_with("swfault-kdump")
+                    || e.details.get("source").and_then(|v| v.as_str()) == Some("kdump")
+            }),
+            "stale kdump leaked into events: {:?}",
+            rep2.events
+        );
+        assert!(
+            rep2.software_faults.is_empty(),
+            "stale kdump leaked into software_faults: {:?}",
+            rep2.software_faults
+        );
+        assert!(
+            rep2.mca_faults.is_empty(),
+            "stale kdump leaked into mca_faults: {:?}",
+            rep2.mca_faults
+        );
+        assert!(
+            rep2.verdict.conflicts.iter().any(|c| {
+                c.contains("already owned by earlier boot") && c.contains(crash_entry)
+            }),
+            "expected stale kdump note in conflicts: {:?}",
+            rep2.verdict.conflicts
+        );
+        assert!(
+            !rep2.verdict.conflicts.iter().any(|c| c.contains("P3")),
+            "stale kdump note must not contain P3: {:?}",
+            rep2.verdict.conflicts
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collect_v041_stale_kdump_rule_b_and_rule_c_temporal_causality() {
+        use crate::kdump_ownership::KDUMP_OWNERSHIP_FILENAME;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let make_wtmp = |boots: &[i32]| -> Vec<u8> {
+            let mut out = vec![0u8; 384 * boots.len()];
+            for (idx, &ts) in boots.iter().enumerate() {
+                let off = idx * 384;
+                out[off..off + 4].copy_from_slice(&2i32.to_le_bytes());
+                out[off + 8..off + 10].copy_from_slice(b"~~");
+                out[off + 44..off + 50].copy_from_slice(b"reboot");
+                out[off + 340..off + 344].copy_from_slice(&ts.to_le_bytes());
+            }
+            out
+        };
+
+        let base = temp_dir("v041-kdump-rule-bc");
+        let sysroot = base.join("sysroot");
+        let state_dir = base.join("state");
+        let run_dir = base.join("run");
+        fs::create_dir_all(&sysroot).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let prev_boot = "e041bc01-1111-2222-3333-444455556666";
+        let curr_boot = "e041bc02-1111-2222-3333-444455556666";
+        write_fixture(&sysroot, "proc/sys/kernel/hostname", b"node-sim-el7\n");
+        write_fixture(
+            &sysroot,
+            "proc/sys/kernel/random/boot_id",
+            format!("{curr_boot}\n").as_bytes(),
+        );
+        write_fixture(&sysroot, "proc/stat", b"cpu 0 0 0 0\nbtime 1700020000\n");
+        // prev_boot_start_s = 1_700_010_000, curr_boot_start_s = 1_700_020_000
+        write_fixture(
+            &sysroot,
+            "var/log/wtmp",
+            &make_wtmp(&[1_700_010_000, 1_700_020_000]),
+        );
+        fs::write(state_dir.join("last_boot_id"), format!("{prev_boot}\n")).unwrap();
+
+        // Prev boot blackbox tail ends at 1_700_019_500 -> prev_boot_end_s = 1_700_019_500
+        let ring_path = state_dir.join("blackbox.ring");
+        let mut ring = RingBuffer::open_or_create(&ring_path, 64 * 1024).unwrap();
+        let f = IngestFrameV1::new_telemetry(
+            1,
+            prev_boot,
+            9_500 * 1_000_000_000,
+            1_700_019_500 * 1_000_000_000,
+        );
+        ring.write_frame(&f).unwrap();
+        drop(ring);
+
+        let create_crash = |name: &str, mtime_s: u64| {
+            let dir = sysroot.join("var/crash").join(name);
+            fs::create_dir_all(&dir).unwrap();
+            let p = dir.join("vmcore-dmesg.txt");
+            fs::write(
+                &p,
+                b"[  500.000000] Kernel panic - not syncing: Fatal exception\n",
+            )
+            .unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(mtime_s))
+                .unwrap();
+        };
+
+        // Rule B: 1_700_009_000 + 60 < 1_700_010_000 (predates prev boot start)
+        create_crash("192.0.2.10-old-start", 1_700_009_000);
+        // Rule C: 1_700_018_000 + 600 < 1_700_019_500 (predates prev boot end by >10m)
+        create_crash("192.0.2.10-old-end", 1_700_018_000);
+
+        let cfg = HwboxConfig {
+            state_dir: state_dir.clone(),
+            run_dir,
+            providers_dirs: Vec::new(),
+            enable_turbostat: false,
+            enable_sensors: false,
+            ..HwboxConfig::default()
+        };
+        let sysfs = RealSysfs::with_root(&sysroot);
+        let clock: Arc<dyn Clock> = Arc::new(MockClock::from_secs(1_700_020_050, 50));
+
+        let CollectOutcome::Saved { report, path } =
+            run_collect_with_options(&cfg, &sysfs, clock.clone(), false, true)
+                .expect("collect rule b+c")
+        else {
+            panic!("expected Saved");
+        };
+
+        assert_eq!(
+            report.stale_kdump_ignored,
+            vec![
+                "192.0.2.10-old-end".to_string(),
+                "192.0.2.10-old-start".to_string(),
+            ]
+        );
+        assert_eq!(report.verdict.priority, VerdictPriority::P4);
+        assert_eq!(report.verdict.category, RebootCategory::SilentHardReset);
+        assert!(!path.join("raw/kdump").exists());
+        assert!(report.software_faults.is_empty());
+        assert!(report.mca_faults.is_empty());
+        assert!(!state_dir.join(KDUMP_OWNERSHIP_FILENAME).exists());
+        assert!(report
+            .verdict
+            .conflicts
+            .iter()
+            .any(|c| c.contains("predates prev boot start") && c.contains("192.0.2.10-old-start")));
+        assert!(report.verdict.conflicts.iter().any(|c| {
+            c.contains("predates prev boot end by >10m") && c.contains("192.0.2.10-old-end")
+        }));
+        assert!(!report.verdict.conflicts.iter().any(|c| c.contains("P3")));
+
+        // Add a fresh crash matching prev boot end (1_700_019_480) -> accepted on --force!
+        create_crash("192.0.2.10-fresh", 1_700_019_480);
+        let CollectOutcome::Saved {
+            report: rep_fresh,
+            path: path_fresh,
+        } = run_collect_with_options(&cfg, &sysfs, clock, true, true).expect("collect fresh")
+        else {
+            panic!("expected Saved");
+        };
+        assert_eq!(
+            rep_fresh.stale_kdump_ignored,
+            vec![
+                "192.0.2.10-old-end".to_string(),
+                "192.0.2.10-old-start".to_string(),
+            ]
+        );
+        assert!(path_fresh
+            .join("raw/kdump/192.0.2.10-fresh-vmcore-dmesg.txt")
+            .is_file());
+        assert_eq!(rep_fresh.verdict.priority, VerdictPriority::P3);
+        assert!(state_dir.join(KDUMP_OWNERSHIP_FILENAME).is_file());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collect_v041_wires_kernel_cmdline_idle_poll_and_hest_pcie_aer_alignment() {
+        use hwbox_proto::report::{HealthState, LoadWaveform};
+
+        let base = temp_dir("v041-cmdline-hest");
+        let sysroot = base.join("sysroot");
+        let state_dir = base.join("state");
+        let run_dir = base.join("run");
+        fs::create_dir_all(&sysroot).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let prev_boot = "e0415601-1111-2222-3333-444455556666";
+        let curr_boot = "e0415602-1111-2222-3333-444455556666";
+        write_fixture(&sysroot, "proc/sys/kernel/hostname", b"node-sim-el7\n");
+        write_fixture(
+            &sysroot,
+            "proc/sys/kernel/random/boot_id",
+            format!("{curr_boot}\n").as_bytes(),
+        );
+        write_fixture(
+            &sysroot,
+            "proc/cmdline",
+            b"BOOT_IMAGE=/vmlinuz root=/dev/mapper/root ro idle=poll mce=ignore_ce nmi_watchdog=0\n",
+        );
+        // HEST present + PCI device present WITHOUT aer_dev_fatal/aer_dev_correctable -> FirmwareFirst
+        write_fixture(&sysroot, "sys/firmware/acpi/tables/HEST", b"HEST");
+        write_fixture(
+            &sysroot,
+            "sys/bus/pci/devices/0000_00_01.0/vendor",
+            b"0x8086\n",
+        );
+        fs::write(state_dir.join("last_boot_id"), format!("{prev_boot}\n")).unwrap();
+
+        // Prev-boot frames with 99.5% busy (due to idle=poll) and NO pkg_power_w
+        let ring_path = state_dir.join("blackbox.ring");
+        let mut ring = RingBuffer::open_or_create(&ring_path, 64 * 1024).unwrap();
+        for idx in 0..4u64 {
+            let mut f = IngestFrameV1::new_telemetry(
+                idx + 1,
+                prev_boot,
+                (100 + idx) * 1_000_000_000,
+                (1_700_000_995 + idx as i64) * 1_000_000_000,
+            );
+            f.set_cpu_busy_bp(Some(9_950));
+            ring.write_frame(&f).unwrap();
+        }
+        drop(ring);
+
+        let cfg = HwboxConfig {
+            state_dir: state_dir.clone(),
+            run_dir,
+            providers_dirs: Vec::new(),
+            enable_turbostat: false,
+            enable_sensors: false,
+            ..HwboxConfig::default()
+        };
+        let sysfs = RealSysfs::with_root(&sysroot);
+        let clock: Arc<dyn Clock> = Arc::new(MockClock::from_secs(1_700_001_050, 30));
+
+        let CollectOutcome::Saved { report, .. } =
+            run_collect_with_options(&cfg, &sysfs, clock.clone(), false, true)
+                .expect("collect v041 cmdline+hest")
+        else {
+            panic!("expected Saved");
+        };
+
+        let cmd = report
+            .kernel_cmdline_flags
+            .as_ref()
+            .expect("kernel_cmdline_flags populated");
+        assert!(cmd.idle_poll);
+        assert!(cmd.mce_ignore_ce);
+        assert!(cmd.nmi_watchdog_disabled);
+        assert!(!cmd.nosoftlockup);
+        assert!(!cmd.noht);
+        assert_eq!(
+            cmd.flags,
+            vec![
+                "idle=poll".to_string(),
+                "mce=ignore_ce".to_string(),
+                "nmi_watchdog=0".to_string(),
+            ]
+        );
+
+        let tail = report
+            .blackbox_tail_summary
+            .as_ref()
+            .expect("blackbox_tail_summary");
+        assert_eq!(
+            tail.load_waveform,
+            Some(LoadWaveform::Normal),
+            "idle=poll with no pkg_power_w must degrade SteadyHighLoad to Normal"
+        );
+
+        let health = report.hardware_health.as_ref().expect("hardware_health");
+        assert_eq!(
+            health.pcie_aer,
+            HealthState::FirmwareFirst,
+            "HEST + 0 sysfs AER devices must report FirmwareFirst even when pcie_aer collector is Ok"
+        );
+
+        // Standard cmdline (no diagnostic flags) -> kernel_cmdline_flags omitted (None)
+        write_fixture(
+            &sysroot,
+            "proc/cmdline",
+            b"BOOT_IMAGE=/vmlinuz root=/dev/mapper/root ro quiet\n",
+        );
+        let CollectOutcome::Saved {
+            report: rep_clean, ..
+        } = run_collect_with_options(&cfg, &sysfs, clock, true, true)
+            .expect("collect clean cmdline")
+        else {
+            panic!("expected Saved");
+        };
+        assert_eq!(rep_clean.kernel_cmdline_flags, None);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn merge_software_faults_merges_partial_journald_with_full_kdump_sdc_record() {
+        // RT-02: journald flushes only the opening BUG line (cpu_id=None, task_comm=None, sdc=false)
+        // before the crash; kdump captures the full EL7 core-kernel Oops with SDC registers.
+        let partial_journal =
+            "[ 1200.100000] BUG: unable to handle kernel paging request at 000000001e033df8\n";
+        let full_kdump = "\
+[ 1200.100000] BUG: unable to handle kernel paging request at 000000001e033df8
+[ 1200.100001] IP: [<ffffffff857ef64a>] __tlb_remove_page+0xa/0xa0
+[ 1200.100002] PGD 0
+[ 1200.100003] Oops: 0000 [#1] SMP
+[ 1200.100004] Modules linked in: net_accel_drv(OE) nic_sim
+[ 1200.100005] CPU: 7 PID: 4123 Comm: sim_worker Tainted: G           OE
+[ 1200.100006] task: ffffa060c3fc3180 ti: ffffa0431e030000 task.ti: ffffa0431e030000
+[ 1200.100007] RIP: 0010:[<ffffffff857ef64a>]  [<ffffffff857ef64a>] __tlb_remove_page+0xa/0xa0
+[ 1200.100008] RSP: 0018:ffffa0431e033c60  EFLAGS: 00010246
+[ 1200.100009] CR2: 000000001e033df8
+[ 1200.100010] Call Trace:
+[ 1200.100011]  [<ffffffff857f0123>] unmap_page_range+0x420/0x9a0
+[ 1200.100012] Kernel panic - not syncing: Fatal exception
+";
+
+        let merged = merge_software_faults(&[
+            ("journal_kernel_err", partial_journal),
+            ("kdump:192.0.2.10-2026-12-06", full_kdump),
+        ]);
+        assert_eq!(
+            merged.len(),
+            1,
+            "partial journald + full kdump must merge into 1 record: {merged:?}"
+        );
+        let rec = &merged[0];
+        assert_eq!(rec.cpu_id, Some(7));
+        assert_eq!(rec.task_comm.as_deref(), Some("sim_worker"));
+        assert_eq!(rec.culprit_module, None);
+        assert_eq!(
+            rec.rip_symbol.as_deref(),
+            Some("__tlb_remove_page+0xa/0xa0")
+        );
+        assert_eq!(rec.cr2_hex.as_deref(), Some("0x000000001e033df8"));
+        assert_eq!(rec.rsp_hex.as_deref(), Some("0xffffa0431e033c60"));
+        assert!(rec.suspected_hw_corruption);
+        assert_eq!(
+            rec.hw_corruption_reason.as_deref(),
+            Some("upper_32bit_zeroed_stack_ptr")
+        );
+
+        // Distinct CR2 addresses MUST NOT falsely merge even when one record lacks cpu_id/task_comm
+        let distinct_null =
+            "[ 1200.200000] BUG: unable to handle kernel NULL pointer dereference at 0000000000000028\n";
+        let kept_separate = merge_software_faults(&[
+            ("journald", distinct_null),
+            ("kdump:192.0.2.10-2026-12-06", full_kdump),
+        ]);
+        assert_eq!(
+            kept_separate.len(),
+            2,
+            "different CR2 addresses must remain distinct records: {kept_separate:?}"
+        );
     }
 }

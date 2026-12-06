@@ -5,7 +5,7 @@
 English | [简体中文](README.zh-CN.md)
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Version: 0.4.0](https://img.shields.io/badge/Version-0.4.0-brightgreen.svg)](CHANGELOG.md)
+[![Version: 0.4.1](https://img.shields.io/badge/Version-0.4.1-brightgreen.svg)](CHANGELOG.md)
 
 `hwbox` is a single static Rust binary for Linux servers and workstations. It runs continuously with minimal overhead to record pre-crash power, thermal, clock, voltage, and throttle telemetry into a fixed-size local ring buffer (and optional remote authenticated UDP mirrors), automatically harvests multi-source firmware and kernel evidence on the next boot, classifies why a machine rebooted across a deterministic **P0–P4** hierarchy, and produces a one-command triage report or redacted support bundle.
 
@@ -116,8 +116,11 @@ While the `P0`–`P4` `Verdict` tells you *what* triggered the reset, `hwbox v0.
   - **`[3/6] HARDWARE RESET & BMC`** appends `OC Posture:` (status + signals; normal Turbo/PBO boost alone never marks `overclocked`), `Hardware Health:` (`ECC | NVMe | PCIe | PSU | ThermalMargin`), plus `MCA Faults:` and `Software Faults:` summaries when present.
   - **`[4/6] PRE-DEATH BLACKBOX`** shows `{slope_window_s}s dPkg Power` / `dCPU Busy` and `Load Waveform:`.
 
-### Key Forensic Precision Guarantees (v0.4.0)
+### Key Forensic Precision Guarantees (v0.4.1)
 
+- **Core Kernel Pointer SDC Heuristic & 2-Tier Module Attribution (`v0.4.1`)**: Parses both `RIP:` and legacy EL7 `IP:` lines across a 40-line Oops window and resolves `culprit_module` strictly from the faulting IP line or `Call Trace:` (never falling back to `Modules linked in:`; pure core-kernel crashes display `module=core_kernel`). On pure core-kernel Oops (`culprit_module == None`, canonical high-half stack `RSP >= 0xffff_8000_0000_0000`) while strictly excluding NULL-pointer dereferences (`CR2 < 0x10000`), `hwbox` detects upper-32-bit zeroing (`upper_32bit_zeroed_stack_ptr`) and single-bit pointer flips (`single_bit_flip_kernel_ptr`), flags `suspected_hw_corruption = true` (`[SUSPECTED_HW_SDC: ...]`), and replaces the `+70` software-only weight with balanced split weights (`+25 sw / +25 oc / +20 stock`) so hardware Vmin/SDC instability is never misattributed as `software_kernel (high)`.
+- **Stale `/var/crash` Kdump Anti-Reuse (`v0.4.1`)**: Combines a bounded cross-boot ownership ledger (`<state_dir>/kdump_ownership.json`, `<= 16 KiB`, 32 entries LRU, `0644`) with a temporal causality filter against `boot_continuity` (`prev_boot_start_s` / `prev_boot_end_s`). Historical `/var/crash` directories left on disk from earlier boots (or predating `prev_boot_start_s` by `> 60 s` / `prev_boot_end_s` by `> 10 min`) are excluded full-chain so they never poison subsequent unrelated reboots with false `P3` verdicts, while being audited in `report.stale_kdump_ignored` and `Stale Kdump:` (`collect --force` on the same boot keeps current-boot entries valid).
+- **Low-Latency Kernel Boot Parameters, Partial Stock Baseline & Marker-Skipping Status (`v0.4.1`)**: Safely probes `/proc/cmdline` (`<= 8 KiB`) for `idle=poll`, `mce=ignore_ce`, `nmi_watchdog=0`, `nosoftlockup`, and `noht` (surfaced in `report.kernel_cmdline_flags`, zero-subprocess `hwbox doctor`, and `triage`). When `idle=poll` is active and real `pkg_power_w` telemetry is absent, prevents pinned `~100%` CPU utilization from triggering a false `steady_high_load` waveform; when power/RAPL telemetry is absent on older kernels such as EL7 (`OcPosture.power_baseline_observed == false`), softens stock attribution weights (`-10 / +10` instead of full-stock `-30 / +25`); aligns APEI/HEST Firmware-First `pcie_aer` detection across `doctor` and `collect`; and skips trailing lifecycle marker frames when resolving `active_provider_kind`/`provider_state` in `api status` and `analyze --ring`.
 - **Fatal Hardware & Kernel Software Faults Beat Operator Recovery (`verdict.recovered_via`)**: When a host locks up due to a confirmed P1/P2 hardware fault (such as `CATERR`, fatal `MCE`, `CPER`, `EDAC UE`, thermal trip, or PSU failure) or a P3 fatal software lockup/panic (`kernel_software_fault` / `kernel_panic`) and an operator subsequently issues a BMC power-cycle/reset to bring it back online, `hwbox` assigns the verdict to the underlying root cause, records `verdict.recovered_via = "remote_bmc_reset"`, and moves the BMC reset event into `secondary_evidence_ids`. Untimestamped latched `IPMI_CHASSIS_AC_FAILED` flags are similarly demoted when timestamped P2 faults exist.
 - **Clean `SIGTERM` Watch Shutdown (Zero Spurious Fallback Frames)**: Receiving `SIGTERM`/`SIGINT` while an `exec-json` probe is mid-flight interrupts the child immediately and exits the sampling loop cleanly without falling through to a fake `native`/`fallback` telemetry frame before emitting `MARKER_SERVICE_STOP` (or `MARKER_SHUTDOWN_SIGNAL` during host shutdown).
 - **Zero False P0 from User-Session Shutdowns**: Only PID-1 (`systemd[1]:`) system shutdown events aligned within the end of the previous boot count as `graceful_shutdown`. Non-PID-1 `user@<uid>.service` (`systemd[<pid!=1>]:`) session stops and stale journal shutdown lines (`> 60 s` behind last boot activity or `> 15 s` before continued telemetry) are excluded.
@@ -143,9 +146,9 @@ For deeper internals, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs
 ## 3. Installation
 
 Pre-built release assets are published for `x86_64` Linux along with `SHA256SUMS`:
-- RPM: `hwbox-0.4.0-1.x86_64.rpm` (CentOS 7.9, Rocky Linux 8/9/10, RHEL 7–10, AlmaLinux)
-- DEB: `hwbox_0.4.0-1_amd64.deb` (Debian 12+, Ubuntu 22.04 / 24.04 / 26.04)
-- Static tarball: `hwbox-0.4.0-x86_64-unknown-linux-musl.tar.gz` (any Linux `x86_64` kernel, zero glibc dependency)
+- RPM: `hwbox-0.4.1-1.x86_64.rpm` (CentOS 7.9, Rocky Linux 8/9/10, RHEL 7–10, AlmaLinux)
+- DEB: `hwbox_0.4.1-1_amd64.deb` (Debian 12+, Ubuntu 22.04 / 24.04 / 26.04)
+- Static tarball: `hwbox-0.4.1-x86_64-unknown-linux-musl.tar.gz` (any Linux `x86_64` kernel, zero glibc dependency)
 
 Always verify checksums first:
 
@@ -157,25 +160,25 @@ sha256sum -c SHA256SUMS --ignore-missing
 
 ```bash
 # Rocky Linux 8/9/10 or RHEL 8+
-sudo dnf install ./hwbox-0.4.0-1.x86_64.rpm
+sudo dnf install ./hwbox-0.4.1-1.x86_64.rpm
 
 # CentOS 7.9
-sudo yum localinstall ./hwbox-0.4.0-1.x86_64.rpm
+sudo yum localinstall ./hwbox-0.4.1-1.x86_64.rpm
 ```
 
 ### Option B: DEB Package (Debian 12 / Ubuntu 22.04–26.04)
 
 ```bash
-sudo apt install ./hwbox_0.4.0-1_amd64.deb
+sudo apt install ./hwbox_0.4.1-1_amd64.deb
 # Or with dpkg directly (zero external runtime dependencies):
-sudo dpkg -i ./hwbox_0.4.0-1_amd64.deb
+sudo dpkg -i ./hwbox_0.4.1-1_amd64.deb
 ```
 
 ### Option C: Static musl Tarball (`install.sh` / `uninstall.sh`)
 
 ```bash
-tar -xzf hwbox-0.4.0-x86_64-unknown-linux-musl.tar.gz
-cd hwbox-0.4.0-x86_64-unknown-linux-musl
+tar -xzf hwbox-0.4.1-x86_64-unknown-linux-musl.tar.gz
+cd hwbox-0.4.1-x86_64-unknown-linux-musl
 
 # Install /usr/bin/hwbox, /etc/hwbox examples, state dirs, and systemd units
 # Add --enable to immediately enable hwbox-collect.service and start hwbox-watch.service
@@ -291,9 +294,9 @@ sudo hwbox triage [OPTIONS]
 **Behavior & Output Blocks**:
 - If the current boot has not been collected yet (and neither `--incident` nor `--refresh` is passed), `triage` automatically runs one idempotent `collect` pass. On subsequent calls during the same boot, `triage` is **zero-write read-only**.
 - Renders 6 structured blocks:
-  1. **Verdict & Conflicts**: Priority (`P0`–`P4`), category, confidence, `recovered_via`, evidence conflicts, plus `v0.4.0+` **Attribution** (`primary`, confidence, 4-way scores, `Attr Reason`, and Top 5 signed `Attr Evidence`).
+  1. **Verdict & Conflicts**: Priority (`P0`–`P4`), category, confidence, `recovered_via`, evidence conflicts, `Stale Kdump:` audit notes (`v0.4.1+`, when historical `/var/crash` entries are ignored), plus `v0.4.0+` **Attribution** (`primary`, confidence, 4-way scores, `Attr Reason`, and Top 5 signed `Attr Evidence`).
   2. **Boot Continuity**: Previous boot ID, current boot ID, previous-boot last-seen timestamp, current-boot start timestamp, estimated outage gap, plus cross-boot **History Pattern** when historical boots exist.
-  3. **Hardware Reset & BMC**: Chipset reset status (AMD FCH `S5_RESET_STATUS` / Intel PCH / watchdog), BMC SEL summary (including dual-clock flag if detected), OOB `ipmi_si` hint when `/dev/ipmi0` is absent, plus **OC Posture**, **Hardware Health**, **MCA Faults**, and **Software Faults** summaries.
+  3. **Hardware Reset & BMC**: Chipset reset status (AMD FCH `S5_RESET_STATUS` / Intel PCH / watchdog), BMC SEL summary (including dual-clock flag if detected), OOB `ipmi_si` hint when `/dev/ipmi0` is absent, `Kernel Cmdline:` diagnostic flags (`v0.4.1+`), plus **OC Posture**, **Hardware Health**, **MCA Faults**, and **Software Faults** (displaying `module=core_kernel` and `[SUSPECTED_HW_SDC: <reason>]` when triggered).
   4. **Pre-Death Blackbox (Last 10s)**: Peak/average power, CPU/DIMM/VRM temperatures, clocks, voltage, utilization, adaptive `{slope_window_s}s` power/CPU deltas, **Load Waveform**, throttle flags (`(none)` vs `(not reported by provider)`), missing metrics list, plus an optional frame-by-frame table when `--frames [N]` is given.
   5. **Prev Boot Last Words**: Condensed previous-boot kernel/journal tail with repetitive spam-line folding.
   6. **Doctor Warnings**: Zero-subprocess host readiness warnings affecting forensic coverage.
@@ -414,7 +417,7 @@ sudo hwbox doctor [--config PATH] [--json] [--state-dir DIR] [--test-providers]
 | `--config <PATH>` | Override `/etc/hwbox/hwbox.toml`. |
 | `--state-dir <DIR>` | Override `/var/lib/hwbox`. |
 
-- **Zero-subprocess default**: Without `--test-providers`, `hwbox doctor` spawns **zero** external subprocesses and safely inspects `/dev/ipmi0`, ACPI `BERT`/`data/BERT`, `pstore`, `kdump`, persistent `journald`, EDAC, PCIe AER (automatically downgrading missing kernel AER sysfs counters to `info` when APEI/HEST Firmware-First handling is active), `watchdog`, `lockdown`, `blackbox_ring`, `remote_udp` (standalone `hwbox doctor` checks `0600` permissions and `>= 16`-byte PSK length, whereas `hwbox bundle` uses a strictly metadata-only check with zero `open()`/`read()` syscalls on `psk_file`), and provider registration status.
+- **Zero-subprocess default**: Without `--test-providers`, `hwbox doctor` spawns **zero** external subprocesses and safely inspects `/dev/ipmi0`, ACPI `BERT`/`data/BERT`, `pstore`, `kdump`, persistent `journald`, EDAC, PCIe AER (automatically downgrading missing kernel AER sysfs counters to `info` when APEI/HEST Firmware-First handling is active, sharing the same helpers as `collect`), `watchdog`, `lockdown`, `kernel_cmdline` (`v0.4.1+`: flags low-latency / diagnostic-suppressing boot parameters `idle=poll`, `mce=ignore_ce`, `nmi_watchdog=0`, `nosoftlockup`, `noht` as `info`), `blackbox_ring`, `remote_udp` (standalone `hwbox doctor` checks `0600` permissions and `>= 16`-byte PSK length, whereas `hwbox bundle` uses a strictly metadata-only check with zero `open()`/`read()` syscalls on `psk_file`), and provider registration status.
 - **Latency & cadence checks (`--test-providers`)**: Warns whenever a drop-in provider consumes `>= 55%` of `timeout_ms` or leaves `< 1500 ms` of headroom (with a recommended `timeout_ms`), and emits a cadence note when probe execution takes `>= 1400 ms`.
 
 ---
@@ -451,7 +454,7 @@ Designed for monitoring agents, orchestration tools, and fleet dashboards (full 
 | Action | Required / Optional Flags | Returns |
 | :--- | :--- | :--- |
 | `version` | `--api <V>` (accepts any positive int) | Supported API versions (`{"api_versions":[1]}`). |
-| `status` | `--api 1` | `state_dir`, `incident_count`, `latest_incident_id`, `ring_exists`, `ring_valid_frames`, `last_seq`, `last_frame_age_s`, `active_provider_kind`, `provider_state`, plus optional `latest_attribution` (`v0.4.0+`, omitted when unset). |
+| `status` | `--api 1` | `state_dir`, `incident_count`, `latest_incident_id`, `ring_exists`, `ring_valid_frames`, `last_seq`, `last_frame_age_s`, `active_provider_kind`, `provider_state` (`v0.4.1+`: skips trailing marker frames when resolving provider), plus optional `latest_attribution` (`v0.4.0+`, omitted when unset). |
 | `latest` | `--api 1` | Summary/verdict of the most recent incident. |
 | `list` | `--api 1 [--limit N]` | Chronological list (newest first) of stored incident IDs. |
 | `report` | `--api 1 --incident <ID\|latest>` | Full stored `IncidentReport` JSON payload. |
@@ -755,7 +758,7 @@ sudo hwbox analyze --ring /var/lib/hwbox/receiver/node-01/blackbox.ring --tail-s
 ### SELinux & CentOS 7.9 (EL7) Notes
 
 - **SELinux**: Because `hwbox` installs under standard FHS locations (`/usr/bin/hwbox`, `/etc/hwbox`, `/var/lib/hwbox`, `/run/hwbox`) and uses only read-only sysfs/procfs/device reads, default `targeted` SELinux policy on Rocky Linux 8/9/10 works out of the box. If you place a custom drop-in binary outside `/usr/local/bin` or `/usr/bin`, ensure it has an executable label (`bin_t`, e.g. `chcon -t bin_t /path/to/probe` or `semanage fcontext` + `restorecon`).
-- **CentOS 7.9 (EL7)**: The release RPM is built with EL7-compatible `w2.xzdio` payload compression (`AutoReqProv: no`, zero `rpmlib(PayloadIsZstd)` / `rpmlib(LargeFiles)` requirements) and ships a statically linked musl binary requiring no modern `glibc`. Note that kernels older than Linux `5.10` may expose `/sys/firmware/acpi/tables/BERT` without `/sys/firmware/acpi/tables/data/BERT`; `hwbox` flags this cleanly as `bert_data_unavailable_old_kernel` without ever touching `/dev/mem`.
+- **CentOS 7.9 (EL7)**: The release RPM is built with EL7-compatible `w2.xzdio` payload compression (`AutoReqProv: no`, zero `rpmlib(PayloadIsZstd)` / `rpmlib(LargeFiles)` requirements) and ships a statically linked musl binary requiring no modern `glibc`. Note that kernels older than Linux `5.10` may expose `/sys/firmware/acpi/tables/BERT` without `/sys/firmware/acpi/tables/data/BERT`; `hwbox` flags this cleanly as `bert_data_unavailable_old_kernel` without ever touching `/dev/mem`. In `v0.4.1+`, EL7 `3.10` `IP:`/`RIP:` Oops traces are parsed natively, and hosts lacking RAPL sysfs power telemetry automatically record `OcPosture.power_baseline_observed = false` (`partial_baseline_no_power_telemetry`) with reduced partial-stock attribution weights.
 
 ---
 

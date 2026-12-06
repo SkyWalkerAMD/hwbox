@@ -7,7 +7,10 @@ use hwbox_os::chipset_reset::{detect_lockdown_mode, is_lockdown_enforced};
 use hwbox_os::fs_atomic::verify_trusted_executable;
 use hwbox_os::pstore_kdump::{probe_kdump_dir, probe_rasdaemon_status, probe_watchdog_bootstatus};
 use hwbox_os::sysfs::RealSysfs;
-use hwbox_os::{Clock, SysfsAccess, SystemClock};
+use hwbox_os::{
+    count_sysfs_pcie_aer_devices, has_acpi_hest, probe_kernel_cmdline, Clock, SysfsAccess,
+    SystemClock,
+};
 use hwbox_proto::ingest::{
     IngestFrameV1, THROTTLE_FAN_FAULT, THROTTLE_POWER_LIMIT, THROTTLE_PROCHOT,
     THROTTLE_PSU_REDUNDANCY_LOST, THROTTLE_THERMAL, THROTTLE_VRM_ALERT,
@@ -407,17 +410,7 @@ fn run_doctor_internal(
     }
 
     // 7. PCIe AER
-    let aer_count = sysfs
-        .list_dir("sys/bus/pci/devices")
-        .map(|devs| {
-            devs.into_iter()
-                .filter(|bdf| {
-                    sysfs.exists(&format!("sys/bus/pci/devices/{bdf}/aer_dev_fatal"))
-                        || sysfs.exists(&format!("sys/bus/pci/devices/{bdf}/aer_dev_correctable"))
-                })
-                .count()
-        })
-        .unwrap_or(0);
+    let aer_count = count_sysfs_pcie_aer_devices(sysfs);
     if aer_count > 0 {
         checks.push(DoctorCheck {
             name: "pcie_aer".to_string(),
@@ -427,7 +420,7 @@ fn run_doctor_internal(
             ),
             hint: None,
         });
-    } else if sysfs.exists("sys/firmware/acpi/tables/HEST") {
+    } else if has_acpi_hest(sysfs) {
         checks.push(DoctorCheck {
             name: "pcie_aer".to_string(),
             status: "info".to_string(),
@@ -494,7 +487,54 @@ fn run_doctor_internal(
         });
     }
 
-    // 10. Blackbox state_dir & ring
+    // 10. Kernel boot parameters (/proc/cmdline, strictly zero-subprocess)
+    let cmdline = probe_kernel_cmdline(sysfs);
+    if cmdline.has_diagnostic_flags() {
+        let mut impacts = Vec::new();
+        if cmdline.mce_ignore_ce {
+            impacts.push("mce=ignore_ce suppresses correctable MCE warnings");
+        }
+        if cmdline.idle_poll {
+            impacts.push("idle=poll pins Busy% near 100%");
+        }
+        if cmdline.nmi_watchdog_disabled {
+            impacts.push("nmi_watchdog=0 disables hard-lockup NMI detector");
+        }
+        if cmdline.nosoftlockup {
+            impacts.push("nosoftlockup disables soft-lockup detector");
+        }
+        if cmdline.noht {
+            impacts.push("noht disables SMT/hyper-threading");
+        }
+        let flags_str = if cmdline.flags.is_empty() {
+            "diagnostic flags set".to_string()
+        } else {
+            cmdline.flags.join(" ")
+        };
+        let detail = if impacts.is_empty() {
+            format!("diagnostic kernel boot parameters active: {flags_str}")
+        } else {
+            format!(
+                "diagnostic kernel boot parameters active ({flags_str}): {}",
+                impacts.join("; ")
+            )
+        };
+        checks.push(DoctorCheck {
+            name: "kernel_cmdline".to_string(),
+            status: "info".to_string(),
+            detail,
+            hint: None,
+        });
+    } else {
+        checks.push(DoctorCheck {
+            name: "kernel_cmdline".to_string(),
+            status: "ok".to_string(),
+            detail: "standard kernel boot parameters (no diagnostic-suppressing flags)".to_string(),
+            hint: None,
+        });
+    }
+
+    // 11. Blackbox state_dir & ring
     let ring_path = cfg.state_dir.join("blackbox.ring");
     if ring_path.is_file() {
         checks.push(DoctorCheck {
@@ -512,15 +552,15 @@ fn run_doctor_internal(
         });
     }
 
-    // 11. Remote UDP blackbox mirroring configuration (`[remote_udp]`)
+    // 12. Remote UDP blackbox mirroring configuration (`[remote_udp]`)
     checks.push(check_remote_udp_config(cfg, read_psk_contents));
 
-    // 12. Telemetry provider discovery chain (read-only: never touch live watch ingest socket)
+    // 13. Telemetry provider discovery chain (read-only: never touch live watch ingest socket)
     let tm_clock = Arc::new(SystemClock);
     let tm = TelemetryManager::new_readonly(cfg, tm_clock);
     let providers = tm.discover_status();
 
-    // 12. Optional live drop-in provider verification (`--test-providers` only)
+    // 14. Optional live drop-in provider verification (`--test-providers` only)
     let provider_tests = if test_providers {
         Some(run_provider_tests(&cfg.providers_dirs, clock))
     } else {
@@ -1747,6 +1787,103 @@ mod tests {
         assert_eq!(aer_yes.status, "info");
         assert!(aer_yes.detail.contains("APEI/HEST firmware-first"));
         assert!(aer_yes.hint.is_none());
+
+        // With sysfs PCIe AER counters -> ok (overrides HEST firmware-first fallback)
+        let pci_dev = sysroot.join("sys/bus/pci/devices/0000_00_01.0");
+        fs::create_dir_all(&pci_dev).expect("mkdir pci dev");
+        fs::write(pci_dev.join("aer_dev_fatal"), "TOTAL_ERR_FATAL 0\n").expect("write aer");
+        let r_ok = run_doctor(&cfg, &sysfs_hest);
+        let aer_ok = r_ok
+            .checks
+            .iter()
+            .find(|c| c.name == "pcie_aer")
+            .expect("pcie_aer ok check");
+        assert_eq!(aer_ok.status, "ok");
+        assert!(aer_ok.detail.contains("1 PCIe device(s)"));
+        assert!(aer_ok.hint.is_none());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn doctor_kernel_cmdline_check_reports_ok_and_diagnostic_info_impacts() {
+        let base = temp_dir("cmdline-check");
+        let sysroot = base.join("sysroot");
+        fs::create_dir_all(sysroot.join("proc")).expect("mkdir proc");
+        let cfg = HwboxConfig {
+            state_dir: base.join("state"),
+            providers_dirs: Vec::new(),
+            enable_turbostat: false,
+            enable_sensors: false,
+            ..HwboxConfig::default()
+        };
+        let sysfs = RealSysfs::with_root(&sysroot);
+
+        // 1. Missing /proc/cmdline -> ok
+        let r_missing = run_doctor(&cfg, &sysfs);
+        let c_missing = r_missing
+            .checks
+            .iter()
+            .find(|c| c.name == "kernel_cmdline")
+            .expect("kernel_cmdline missing check");
+        assert_eq!(c_missing.status, "ok");
+        assert_eq!(
+            c_missing.detail,
+            "standard kernel boot parameters (no diagnostic-suppressing flags)"
+        );
+        assert!(c_missing.hint.is_none());
+
+        // 2. Standard /proc/cmdline -> ok
+        fs::write(
+            sysroot.join("proc/cmdline"),
+            "BOOT_IMAGE=/vmlinuz-sim root=/dev/mapper/root ro crashkernel=auto quiet\n",
+        )
+        .expect("write standard cmdline");
+        let r_std = run_doctor(&cfg, &sysfs);
+        let c_std = r_std
+            .checks
+            .iter()
+            .find(|c| c.name == "kernel_cmdline")
+            .expect("kernel_cmdline std check");
+        assert_eq!(c_std.status, "ok");
+        assert_eq!(
+            c_std.detail,
+            "standard kernel boot parameters (no diagnostic-suppressing flags)"
+        );
+        assert!(c_std.hint.is_none());
+
+        // 3. Diagnostic-suppressing flags present -> info with concrete impacts
+        fs::write(
+            sysroot.join("proc/cmdline"),
+            "root=/dev/sda1 idle=poll mce=ignore_ce nmi_watchdog=0 nosoftlockup noht\n",
+        )
+        .expect("write diagnostic cmdline");
+        let r_diag = run_doctor(&cfg, &sysfs);
+        let c_diag = r_diag
+            .checks
+            .iter()
+            .find(|c| c.name == "kernel_cmdline")
+            .expect("kernel_cmdline diag check");
+        assert_eq!(c_diag.status, "info");
+        assert!(c_diag.hint.is_none());
+        for expected in [
+            "idle=poll",
+            "mce=ignore_ce",
+            "nmi_watchdog=0",
+            "nosoftlockup",
+            "noht",
+            "mce=ignore_ce suppresses correctable MCE warnings",
+            "idle=poll pins Busy% near 100%",
+            "nmi_watchdog=0 disables hard-lockup NMI detector",
+            "nosoftlockup disables soft-lockup detector",
+            "noht disables SMT/hyper-threading",
+        ] {
+            assert!(
+                c_diag.detail.contains(expected),
+                "kernel_cmdline detail missing '{expected}': {}",
+                c_diag.detail
+            );
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

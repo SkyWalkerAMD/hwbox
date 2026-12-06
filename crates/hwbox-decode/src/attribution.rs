@@ -278,6 +278,8 @@ pub fn assess_attribution(input: &AttributionInput<'_>) -> AttributionAssessment
         .oc_posture
         .map(|p| p.status)
         .unwrap_or(OcPostureStatus::Unknown);
+    let is_partial_stock = oc_status == OcPostureStatus::Stock
+        && input.oc_posture.and_then(|p| p.power_baseline_observed) == Some(false);
     let is_oc_posture_active = matches!(
         oc_status,
         OcPostureStatus::Overclocked
@@ -305,10 +307,15 @@ pub fn assess_attribution(input: &AttributionInput<'_>) -> AttributionAssessment
                 | RebootCategory::SyncFlood
         );
 
-    let has_fatal_sw_fault = input
+    let fatal_sw_records: Vec<&SoftwareFaultRecord> = input
         .software_faults
         .iter()
-        .any(|r| r.kind.is_fatal_software_fault())
+        .filter(|r| r.kind.is_fatal_software_fault())
+        .collect();
+    let all_fatal_sw_are_sdc =
+        !fatal_sw_records.is_empty() && fatal_sw_records.iter().all(|r| r.suspected_hw_corruption);
+
+    let has_fatal_sw_fault = !fatal_sw_records.is_empty()
         || any_sw_fatal_event
         || matches!(
             input.verdict.category,
@@ -368,6 +375,7 @@ pub fn assess_attribution(input: &AttributionInput<'_>) -> AttributionAssessment
     let has_hw_anomaly_or_silent_reset = has_fatal_hw_fault
         || has_core_domain_signature
         || is_silent_hard_reset
+        || all_fatal_sw_are_sdc
         || input.verdict.category == RebootCategory::RuntimeHardwareFault
         || !input.mca_faults.is_empty();
 
@@ -398,14 +406,25 @@ pub fn assess_attribution(input: &AttributionInput<'_>) -> AttributionAssessment
     // 1. software_kernel
     // -------------------------------------------------------------------------
     if has_fatal_sw_fault && !has_fatal_hw_fault {
-        push_evidence(
-            &mut evidence,
-            &mut sw_score,
-            "software_kernel",
-            70,
-            "sw_fatal_without_hw",
-            "Fatal kernel/driver software fault observed with no P1/P2 hardware fault",
-        );
+        if all_fatal_sw_are_sdc {
+            push_evidence(
+                &mut evidence,
+                &mut sw_score,
+                "software_kernel",
+                25,
+                "sw_oops_with_suspected_sdc",
+                "Core-kernel Oops exhibits suspected hardware pointer corruption (SDC); downgrading pure-software weight",
+            );
+        } else {
+            push_evidence(
+                &mut evidence,
+                &mut sw_score,
+                "software_kernel",
+                70,
+                "sw_fatal_without_hw",
+                "Fatal kernel/driver software fault observed with no P1/P2 hardware fault",
+            );
+        }
     }
     if has_oom_killer && !has_fatal_hw_fault {
         push_evidence(
@@ -445,6 +464,16 @@ pub fn assess_attribution(input: &AttributionInput<'_>) -> AttributionAssessment
     // -------------------------------------------------------------------------
     // 2. hardware_oc_suspected
     // -------------------------------------------------------------------------
+    if has_fatal_sw_fault && !has_fatal_hw_fault && all_fatal_sw_are_sdc {
+        push_evidence(
+            &mut evidence,
+            &mut oc_score,
+            "hardware_oc_suspected",
+            25,
+            "oc_suspected_sdc_pointer_corruption",
+            "Core-kernel Oops pointer corruption (SDC) is consistent with CPU/memory Vmin or OC instability",
+        );
+    }
     if is_oc_posture_active {
         push_evidence(
             &mut evidence,
@@ -513,19 +542,40 @@ pub fn assess_attribution(input: &AttributionInput<'_>) -> AttributionAssessment
         );
     }
     if oc_status == OcPostureStatus::Stock {
-        push_evidence(
-            &mut evidence,
-            &mut oc_score,
-            "hardware_oc_suspected",
-            -30,
-            "oc_contradicted_by_stock_posture",
-            "Verified stock power/memory posture contradicts overclocking instability hypothesis",
-        );
+        if is_partial_stock {
+            push_evidence(
+                &mut evidence,
+                &mut oc_score,
+                "hardware_oc_suspected",
+                -10,
+                "oc_contradicted_by_partial_stock_posture",
+                "Partial stock posture (no power/RAPL telemetry baseline) mildly reduces OC hypothesis",
+            );
+        } else {
+            push_evidence(
+                &mut evidence,
+                &mut oc_score,
+                "hardware_oc_suspected",
+                -30,
+                "oc_contradicted_by_stock_posture",
+                "Verified stock power/memory posture contradicts overclocking instability hypothesis",
+            );
+        }
     }
 
     // -------------------------------------------------------------------------
     // 3. hardware_stock_defect
     // -------------------------------------------------------------------------
+    if has_fatal_sw_fault && !has_fatal_hw_fault && all_fatal_sw_are_sdc {
+        push_evidence(
+            &mut evidence,
+            &mut stock_score,
+            "hardware_stock_defect",
+            20,
+            "stock_suspected_sdc_pointer_corruption",
+            "Core-kernel Oops pointer corruption (SDC) may indicate CPU/memory silicon defect",
+        );
+    }
     if has_peripheral_or_thermal_defect {
         push_evidence(
             &mut evidence,
@@ -537,14 +587,25 @@ pub fn assess_attribution(input: &AttributionInput<'_>) -> AttributionAssessment
         );
     }
     if has_hw_anomaly_or_silent_reset && oc_status == OcPostureStatus::Stock {
-        push_evidence(
-            &mut evidence,
-            &mut stock_score,
-            "hardware_stock_defect",
-            25,
-            "stock_hw_fault_at_stock",
-            "Hardware fault or silent reset occurred under stock operating posture",
-        );
+        if is_partial_stock {
+            push_evidence(
+                &mut evidence,
+                &mut stock_score,
+                "hardware_stock_defect",
+                10,
+                "stock_hw_fault_at_partial_stock",
+                "Hardware fault or silent reset occurred under partial stock posture (no power telemetry)",
+            );
+        } else {
+            push_evidence(
+                &mut evidence,
+                &mut stock_score,
+                "hardware_stock_defect",
+                25,
+                "stock_hw_fault_at_stock",
+                "Hardware fault or silent reset occurred under stock operating posture",
+            );
+        }
     }
     if let Some(target) = input
         .history_pattern
@@ -787,6 +848,7 @@ mod tests {
             base_freq_mhz: None,
             peak_observed_freq_mhz: None,
             provider_meta: None,
+            power_baseline_observed: None,
         }
     }
 
@@ -803,6 +865,10 @@ mod tests {
             task_comm: Some("kworker/4:1".to_string()),
             source: "journal_prev".to_string(),
             raw_excerpt: "Watchdog detected hard LOCKUP on cpu 4".to_string(),
+            suspected_hw_corruption: false,
+            hw_corruption_reason: None,
+            cr2_hex: None,
+            rsp_hex: None,
         }];
 
         let attr = assess_attribution(&AttributionInput {
@@ -1048,6 +1114,10 @@ mod tests {
             task_comm: None,
             source: "journal".to_string(),
             raw_excerpt: "BUG: soft lockup".to_string(),
+            suspected_hw_corruption: false,
+            hw_corruption_reason: None,
+            cr2_hex: None,
+            rsp_hex: None,
         }];
         let attr_sup = assess_attribution(&AttributionInput {
             verdict: &verdict_p2,
@@ -1104,6 +1174,10 @@ mod tests {
                 task_comm: None,
                 source: "journal".to_string(),
                 raw_excerpt: "BUG: soft lockup".to_string(),
+                suspected_hw_corruption: false,
+                hw_corruption_reason: None,
+                cr2_hex: None,
+                rsp_hex: None,
             },
             SoftwareFaultRecord {
                 kind: SoftwareFaultKind::OomKiller,
@@ -1113,6 +1187,10 @@ mod tests {
                 task_comm: Some("worker".to_string()),
                 source: "journal".to_string(),
                 raw_excerpt: "Out of memory: Killed process".to_string(),
+                suspected_hw_corruption: false,
+                hw_corruption_reason: None,
+                cr2_hex: None,
+                rsp_hex: None,
             },
         ];
         let hist = HistoryPattern {
@@ -1133,5 +1211,183 @@ mod tests {
         assert_eq!(attr.primary, AttributionClass::SoftwareKernel);
         assert_eq!(attr.confidence, Confidence::High);
         assert_eq!(attr.scores.software_kernel, 110); // 70 + 20 + 20
+    }
+
+    #[test]
+    fn v041_sdc_oops_on_partial_stock_is_indeterminate_instead_of_high_software_kernel() {
+        let verdict = make_verdict(VerdictPriority::P3, RebootCategory::KernelPanic);
+        let sw = vec![SoftwareFaultRecord {
+            kind: SoftwareFaultKind::KernelOopsBug,
+            culprit_module: None,
+            rip_symbol: Some("__tlb_remove_page+0xa/0xa0".to_string()),
+            cpu_id: Some(12),
+            task_comm: Some("worker_sim".to_string()),
+            source: "kdump_vmcore".to_string(),
+            raw_excerpt: "BUG: unable to handle kernel paging request at 00000000731b7e60"
+                .to_string(),
+            suspected_hw_corruption: true,
+            hw_corruption_reason: Some("upper_32bit_zeroed_stack_ptr".to_string()),
+            cr2_hex: Some("0x00000000731b7e60".to_string()),
+            rsp_hex: Some("0xffff8810731b7e60".to_string()),
+        }];
+        let mut partial_stock = oc_posture(OcPostureStatus::Stock);
+        partial_stock.spec_tdp_w = None;
+        partial_stock.power_baseline_observed = Some(false);
+        partial_stock
+            .signals
+            .push("partial_baseline_no_power_telemetry".to_string());
+
+        let tail = BlackboxTailSummary {
+            load_waveform: Some(LoadWaveform::Normal),
+            ..BlackboxTailSummary::default()
+        };
+
+        let attr = assess_attribution(&AttributionInput {
+            verdict: &verdict,
+            events: &[],
+            software_faults: &sw,
+            mca_faults: &[],
+            oc_posture: Some(&partial_stock),
+            hardware_health: Some(&clean_health()),
+            blackbox_tail: Some(&tail),
+            history_pattern: None,
+        });
+
+        assert_eq!(attr.primary, AttributionClass::Indeterminate);
+        assert_eq!(attr.confidence, Confidence::Low);
+        assert_eq!(attr.scores.software_kernel, 25);
+        assert_eq!(attr.scores.hardware_oc_suspected, 15); // +25 sdc - 10 partial stock
+        assert_eq!(attr.scores.hardware_stock_defect, 30); // +20 sdc + 10 partial stock
+        assert_eq!(attr.scores.external_ops, 0); // -60 clamped to 0
+        assert!(attr
+            .evidence
+            .iter()
+            .any(|e| e.code == "sw_oops_with_suspected_sdc" && e.delta == 25));
+        assert!(attr
+            .evidence
+            .iter()
+            .any(|e| e.code == "oc_suspected_sdc_pointer_corruption" && e.delta == 25));
+        assert!(attr
+            .evidence
+            .iter()
+            .any(|e| e.code == "stock_suspected_sdc_pointer_corruption" && e.delta == 20));
+        assert!(attr
+            .evidence
+            .iter()
+            .any(|e| e.code == "oc_contradicted_by_partial_stock_posture" && e.delta == -10));
+        assert!(attr
+            .evidence
+            .iter()
+            .any(|e| e.code == "stock_hw_fault_at_partial_stock" && e.delta == 10));
+        assert!(attr
+            .evidence
+            .iter()
+            .any(|e| e.code == "ops_contradicted_by_fault" && e.delta == -60));
+        assert!(!attr
+            .evidence
+            .iter()
+            .any(|e| e.code == "sw_fatal_without_hw"));
+    }
+
+    #[test]
+    fn v041_sdc_oops_combines_with_oc_posture_and_full_stock_and_rejects_mixed_non_sdc() {
+        let verdict = make_verdict(VerdictPriority::P3, RebootCategory::KernelPanic);
+        let sdc_oops = SoftwareFaultRecord {
+            kind: SoftwareFaultKind::KernelOopsBug,
+            culprit_module: None,
+            rip_symbol: Some("__tlb_remove_page+0xa/0xa0".to_string()),
+            cpu_id: Some(12),
+            task_comm: Some("worker_sim".to_string()),
+            source: "kdump_vmcore".to_string(),
+            raw_excerpt: "BUG: unable to handle kernel paging request at ffef8810731b7e60"
+                .to_string(),
+            suspected_hw_corruption: true,
+            hw_corruption_reason: Some("single_bit_flip_kernel_ptr".to_string()),
+            cr2_hex: Some("0xffef8810731b7e60".to_string()),
+            rsp_hex: Some("0xffff8810731b7e60".to_string()),
+        };
+
+        // 1. SDC Oops + active UndervoltedOrCo + TransientLoadDrop + clean peripherals -> HardwareOcSuspected (High)
+        let tail_drop = BlackboxTailSummary {
+            load_waveform: Some(LoadWaveform::TransientLoadDrop),
+            ..BlackboxTailSummary::default()
+        };
+        let attr_oc = assess_attribution(&AttributionInput {
+            verdict: &verdict,
+            events: &[],
+            software_faults: std::slice::from_ref(&sdc_oops),
+            mca_faults: &[],
+            oc_posture: Some(&oc_posture(OcPostureStatus::UndervoltedOrCo)),
+            hardware_health: Some(&clean_health()),
+            blackbox_tail: Some(&tail_drop),
+            history_pattern: None,
+        });
+        assert_eq!(attr_oc.primary, AttributionClass::HardwareOcSuspected);
+        assert_eq!(attr_oc.confidence, Confidence::High);
+        assert_eq!(attr_oc.scores.hardware_oc_suspected, 100); // 25 sdc + 35 posture + 25 wave + 15 clean
+        assert_eq!(attr_oc.scores.software_kernel, 25);
+        assert_eq!(attr_oc.scores.hardware_stock_defect, 20);
+
+        // 2. SDC Oops + Full Stock (power_baseline_observed == Some(true)) + LowLoad -> HardwareStockDefect (Medium)
+        let mut full_stock = oc_posture(OcPostureStatus::Stock);
+        full_stock.power_baseline_observed = Some(true);
+        let tail_low = BlackboxTailSummary {
+            load_waveform: Some(LoadWaveform::LowLoad),
+            ..BlackboxTailSummary::default()
+        };
+        let attr_stock = assess_attribution(&AttributionInput {
+            verdict: &verdict,
+            events: &[],
+            software_faults: std::slice::from_ref(&sdc_oops),
+            mca_faults: &[],
+            oc_posture: Some(&full_stock),
+            hardware_health: Some(&clean_health()),
+            blackbox_tail: Some(&tail_low),
+            history_pattern: None,
+        });
+        assert_eq!(attr_stock.primary, AttributionClass::HardwareStockDefect);
+        assert_eq!(attr_stock.confidence, Confidence::Medium);
+        assert_eq!(attr_stock.scores.hardware_stock_defect, 65); // 20 sdc + 25 full stock + 20 low load
+        assert_eq!(attr_stock.scores.hardware_oc_suspected, 0); // 25 - 30 clamped to 0
+        assert!(attr_stock
+            .evidence
+            .iter()
+            .any(|e| e.code == "oc_contradicted_by_stock_posture" && e.delta == -30));
+        assert!(attr_stock
+            .evidence
+            .iter()
+            .any(|e| e.code == "stock_hw_fault_at_stock" && e.delta == 25));
+
+        // 3. Mixed fatal software faults (1 SDC + 1 non-SDC fatal driver lockup) -> keeps +70 SoftwareKernel!
+        let driver_lockup = SoftwareFaultRecord {
+            kind: SoftwareFaultKind::HardLockup,
+            culprit_module: Some("net_accel_drv".to_string()),
+            rip_symbol: Some("net_accel_poll+0x10/0x40".to_string()),
+            cpu_id: Some(3),
+            task_comm: Some("kworker/3:0".to_string()),
+            source: "journal".to_string(),
+            raw_excerpt: "Watchdog detected hard LOCKUP on cpu 3".to_string(),
+            suspected_hw_corruption: false,
+            hw_corruption_reason: None,
+            cr2_hex: None,
+            rsp_hex: None,
+        };
+        let attr_mixed = assess_attribution(&AttributionInput {
+            verdict: &verdict,
+            events: &[],
+            software_faults: &[sdc_oops, driver_lockup],
+            mca_faults: &[],
+            oc_posture: Some(&full_stock),
+            hardware_health: Some(&clean_health()),
+            blackbox_tail: None,
+            history_pattern: None,
+        });
+        assert_eq!(attr_mixed.primary, AttributionClass::SoftwareKernel);
+        assert_eq!(attr_mixed.confidence, Confidence::High);
+        assert_eq!(attr_mixed.scores.software_kernel, 70);
+        assert!(attr_mixed
+            .evidence
+            .iter()
+            .any(|e| e.code == "sw_fatal_without_hw" && e.delta == 70));
     }
 }

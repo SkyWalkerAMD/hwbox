@@ -178,6 +178,14 @@ pub struct SoftwareFaultRecord {
     pub task_comm: Option<String>,
     pub source: String,
     pub raw_excerpt: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub suspected_hw_corruption: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hw_corruption_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cr2_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rsp_hex: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -306,6 +314,8 @@ pub struct OcPosture {
     pub peak_observed_freq_mhz: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_meta: Option<ProviderOcMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_baseline_observed: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -405,6 +415,34 @@ pub struct AttributionAssessment {
     #[serde(default)]
     pub evidence: Vec<AttributionEvidence>,
     pub summary: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KernelCmdlineFlags {
+    #[serde(default)]
+    pub idle_poll: bool,
+    #[serde(default)]
+    pub mce_ignore_ce: bool,
+    #[serde(default)]
+    pub nmi_watchdog_disabled: bool,
+    #[serde(default)]
+    pub nosoftlockup: bool,
+    #[serde(default)]
+    pub noht: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flags: Vec<String>,
+}
+
+impl KernelCmdlineFlags {
+    /// Returns `true` when any diagnostic-affecting kernel boot parameter was detected.
+    pub fn has_diagnostic_flags(&self) -> bool {
+        self.idle_poll
+            || self.mce_ignore_ce
+            || self.nmi_watchdog_disabled
+            || self.nosoftlockup
+            || self.noht
+            || !self.flags.is_empty()
+    }
 }
 
 fn is_false(b: &bool) -> bool {
@@ -599,4 +637,8 @@ pub struct IncidentReport {
     pub hardware_health: Option<HardwareHealthSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_pattern: Option<HistoryPattern>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_cmdline_flags: Option<KernelCmdlineFlags>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stale_kdump_ignored: Vec<String>,
 }

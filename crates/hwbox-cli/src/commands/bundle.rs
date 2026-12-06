@@ -1024,6 +1024,8 @@ mod tests {
             oc_posture: None,
             hardware_health: None,
             history_pattern: None,
+            kernel_cmdline_flags: None,
+            stale_kdump_ignored: Vec::new(),
         };
 
         // Include raw text with invalid UTF-8 byte (0xFF), compressed .enc.z, and binary serial artifacts
@@ -1404,6 +1406,10 @@ mod tests {
                 task_comm: Some("worker".to_string()),
                 source: "prev_boot_journal".to_string(),
                 raw_excerpt: "node-sim-09 kernel: Out of memory SN-SIM-4455".to_string(),
+                suspected_hw_corruption: false,
+                hw_corruption_reason: None,
+                cr2_hex: None,
+                rsp_hex: None,
             }],
             mca_faults: vec![McaFaultRecord {
                 vendor: "intel".to_string(),
@@ -1439,6 +1445,7 @@ mod tests {
                     observed_wall_s: Some(1_796_472_000),
                     ..ProviderOcMetadata::default()
                 }),
+                power_baseline_observed: Some(true),
             }),
             hardware_health: Some(HardwareHealthSummary {
                 ecc: HealthState::Errors,
@@ -1458,6 +1465,8 @@ mod tests {
                 recurring_software_module: None,
                 summary: "2 prior low-load DIMM_A1 faults on node-sim-09 SN-SIM-4455".to_string(),
             }),
+            kernel_cmdline_flags: None,
+            stale_kdump_ignored: Vec::new(),
         };
         store.save_incident(&report, &[]).expect("save v040 report");
 
@@ -1554,6 +1563,262 @@ mod tests {
             }
         }
         assert!(saw_summary && saw_report && saw_api);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundle_renders_and_redacts_v041_fields_with_zero_psk_read() {
+        use crate::blackbox::ring::RingBuffer;
+        use hwbox_proto::ingest::{
+            IngestFrameV1, FRAME_SIZE, MARKER_SERVICE_STOP, PROVIDER_NATIVE, PROVIDER_STATE_OK,
+        };
+        use hwbox_proto::report::{KernelCmdlineFlags, SoftwareFaultKind, SoftwareFaultRecord};
+
+        let dir = temp_dir("v041-redact");
+        let sysroot = dir.join("sysroot");
+        let state_dir = dir.join("state");
+        fs::create_dir_all(sysroot.join("proc")).expect("mkdir proc");
+        fs::write(
+            sysroot.join("proc/cmdline"),
+            "BOOT_IMAGE=/vmlinuz-sim root=/dev/sda1 idle=poll mce=ignore_ce nmi_watchdog=0\n",
+        )
+        .expect("write cmdline");
+
+        let store = IncidentStore::new(state_dir.clone(), 10);
+        let inc_id = store.allocate_incident_id(1_796_544_000, "ee55ff66");
+
+        // Write a ring with telemetry + trailing marker to verify api_status.json skips marker
+        let ring_path = state_dir.join("blackbox.ring");
+        {
+            let mut ring = RingBuffer::open_or_create(&ring_path, 4 * FRAME_SIZE).expect("ring");
+            let mut tel = IngestFrameV1::new_telemetry(
+                1,
+                "ee55ff66",
+                1_000_000_000,
+                1_796_543_990i64 * 1_000_000_000,
+            );
+            tel.provider_kind = PROVIDER_NATIVE;
+            tel.provider_state = PROVIDER_STATE_OK;
+            ring.write_frame(&tel).expect("write tel");
+            let marker = IngestFrameV1::new_marker(
+                2,
+                "ee55ff66",
+                2_000_000_000,
+                1_796_543_995i64 * 1_000_000_000,
+                MARKER_SERVICE_STOP,
+                "stop",
+            );
+            ring.write_frame(&marker).expect("write marker");
+        }
+
+        let mut ev = FaultEvent::new(
+            "ev-1",
+            Subsystem::KernelCrash,
+            Severity::Fatal,
+            "KERNEL_SOFTWARE_FAULT",
+            "Oops on node-sim-el7.corp.example SN-EL7-9001",
+        );
+        ev.details = json!({ "serial": "SN-EL7-9001" });
+
+        let report = IncidentReport {
+            schema_version: REPORT_SCHEMA_VERSION,
+            incident_id: inc_id.clone(),
+            kind: IncidentKind::BootCollect,
+            created_at_s: 1_796_544_000,
+            boot_id: "ee55ff66".to_string(),
+            prev_boot_id: Some("cc33dd44".to_string()),
+            host: HostSummary {
+                hostname: "node-sim-el7.corp.example".to_string(),
+                kernel: "3.10.0-sim.el7.x86_64".to_string(),
+                arch: "x86_64".to_string(),
+                lockdown: "none".to_string(),
+                secure_boot: Some(false),
+            },
+            verdict: Verdict {
+                priority: VerdictPriority::P3,
+                category: RebootCategory::KernelSoftwareFault,
+                confidence: Confidence::Medium,
+                summary: "Core kernel Oops on node-sim-el7 (SN-EL7-9001)".to_string(),
+                primary_evidence_ids: vec!["ev-1".to_string()],
+                secondary_evidence_ids: Vec::new(),
+                conflicts: vec![
+                    "stale kdump entry ignored (already owned by earlier boot): node-sim-el7-2026-12-01-SN-EL7-9001"
+                        .to_string(),
+                ],
+                recovered_via: None,
+            },
+            bmc_clock: BmcClockInfo::default(),
+            silent_reset_summary: None,
+            blackbox_tail_summary: None,
+            same_boot_force: false,
+            boot_continuity: None,
+            raw_snapshots: Vec::new(),
+            baseline_snapshot: None,
+            correlations: Vec::new(),
+            timeline: Vec::new(),
+            events: vec![ev],
+            collectors_status: Vec::new(),
+            attribution: None,
+            software_faults: vec![SoftwareFaultRecord {
+                kind: SoftwareFaultKind::KernelOopsBug,
+                culprit_module: None,
+                rip_symbol: Some("__tlb_remove_page+0xa/0xa0".to_string()),
+                cpu_id: Some(8),
+                task_comm: Some("worker".to_string()),
+                source: "kdump".to_string(),
+                raw_excerpt:
+                    "node-sim-el7.corp.example kernel: BUG at 000000005166fd48 SN-EL7-9001"
+                        .to_string(),
+                suspected_hw_corruption: true,
+                hw_corruption_reason: Some(
+                    "upper_32bit_zeroed_stack_ptr_node-sim-el7_SN-EL7-9001".to_string(),
+                ),
+                cr2_hex: Some("0x000000005166fd48".to_string()),
+                rsp_hex: Some("0xffff88515166fd38".to_string()),
+            }],
+            mca_faults: Vec::new(),
+            oc_posture: None,
+            hardware_health: None,
+            history_pattern: None,
+            kernel_cmdline_flags: Some(KernelCmdlineFlags {
+                idle_poll: true,
+                mce_ignore_ce: true,
+                nmi_watchdog_disabled: true,
+                nosoftlockup: false,
+                noht: false,
+                flags: vec![
+                    "idle=poll".to_string(),
+                    "mce=ignore_ce".to_string(),
+                    "nmi_watchdog=0".to_string(),
+                    "node-sim-el7-custom=SN-EL7-9001".to_string(),
+                ],
+            }),
+            stale_kdump_ignored: vec![
+                "node-sim-el7-2026-12-01-SN-EL7-9001".to_string(),
+                "192.0.2.10-2026-11-29".to_string(),
+            ],
+        };
+        store.save_incident(&report, &[]).expect("save v041 report");
+
+        let psk_secret = "CANARY_PSK_ZERO_READ_V041_ABCDEF1234";
+        let psk_path = dir.join("remote-v041.psk");
+        fs::write(&psk_path, format!("{psk_secret}\n")).expect("write psk");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&psk_path, fs::Permissions::from_mode(0o600)).expect("chmod 600");
+        }
+
+        let cfg = HwboxConfig {
+            state_dir,
+            providers_dirs: Vec::new(),
+            enable_turbostat: false,
+            enable_sensors: false,
+            remote_udp: RemoteUdpConfig {
+                enabled: true,
+                targets: vec!["192.0.2.10:51400".to_string()],
+                psk_file: Some(psk_path),
+                hostname_override: None,
+                send_every_n_frames: 1,
+            },
+            ..HwboxConfig::default()
+        };
+        let sysfs = RealSysfs::with_root(&sysroot);
+        let clock: Arc<dyn Clock> = Arc::new(MockClock::from_secs(1_796_544_000, 100));
+        let out_path = dir.join("v041-bundle.tar.gz");
+        create_bundle_with_options(
+            &cfg,
+            &sysfs,
+            clock,
+            &BundleOptions {
+                incident_id: inc_id,
+                out_path: Some(out_path.clone()),
+                redact: true,
+                auto_collect: false,
+            },
+        )
+        .expect("create v041 bundle");
+
+        let raw_gz = fs::read(&out_path).expect("read archive");
+        let mut archive = tar::Archive::new(GzDecoder::new(raw_gz.as_slice()));
+        let mut saw_summary = false;
+        let mut saw_report = false;
+        let mut saw_doctor = false;
+        let mut saw_api = false;
+
+        for entry in archive.entries().expect("entries") {
+            let mut entry = entry.expect("entry");
+            let path = entry.path().expect("path").to_string_lossy().to_string();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).expect("read bytes");
+            let text = String::from_utf8_lossy(&data);
+
+            assert!(!text.contains(psk_secret), "PSK leaked into {path}");
+            for leak in ["node-sim-el7.corp.example", "node-sim-el7", "SN-EL7-9001"] {
+                assert!(
+                    !text.contains(leak),
+                    "sensitive value '{leak}' leaked into {path}:\n{text}"
+                );
+            }
+
+            if path.ends_with("/SUMMARY.txt") {
+                saw_summary = true;
+                for expected in [
+                    "Stale Kdump:     ignored 2 stale /var/crash entry(ies):",
+                    "REDACTED-HOST-2026-12-01-REDACTED",
+                    "Kernel Cmdline:  idle=poll mce=ignore_ce nmi_watchdog=0",
+                    "Software Faults: 1 record(s)",
+                    "[kernel_oops_bug] module=core_kernel rip=__tlb_remove_page+0xa/0xa0 cpu=8 task=worker (kdump) [SUSPECTED_HW_SDC: upper_32bit_zeroed_stack_ptr_REDACTED-HOST_REDACTED]",
+                ] {
+                    assert!(
+                        text.contains(expected),
+                        "SUMMARY.txt missing '{expected}':\n{text}"
+                    );
+                }
+            } else if path.ends_with("/report.json") {
+                saw_report = true;
+                let v: Value = serde_json::from_str(&text).expect("parse report.json");
+                assert_eq!(
+                    v["stale_kdump_ignored"][0],
+                    "REDACTED-HOST-2026-12-01-REDACTED"
+                );
+                assert_eq!(v["stale_kdump_ignored"][1], "192.0.2.10-2026-11-29");
+                assert_eq!(
+                    v["kernel_cmdline_flags"]["flags"][3],
+                    "REDACTED-HOST-custom=REDACTED"
+                );
+                assert_eq!(v["software_faults"][0]["suspected_hw_corruption"], true);
+                assert_eq!(
+                    v["software_faults"][0]["hw_corruption_reason"],
+                    "upper_32bit_zeroed_stack_ptr_REDACTED-HOST_REDACTED"
+                );
+                assert_eq!(v["software_faults"][0]["cr2_hex"], "0x000000005166fd48");
+                assert_eq!(v["software_faults"][0]["rsp_hex"], "0xffff88515166fd38");
+            } else if path.ends_with("/doctor.json") {
+                saw_doctor = true;
+                assert!(
+                    text.contains("contents not read during bundle"),
+                    "doctor.json must not read PSK contents: {text}"
+                );
+                assert!(!text.contains("PSK loaded"));
+                let v: Value = serde_json::from_str(&text).expect("parse doctor.json");
+                let cmd_check = v["checks"]
+                    .as_array()
+                    .expect("checks array")
+                    .iter()
+                    .find(|c| c["name"] == "kernel_cmdline")
+                    .expect("kernel_cmdline check in doctor.json");
+                assert_eq!(cmd_check["status"], "info");
+            } else if path.ends_with("/api_status.json") {
+                saw_api = true;
+                let v: Value = serde_json::from_str(&text).expect("parse api_status.json");
+                assert_eq!(v["data"]["last_seq"], 2);
+                assert_eq!(v["data"]["active_provider_kind"], "native");
+                assert_eq!(v["data"]["provider_state"], "ok");
+            }
+        }
+        assert!(saw_summary && saw_report && saw_doctor && saw_api);
 
         let _ = fs::remove_dir_all(&dir);
     }

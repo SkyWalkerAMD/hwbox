@@ -167,10 +167,10 @@ In `v0.4.0+`, `[map]` accepts **6 optional OC metadata keys** (including existin
 | `ppt_limit_w` | finite number (`f32`) | Package Power Tracking / power limit (`W`) | `10.0..=3000.0` W |
 
 - **Non-Intrusive Parsing**: Missing, non-matching, or out-of-range OC metadata fields cleanly resolve to `None` and NEVER disrupt or invalidate regular telemetry frame ingestion.
-- **Cross-Boot Sidecar (`<state_dir>/provider_oc_baseline.json`)**:
+- **Cross-Boot Sidecar (`<state_dir>/provider_oc_baseline.json`) & `power_baseline_observed` (`v0.4.1+`)**:
   - Keyed by 16-character lowercase hex `boot_id_hash` (`format!("{boot_id_hash:016x}")`), retaining at most **4 boots** (evicting oldest entries by `observed_wall_s` / LRU) within a strict **`<= 16 KiB`** file cap.
-  - Written atomically (`write_file_atomic`, mode `0644` on Unix, rejecting symlinks on both read and write) whenever `hwbox watch` observes OC metadata from `baseline_command` on startup or from live `exec-json` telemetry ticks.
-  - On the next boot, `hwbox collect` looks up the previous boot's `boot_id_hash` in `provider_oc_baseline.json` and feeds `ProviderOcMetadata` into `evaluate_oc_posture` alongside SMBIOS, RAPL, and blackbox peak telemetry.
+  - Written atomically (`write_file_atomic_mode`, mode `0644` on Unix, rejecting symlinks on both read and write) whenever `hwbox watch` observes OC metadata from `baseline_command` on startup or from live `exec-json` telemetry ticks.
+  - On the next boot, `hwbox collect` looks up the previous boot's `boot_id_hash` in `provider_oc_baseline.json` and feeds `ProviderOcMetadata` into `evaluate_oc_posture` alongside SMBIOS, RAPL, and blackbox peak telemetry. Reporting `pkg_power_w` or OC metadata sets `OcPosture.power_baseline_observed = Some(true)` (avoiding `partial_baseline_no_power_telemetry` weight reduction on older kernels without RAPL) and also unlocks accurate `steady_high_load` waveform detection on `idle=poll` hosts.
 
 ### Live Verification Workflow (`hwbox doctor --test-providers`)
 
@@ -330,6 +330,6 @@ For surviving instant PSU/VRM power loss before local disks flush, `hwbox watch`
    - `--max-hosts <N>` (default `256`) rejects unknown hostnames before creating directories on disk.
    - `--rate-limit-pps <N>` (default `20`) enforces a per-host monotonic token bucket.
    - `--ring-size-mib <N>` (default `4`, valid range `1..=64`) caps per-host ring allocation size.
-4. **Offline Inspection (`v0.3.2+` Multi-Boot)**: Mirrored per-host ring files at `<data-dir>/<hostname>/blackbox.ring` can be inspected strictly read-only via `hwbox analyze --ring <data-dir>/<hostname>/blackbox.ring [--list-boots | --prev-boot | --boot-hash <HEX>] [--tail-sec <N>] [--dump-frames [N]] [--json]` or `hwbox api status --api 1 --state-dir <data-dir>/<hostname>`.
+4. **Offline Inspection (`v0.3.2`–`v0.4.1` Multi-Boot & Marker-Skipping Provider Status)**: Mirrored per-host ring files at `<data-dir>/<hostname>/blackbox.ring` can be inspected strictly read-only via `hwbox analyze --ring <data-dir>/<hostname>/blackbox.ring [--list-boots | --prev-boot | --boot-hash <HEX>] [--tail-sec <N>] [--dump-frames [N]] [--json]` or `hwbox api status --api 1 --state-dir <data-dir>/<hostname>`. In `v0.4.1+`, both commands skip trailing `FRAME_TYPE_MARKER` frames (`provider_kind == 0`) when resolving `active_provider_kind`/`tail_provider_kind` and `provider_state`/`tail_provider_state` (scanning backward for the newest `FRAME_TYPE_TELEMETRY` frame with `provider_kind != 0`, falling back to the tail frame only when zero telemetry frames exist) while keeping `last_seq`/`tail_seq` and timestamps anchored to the newest valid frame.
 
-*(Protocol wire layouts `hwbox-ingest-v1` [256B] and `hwbox-udp-v1` [364B] remain 100% frozen and backward-compatible in `v0.4.0`; optional cross-boot OC metadata is stored out-of-band in `<state_dir>/provider_oc_baseline.json`.)*
+*(Protocol wire layouts `hwbox-ingest-v1` [256B] and `hwbox-udp-v1` [364B] remain 100% frozen and backward-compatible in `v0.4.1`; out-of-band cross-boot sidecars live under `<state_dir>/`: `provider_oc_baseline.json` [`<= 16 KiB`, 4 boots, `0644`] and `kdump_ownership.json` [`<= 16 KiB`, 32 entries LRU, `0644`].)*

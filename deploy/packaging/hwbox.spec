@@ -1,5 +1,5 @@
 Name:           hwbox
-Version:        0.4.0
+Version:        0.4.1
 Release:        1%{?dist}
 Summary:        Read-only Linux hardware fault blackbox and reboot root-cause analyzer
 
@@ -81,6 +81,21 @@ fi
 %dir %attr(0750, root, root) %{_sharedstatedir}/hwbox/receiver
 
 %changelog
+* Sun Dec 06 2026 hwbox Maintainers <maintainers@example.invalid> - 0.4.1-1
+- Add stale /var/crash kdump anti-reuse (kdump_ownership.json <= 16 KiB / 32
+  entries LRU / 0644 + prev_boot_start_s/prev_boot_end_s temporal causality
+  filter + stale_kdump_ignored audit field).
+- Fix EL7 IP:/RIP: Oops symbol extraction (40-line lookahead + trailing panic
+  dedup) and 2-tier culprit_module attribution (RIP/IP -> Call Trace, removing
+  Modules linked in: false blame; pure core-kernel renders module=core_kernel).
+- Add core kernel pointer SDC heuristic (upper_32bit_zeroed_stack_ptr &
+  single_bit_flip_kernel_ptr while excluding NULL < 0x10000) with balanced
+  attribution split weights so Vmin/SDC crashes are not misattributed.
+- Add /proc/cmdline (<= 8 KiB) probe for idle=poll/mce=ignore_ce/nmi_watchdog=0/
+  nosoftlockup/noht (doctor, triage, idle=poll waveform guard), partial-stock
+  weighting via OcPosture.power_baseline_observed, unified APEI/HEST pcie_aer
+  alignment, and marker-frame skipping in api status and analyze --ring.
+
 * Sat Dec 05 2026 hwbox Maintainers <maintainers@example.invalid> - 0.4.0-1
 - Add 4-way deterministic fault attribution engine (software_kernel,
   hardware_oc_suspected, hardware_stock_defect, external_ops, indeterminate)

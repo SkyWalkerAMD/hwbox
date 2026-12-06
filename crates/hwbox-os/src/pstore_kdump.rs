@@ -11,6 +11,7 @@ use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 #[cfg(any(target_os = "linux", test))]
 use std::time::{Duration, Instant};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::fs_atomic::write_file_atomic;
 use crate::sysfs::RealSysfs;
@@ -24,6 +25,9 @@ pub const MAX_JOURNALCTL_STDOUT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Hard upper bound (64 KiB) for bounded `/var/log/mcelog` tail reads.
 pub const MAX_MCELOG_TAIL_BYTES: usize = 64 * 1024;
+
+/// Hard upper bound (8 KiB) for bounded `/proc/cmdline` reads.
+pub const MAX_CMDLINE_BYTES: usize = 8 * 1024;
 
 /// Safely read a regular, non-symlink file up to `max_bytes` using `symlink_metadata` and
 /// (`O_CLOEXEC | O_NOFOLLOW` on Unix). Returns `None` if missing, symlink, non-regular,
@@ -133,6 +137,114 @@ pub fn salvage_pstore(
 /// List entries under `var/crash` (kdump artifacts), returning an empty list if absent.
 pub fn probe_kdump_dir(sysfs: &dyn SysfsAccess) -> Vec<String> {
     sysfs.list_dir("var/crash").unwrap_or_default()
+}
+
+/// Metadata for a single `/var/crash/<entry>` kdump artifact directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KdumpEntryInfo {
+    pub name: String,
+    pub mtime_s: Option<i64>,
+    pub has_vmcore_dmesg: bool,
+}
+
+fn is_safe_kdump_entry_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && !name.contains('\0')
+}
+
+fn system_time_to_epoch_s(ts: SystemTime) -> Option<i64> {
+    ts.duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+}
+
+/// Walk sorted entries under `<root>/var/crash`, rejecting traversal/symlink entries and
+/// extracting `vmcore-dmesg.txt` presence and UTC epoch mtime (falling back to entry mtime).
+pub fn probe_kdump_entries_with_mtime(sysfs: &RealSysfs) -> Vec<KdumpEntryInfo> {
+    let crash_root = sysfs.root().join("var/crash");
+    let Ok(root_meta) = fs::symlink_metadata(&crash_root) else {
+        return Vec::new();
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+
+    for name in probe_kdump_dir(sysfs) {
+        if !is_safe_kdump_entry_name(&name) {
+            continue;
+        }
+        let entry_path = crash_root.join(&name);
+        let Ok(entry_meta) = fs::symlink_metadata(&entry_path) else {
+            continue;
+        };
+        if entry_meta.file_type().is_symlink() {
+            continue;
+        }
+
+        let entry_mtime_s = entry_meta.modified().ok().and_then(system_time_to_epoch_s);
+        let dmesg_path = entry_path.join("vmcore-dmesg.txt");
+        let (has_vmcore_dmesg, mtime_s) = match fs::symlink_metadata(&dmesg_path) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => {
+                let dmesg_mtime_s = meta.modified().ok().and_then(system_time_to_epoch_s);
+                (true, dmesg_mtime_s.or(entry_mtime_s))
+            }
+            _ => (false, entry_mtime_s),
+        };
+
+        out.push(KdumpEntryInfo {
+            name,
+            mtime_s,
+            has_vmcore_dmesg,
+        });
+    }
+
+    out
+}
+
+/// Parse diagnostic-affecting kernel boot parameters from `proc/cmdline` (bounded to 8 KiB).
+///
+/// Detects `idle=poll`, `mce=ignore_ce`, `nmi_watchdog=0`, `nosoftlockup`, and `noht`,
+/// collecting matched raw tokens deduplicated in appearance order.
+pub fn probe_kernel_cmdline(sysfs: &dyn SysfsAccess) -> hwbox_proto::report::KernelCmdlineFlags {
+    let mut out = hwbox_proto::report::KernelCmdlineFlags::default();
+    let Ok(bytes) = sysfs.read_bytes_bounded("proc/cmdline", MAX_CMDLINE_BYTES) else {
+        return out;
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    for token in text.split_ascii_whitespace() {
+        let matched = match token {
+            "idle=poll" => {
+                out.idle_poll = true;
+                true
+            }
+            "mce=ignore_ce" => {
+                out.mce_ignore_ce = true;
+                true
+            }
+            "nmi_watchdog=0" => {
+                out.nmi_watchdog_disabled = true;
+                true
+            }
+            "nosoftlockup" => {
+                out.nosoftlockup = true;
+                true
+            }
+            "noht" => {
+                out.noht = true;
+                true
+            }
+            _ => false,
+        };
+        if matched && !out.flags.iter().any(|existing| existing == token) {
+            out.flags.push(token.to_string());
+        }
+    }
+    out
 }
 
 /// Read `sys/class/watchdog/watchdog*/bootstatus` pairs `(device_name, trimmed_bootstatus)`.
@@ -1360,5 +1472,207 @@ mod tests {
         assert_eq!(amd.cpu_vendor.as_deref(), Some("amd"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn probe_kernel_cmdline_detects_flags_deduplicates_and_enforces_bound() {
+        struct MockCmdlineSysfs(Option<Vec<u8>>);
+
+        impl SysfsAccess for MockCmdlineSysfs {
+            fn read_to_string(&self, _rel_path: &str) -> Result<String, OsError> {
+                Err(OsError::NotFound("unused".to_string()))
+            }
+
+            fn read_bytes(&self, _rel_path: &str) -> Result<Vec<u8>, OsError> {
+                Err(OsError::NotFound("unused".to_string()))
+            }
+
+            fn read_bytes_bounded(
+                &self,
+                rel_path: &str,
+                max_bytes: usize,
+            ) -> Result<Vec<u8>, OsError> {
+                if rel_path != "proc/cmdline" {
+                    return Err(OsError::NotFound(rel_path.to_string()));
+                }
+                match &self.0 {
+                    Some(buf) => Ok(buf.iter().copied().take(max_bytes).collect()),
+                    None => Err(OsError::NotFound(rel_path.to_string())),
+                }
+            }
+
+            fn list_dir(&self, _rel_path: &str) -> Result<Vec<String>, OsError> {
+                Ok(Vec::new())
+            }
+
+            fn exists(&self, _rel_path: &str) -> bool {
+                false
+            }
+
+            fn read_link(&self, rel_path: &str) -> Result<String, OsError> {
+                Err(OsError::NotFound(rel_path.to_string()))
+            }
+        }
+
+        // Mock: absent proc/cmdline -> default empty
+        let absent = probe_kernel_cmdline(&MockCmdlineSysfs(None));
+        assert!(!absent.has_diagnostic_flags());
+        assert!(absent.flags.is_empty());
+
+        // Mock: standard boot args -> no diagnostic flags
+        let standard = probe_kernel_cmdline(&MockCmdlineSysfs(Some(
+            b"BOOT_IMAGE=/vmlinuz root=/dev/mapper/root ro crashkernel=auto quiet\n".to_vec(),
+        )));
+        assert!(!standard.has_diagnostic_flags());
+
+        // Mock: all 5 diagnostic flags with duplicates -> deduplicated in appearance order
+        let raw = b"BOOT_IMAGE=/vmlinuz nosoftlockup idle=poll mce=ignore_ce noht idle=poll nmi_watchdog=0 mce=ignore_ce\n";
+        let flags = probe_kernel_cmdline(&MockCmdlineSysfs(Some(raw.to_vec())));
+        assert!(flags.has_diagnostic_flags());
+        assert!(flags.idle_poll);
+        assert!(flags.mce_ignore_ce);
+        assert!(flags.nmi_watchdog_disabled);
+        assert!(flags.nosoftlockup);
+        assert!(flags.noht);
+        assert_eq!(
+            flags.flags,
+            vec![
+                "nosoftlockup".to_string(),
+                "idle=poll".to_string(),
+                "mce=ignore_ce".to_string(),
+                "noht".to_string(),
+                "nmi_watchdog=0".to_string(),
+            ]
+        );
+
+        // RealSysfs: enforces MAX_CMDLINE_BYTES cap (flags past 8 KiB are not read)
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "hwbox-cmdline-probe-test-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("proc")).unwrap();
+
+        let mut huge = b"idle=poll ".to_vec();
+        huge.resize(MAX_CMDLINE_BYTES + 16, b'x');
+        huge.extend_from_slice(b" noht\n");
+        fs::write(root.join("proc/cmdline"), &huge).unwrap();
+
+        let sysfs = RealSysfs::with_root(&root);
+        let bounded = probe_kernel_cmdline(&sysfs);
+        assert!(bounded.idle_poll);
+        assert!(!bounded.noht);
+        assert_eq!(bounded.flags, vec!["idle=poll".to_string()]);
+
+        #[cfg(unix)]
+        {
+            let outside = root.join("outside-cmdline");
+            fs::write(&outside, b"idle=poll mce=ignore_ce\n").unwrap();
+            fs::remove_file(root.join("proc/cmdline")).unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("proc/cmdline")).unwrap();
+            let sym = probe_kernel_cmdline(&sysfs);
+            assert!(!sym.has_diagnostic_flags());
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn probe_kdump_entries_with_mtime_extracts_mtime_and_rejects_unsafe_names() {
+        assert!(!is_safe_kdump_entry_name(""));
+        assert!(!is_safe_kdump_entry_name("."));
+        assert!(!is_safe_kdump_entry_name(".."));
+        assert!(!is_safe_kdump_entry_name("a/b"));
+        assert!(!is_safe_kdump_entry_name("a\\b"));
+        assert!(!is_safe_kdump_entry_name("bad\0name"));
+        assert!(is_safe_kdump_entry_name("192.0.2.10-2026-12-06-01:02:03"));
+
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "hwbox-kdump-mtime-test-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let sysfs = RealSysfs::with_root(&root);
+        assert!(probe_kdump_entries_with_mtime(&sysfs).is_empty());
+
+        // Entry 1: has regular vmcore-dmesg.txt with deterministic mtime
+        let e1_dir = root.join("var/crash/192.0.2.10-2026-12-01");
+        fs::create_dir_all(&e1_dir).unwrap();
+        let dmesg_path = e1_dir.join("vmcore-dmesg.txt");
+        let file = fs::File::create(&dmesg_path).unwrap();
+        let expected_ts_s = 1_700_000_500u64;
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(expected_ts_s))
+            .unwrap();
+        drop(file);
+
+        // Entry 2: directory only (no vmcore-dmesg.txt) -> falls back to directory mtime
+        let e2_dir = root.join("var/crash/192.0.2.10-2026-12-02");
+        fs::create_dir_all(&e2_dir).unwrap();
+
+        #[cfg(unix)]
+        {
+            let outside_dir = root.join("outside-crash");
+            fs::create_dir_all(&outside_dir).unwrap();
+            std::os::unix::fs::symlink(&outside_dir, root.join("var/crash/192.0.2.10-symlink"))
+                .unwrap();
+
+            let e3_dir = root.join("var/crash/192.0.2.10-2026-12-03");
+            fs::create_dir_all(&e3_dir).unwrap();
+            let outside_file = root.join("outside-dmesg.txt");
+            fs::write(&outside_file, b"panic\n").unwrap();
+            std::os::unix::fs::symlink(&outside_file, e3_dir.join("vmcore-dmesg.txt")).unwrap();
+        }
+
+        let entries = probe_kdump_entries_with_mtime(&sysfs);
+        assert!(entries.len() >= 2);
+        assert_eq!(entries[0].name, "192.0.2.10-2026-12-01");
+        assert!(entries[0].has_vmcore_dmesg);
+        assert_eq!(entries[0].mtime_s, Some(expected_ts_s as i64));
+
+        assert_eq!(entries[1].name, "192.0.2.10-2026-12-02");
+        assert!(!entries[1].has_vmcore_dmesg);
+        assert!(entries[1].mtime_s.is_some());
+
+        #[cfg(unix)]
+        {
+            assert!(!entries.iter().any(|e| e.name == "192.0.2.10-symlink"));
+            let e3 = entries
+                .iter()
+                .find(|e| e.name == "192.0.2.10-2026-12-03")
+                .expect("entry 3 present");
+            assert!(!e3.has_vmcore_dmesg);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+
+        // Non-directory var/crash (regular file) -> returns empty cleanly
+        let id2 = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root2 = std::env::temp_dir().join(format!(
+            "hwbox-kdump-root-guard-test-{}-{id2}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root2);
+        fs::create_dir_all(root2.join("var")).unwrap();
+        fs::write(root2.join("var/crash"), b"not-a-dir").unwrap();
+        let sysfs2 = RealSysfs::with_root(&root2);
+        assert!(probe_kdump_entries_with_mtime(&sysfs2).is_empty());
+
+        #[cfg(unix)]
+        {
+            fs::remove_file(root2.join("var/crash")).unwrap();
+            let outside_crash = root2.join("outside-crash-root");
+            fs::create_dir_all(outside_crash.join("192.0.2.10-2026-12-06")).unwrap();
+            std::os::unix::fs::symlink(&outside_crash, root2.join("var/crash")).unwrap();
+            assert!(
+                probe_kdump_entries_with_mtime(&sysfs2).is_empty(),
+                "symlink var/crash root must be rejected"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root2);
     }
 }

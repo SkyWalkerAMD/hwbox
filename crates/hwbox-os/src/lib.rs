@@ -15,12 +15,14 @@ use std::sync::{Arc, OnceLock};
 pub use chipset_reset::probe_chipset_reset_with_logs_and_source;
 pub use kmsg_reader::read_boot_kmsg_head;
 pub use pstore_kdump::{
-    probe_host_power_freq_baseline, probe_hwmon_snapshot, read_current_boot_kernel_journal_head,
-    read_mcelog_tail, read_previous_journald_kernel_err, read_previous_journald_kernel_logs,
+    probe_host_power_freq_baseline, probe_hwmon_snapshot, probe_kdump_entries_with_mtime,
+    probe_kernel_cmdline, read_current_boot_kernel_journal_head, read_mcelog_tail,
+    read_previous_journald_kernel_err, read_previous_journald_kernel_logs,
     read_previous_journald_last_line, read_previous_journald_pid1_logs,
     read_previous_journald_tail, read_regular_file_bounded, truncate_utf8_bytes,
-    HostPowerFreqBaseline, MAX_MCELOG_TAIL_BYTES,
+    HostPowerFreqBaseline, KdumpEntryInfo, MAX_CMDLINE_BYTES, MAX_MCELOG_TAIL_BYTES,
 };
+pub use sysfs::{count_sysfs_pcie_aer_devices, has_acpi_hest};
 pub use traits::{
     kernel_monotonic_ns, timespec_to_mono_ns, Clock, IpmiTransport, MockClock, NvmeTransport,
     OsError, ReadOnlyIpmiCmd, SysfsAccess, SystemClock,

@@ -12,14 +12,16 @@ use hwbox_proto::ingest::IngestFrameV1;
 use hwbox_proto::report::{
     AttributionAssessment, BlackboxTailSummary, BmcClockInfo, BootContinuity, CollectorState,
     Confidence, HardwareHealthSummary, HistoryPattern, IncidentKind, IncidentReport,
-    McaFaultRecord, OcPosture, SilentResetSummary, SoftwareFaultRecord, Verdict,
+    KernelCmdlineFlags, McaFaultRecord, OcPosture, SilentResetSummary, SoftwareFaultRecord,
+    Verdict,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::blackbox::ring::RingBuffer;
 use crate::commands::analyze::{
-    format_duration_human, render_blackbox_tail_summary, render_boot_continuity,
-    render_frame_table, DEFAULT_DUMP_FRAMES, MAX_DUMP_FRAMES,
+    format_duration_human, format_kernel_cmdline_flags, format_software_fault_line,
+    render_blackbox_tail_summary, render_boot_continuity, render_frame_table, DEFAULT_DUMP_FRAMES,
+    MAX_DUMP_FRAMES,
 };
 use crate::commands::bundle::{create_bundle_with_options, print_bundle_summary, BundleOptions};
 use crate::commands::collect::{read_boot_id, run_collect_with, CollectOutcome};
@@ -86,6 +88,10 @@ pub struct TriageReport {
     pub doctor_warnings: Vec<DoctorCheck>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_table: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_cmdline_flags: Option<KernelCmdlineFlags>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stale_kdump_ignored: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -380,6 +386,8 @@ pub fn build_triage_report(ctx: &TriageContext<'_>) -> TriageReport {
         prev_boot_last_words,
         doctor_warnings,
         frame_table,
+        kernel_cmdline_flags: ctx.report.kernel_cmdline_flags.clone(),
+        stale_kdump_ignored: ctx.report.stale_kdump_ignored.clone(),
     }
 }
 
@@ -435,6 +443,13 @@ pub fn render_triage_report(ctx: &TriageContext<'_>) -> String {
         for c in &view.verdict.conflicts {
             out.push_str(&format!("  [CONFLICT] {c}\n"));
         }
+    }
+    if !view.stale_kdump_ignored.is_empty() {
+        out.push_str(&format!(
+            "Stale Kdump:     ignored {} stale /var/crash entry(ies): {}\n",
+            view.stale_kdump_ignored.len(),
+            view.stale_kdump_ignored.join(", ")
+        ));
     }
     if let Some(ref attr) = view.attribution {
         out.push_str(&format!(
@@ -548,6 +563,14 @@ pub fn render_triage_report(ctx: &TriageContext<'_>) -> String {
     if let Some(ref hh) = view.hardware_health {
         out.push_str(&format!("Hardware Health: {}\n", hh.summary_line));
     }
+    if let Some(ref cmd) = view.kernel_cmdline_flags {
+        if cmd.has_diagnostic_flags() {
+            out.push_str(&format!(
+                "Kernel Cmdline:  {}\n",
+                format_kernel_cmdline_flags(cmd)
+            ));
+        }
+    }
     if !view.mca_faults.is_empty() {
         out.push_str(&format!(
             "MCA Faults:      {} record(s)\n",
@@ -587,34 +610,7 @@ pub fn render_triage_report(ctx: &TriageContext<'_>) -> String {
             view.software_faults.len()
         ));
         for sw in view.software_faults.iter().take(5) {
-            let mut meta = Vec::new();
-            if let Some(ref m) = sw.culprit_module {
-                meta.push(format!("module={m}"));
-            }
-            if let Some(ref rip) = sw.rip_symbol {
-                meta.push(format!("rip={rip}"));
-            }
-            if let Some(cpu) = sw.cpu_id {
-                meta.push(format!("cpu={cpu}"));
-            }
-            if let Some(ref comm) = sw.task_comm {
-                meta.push(format!("task={comm}"));
-            }
-            if meta.is_empty() {
-                out.push_str(&format!(
-                    "  - [{}] ({}): {}\n",
-                    sw.kind.as_str(),
-                    sw.source,
-                    sw.raw_excerpt
-                ));
-            } else {
-                out.push_str(&format!(
-                    "  - [{}] {} ({})\n",
-                    sw.kind.as_str(),
-                    meta.join(" "),
-                    sw.source
-                ));
-            }
+            out.push_str(&format_software_fault_line(sw));
         }
     }
 
@@ -1331,6 +1327,8 @@ mod tests {
             oc_posture: None,
             hardware_health: None,
             history_pattern: None,
+            kernel_cmdline_flags: None,
+            stale_kdump_ignored: Vec::new(),
         };
 
         // Build raw blackbox_prev_tail.ring + curr_boot_kernel_head.log (ipmi_si error) + prev_boot_journal_tail.log
@@ -1606,6 +1604,10 @@ mod tests {
                 task_comm: Some("kworker/7:1".to_string()),
                 source: "prev_boot_journal".to_string(),
                 raw_excerpt: "BUG: soft lockup - CPU#7 stuck".to_string(),
+                suspected_hw_corruption: false,
+                hw_corruption_reason: None,
+                cr2_hex: None,
+                rsp_hex: None,
             }],
             mca_faults: vec![McaFaultRecord {
                 vendor: "amd".to_string(),
@@ -1638,6 +1640,7 @@ mod tests {
                 base_freq_mhz: None,
                 peak_observed_freq_mhz: None,
                 provider_meta: None,
+                power_baseline_observed: Some(true),
             }),
             hardware_health: Some(HardwareHealthSummary {
                 ecc: HealthState::Clean,
@@ -1659,6 +1662,8 @@ mod tests {
                 recurring_software_module: None,
                 summary: "4 prior boots: 3 high-load core MCA across mixed CPUs".to_string(),
             }),
+            kernel_cmdline_flags: None,
+            stale_kdump_ignored: Vec::new(),
         };
 
         let cfg = HwboxConfig {
@@ -1729,6 +1734,184 @@ mod tests {
             !text_zero.contains("History Pattern:"),
             "examined_incidents == 0 must suppress History Pattern line:\n{text_zero}"
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn triage_renders_v041_stale_kdump_cmdline_core_kernel_and_sdc_and_json_fields() {
+        use hwbox_proto::report::SoftwareFaultKind;
+
+        let base = temp_dir("v041-triage");
+        let sysroot = base.join("sysroot");
+        let state_dir = base.join("state");
+        fs::create_dir_all(&sysroot).expect("mkdir sysroot");
+        fs::create_dir_all(&state_dir).expect("mkdir state");
+
+        let report = IncidentReport {
+            schema_version: REPORT_SCHEMA_VERSION,
+            incident_id: "20261206T080000Z-0000-cc33dd44".to_string(),
+            kind: IncidentKind::BootCollect,
+            created_at_s: 1_796_544_000,
+            boot_id: "cc33dd44".to_string(),
+            prev_boot_id: Some("aa11bb22".to_string()),
+            host: HostSummary {
+                hostname: "node-sim-el7".to_string(),
+                kernel: "3.10.0-sim.el7.x86_64".to_string(),
+                arch: "x86_64".to_string(),
+                lockdown: "none".to_string(),
+                secure_boot: Some(false),
+            },
+            verdict: Verdict {
+                priority: VerdictPriority::P3,
+                category: RebootCategory::KernelSoftwareFault,
+                confidence: Confidence::Medium,
+                summary: "Core kernel Oops with suspected SDC".to_string(),
+                primary_evidence_ids: vec!["sw-1".to_string()],
+                secondary_evidence_ids: Vec::new(),
+                conflicts: vec![
+                    "stale kdump entry ignored (predates prev boot start): 192.0.2.10-2026-11-30"
+                        .to_string(),
+                ],
+                recovered_via: None,
+            },
+            bmc_clock: BmcClockInfo::default(),
+            silent_reset_summary: None,
+            blackbox_tail_summary: None,
+            same_boot_force: false,
+            boot_continuity: None,
+            raw_snapshots: Vec::new(),
+            baseline_snapshot: None,
+            correlations: Vec::new(),
+            timeline: Vec::new(),
+            events: Vec::new(),
+            collectors_status: Vec::new(),
+            attribution: None,
+            software_faults: vec![
+                SoftwareFaultRecord {
+                    kind: SoftwareFaultKind::KernelOopsBug,
+                    culprit_module: None,
+                    rip_symbol: Some("__tlb_remove_page+0xa/0xa0".to_string()),
+                    cpu_id: Some(11),
+                    task_comm: Some("worker".to_string()),
+                    source: "kdump".to_string(),
+                    raw_excerpt: "BUG: unable to handle kernel paging request at 000000005166fd48"
+                        .to_string(),
+                    suspected_hw_corruption: true,
+                    hw_corruption_reason: Some("upper_32bit_zeroed_stack_ptr".to_string()),
+                    cr2_hex: Some("0x000000005166fd48".to_string()),
+                    rsp_hex: Some("0xffff88515166fd38".to_string()),
+                },
+                SoftwareFaultRecord {
+                    kind: SoftwareFaultKind::KernelOopsBug,
+                    culprit_module: None,
+                    rip_symbol: None,
+                    cpu_id: None,
+                    task_comm: None,
+                    source: "pstore".to_string(),
+                    raw_excerpt: "Oops without reason".to_string(),
+                    suspected_hw_corruption: true,
+                    hw_corruption_reason: None,
+                    cr2_hex: None,
+                    rsp_hex: None,
+                },
+                SoftwareFaultRecord {
+                    kind: SoftwareFaultKind::SoftLockup,
+                    culprit_module: Some("net_accel_drv".to_string()),
+                    rip_symbol: Some("nic_sim_poll+0x12/0x30".to_string()),
+                    cpu_id: Some(3),
+                    task_comm: Some("ksoftirqd/3".to_string()),
+                    source: "prev_boot_journal".to_string(),
+                    raw_excerpt: "BUG: soft lockup".to_string(),
+                    suspected_hw_corruption: false,
+                    hw_corruption_reason: None,
+                    cr2_hex: None,
+                    rsp_hex: None,
+                },
+            ],
+            mca_faults: Vec::new(),
+            oc_posture: None,
+            hardware_health: None,
+            history_pattern: None,
+            kernel_cmdline_flags: Some(KernelCmdlineFlags {
+                idle_poll: true,
+                mce_ignore_ce: true,
+                nmi_watchdog_disabled: false,
+                nosoftlockup: true,
+                noht: true,
+                flags: vec![
+                    "idle=poll".to_string(),
+                    "mce=ignore_ce".to_string(),
+                    "nosoftlockup".to_string(),
+                    "noht".to_string(),
+                ],
+            }),
+            stale_kdump_ignored: vec![
+                "192.0.2.10-2026-11-30".to_string(),
+                "192.0.2.10-2026-12-01".to_string(),
+            ],
+        };
+
+        let cfg = HwboxConfig {
+            state_dir: state_dir.clone(),
+            providers_dirs: Vec::new(),
+            enable_turbostat: false,
+            enable_sensors: false,
+            ..HwboxConfig::default()
+        };
+        let sysfs = RealSysfs::with_root(&sysroot);
+        let doc = run_doctor(&cfg, &sysfs);
+        let ctx = TriageContext {
+            report: &report,
+            inc_dir: None,
+            state_dir: &state_dir,
+            doctor_report: &doc,
+            show_frames: None,
+        };
+
+        let view = build_triage_report(&ctx);
+        let json_val = serde_json::to_value(&view).expect("serialize v041 triage json");
+        assert_eq!(json_val["kernel_cmdline_flags"]["idle_poll"], true);
+        assert_eq!(json_val["kernel_cmdline_flags"]["mce_ignore_ce"], true);
+        assert_eq!(json_val["kernel_cmdline_flags"]["nosoftlockup"], true);
+        assert_eq!(json_val["kernel_cmdline_flags"]["noht"], true);
+        assert_eq!(
+            json_val["stale_kdump_ignored"],
+            serde_json::json!(["192.0.2.10-2026-11-30", "192.0.2.10-2026-12-01"])
+        );
+
+        let text = render_triage_report(&ctx);
+        for expected in [
+            "Stale Kdump:     ignored 2 stale /var/crash entry(ies): 192.0.2.10-2026-11-30, 192.0.2.10-2026-12-01",
+            "[CONFLICT] stale kdump entry ignored",
+            "Kernel Cmdline:  idle=poll mce=ignore_ce nosoftlockup noht",
+            "Software Faults: 3 record(s)",
+            "[kernel_oops_bug] module=core_kernel rip=__tlb_remove_page+0xa/0xa0 cpu=11 task=worker (kdump) [SUSPECTED_HW_SDC: upper_32bit_zeroed_stack_ptr]",
+            "[kernel_oops_bug] module=core_kernel (pstore) [SUSPECTED_HW_SDC: pointer_corruption]",
+            "[soft_lockup] module=net_accel_drv rip=nic_sim_poll+0x12/0x30 cpu=3 task=ksoftirqd/3 (prev_boot_journal)",
+        ] {
+            assert!(text.contains(expected), "missing '{expected}' in:\n{text}");
+        }
+
+        // When kernel_cmdline_flags is None and stale_kdump_ignored is empty, both JSON keys
+        // and text lines must be omitted cleanly for backward compatibility.
+        let mut plain = report;
+        plain.kernel_cmdline_flags = None;
+        plain.stale_kdump_ignored.clear();
+        let ctx_plain = TriageContext {
+            report: &plain,
+            inc_dir: None,
+            state_dir: &state_dir,
+            doctor_report: &doc,
+            show_frames: None,
+        };
+        let plain_json =
+            serde_json::to_value(build_triage_report(&ctx_plain)).expect("serialize plain");
+        assert!(plain_json.get("kernel_cmdline_flags").is_none());
+        assert!(plain_json.get("stale_kdump_ignored").is_none());
+        let plain_text = render_triage_report(&ctx_plain);
+        assert!(!plain_text.contains("Stale Kdump:"));
+        assert!(!plain_text.contains("Kernel Cmdline:"));
 
         let _ = fs::remove_dir_all(&base);
     }

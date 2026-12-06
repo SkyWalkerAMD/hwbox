@@ -89,16 +89,28 @@ pub fn classify_incident_with_journal_tail(
     input: &ClassificationInput<'_>,
     last_journal_ts_s: Option<i64>,
 ) -> ClassificationOutput {
+    classify_incident_with_journal_tail_and_cmdline(input, last_journal_ts_s, false)
+}
+
+/// Classify a `BootCollect` or `RuntimeFault` incident with optional journald tail timestamp
+/// and kernel boot-parameter awareness (`idle_poll`: when `true` and package power telemetry is
+/// absent, prevents artificially pinned ~100% `cpu_busy_pct` from triggering `SteadyHighLoad`).
+pub fn classify_incident_with_journal_tail_and_cmdline(
+    input: &ClassificationInput<'_>,
+    last_journal_ts_s: Option<i64>,
+    idle_poll: bool,
+) -> ClassificationOutput {
     let selected_frames = select_relevant_frames(input);
 
     if input.kind == IncidentKind::RuntimeFault {
-        return classify_runtime_fault(input, &selected_frames);
+        return classify_runtime_fault(input, &selected_frames, idle_poll);
     }
 
-    let blackbox_tail_summary = compute_blackbox_tail_summary(
+    let blackbox_tail_summary = compute_blackbox_tail_summary_with_idle_poll(
         input.events,
         &selected_frames,
         DEFAULT_TAIL_SUMMARY_WINDOW_SEC,
+        idle_poll,
     );
 
     let prev_boot_blackbox_tail_wall_s: Option<i64> = selected_frames
@@ -516,6 +528,7 @@ pub fn classify_incident_with_journal_tail(
 fn classify_runtime_fault(
     input: &ClassificationInput<'_>,
     selected_frames: &[&IngestFrameV1],
+    idle_poll: bool,
 ) -> ClassificationOutput {
     let mut is_thermal_power = false;
     let mut primary_ids = Vec::new();
@@ -579,10 +592,11 @@ fn classify_runtime_fault(
     } else {
         None
     };
-    let blackbox_tail_summary = compute_blackbox_tail_summary(
+    let blackbox_tail_summary = compute_blackbox_tail_summary_with_idle_poll(
         input.events,
         selected_frames,
         DEFAULT_TAIL_SUMMARY_WINDOW_SEC,
+        idle_poll,
     );
 
     ClassificationOutput {
@@ -1138,6 +1152,26 @@ pub fn classify_load_waveform(
     delta_pkg_power_w: Option<f64>,
     delta_cpu_busy_pct: Option<f64>,
 ) -> LoadWaveform {
+    classify_load_waveform_with_idle_poll(
+        telemetry_frames,
+        window_ns,
+        delta_pkg_power_w,
+        delta_cpu_busy_pct,
+        false,
+    )
+}
+
+/// Classify the pre-death telemetry load waveform with optional `idle=poll` protection:
+/// when `idle_poll` is `true` and no real `pkg_power_w` telemetry is present in the tail window,
+/// `mean_busy >= 90.0%` degrades to [`LoadWaveform::Normal`] instead of falsely claiming
+/// [`LoadWaveform::SteadyHighLoad`].
+pub fn classify_load_waveform_with_idle_poll(
+    telemetry_frames: &[&IngestFrameV1],
+    window_ns: u64,
+    delta_pkg_power_w: Option<f64>,
+    delta_cpu_busy_pct: Option<f64>,
+    idle_poll: bool,
+) -> LoadWaveform {
     let tel: Vec<&IngestFrameV1> = telemetry_frames
         .iter()
         .copied()
@@ -1206,9 +1240,14 @@ pub fn classify_load_waveform(
     }
 
     // 3. SteadyHighLoad: mean CPU busy >= 90.0%
+    //    Guard: when `idle=poll` is active and zero real `pkg_power_w` samples exist, Busy%
+    //    is pinned near 100% by the kernel polling idle loop -> degrade to `Normal`.
     if !busy_vals.is_empty() {
         let mean_busy = busy_vals.iter().sum::<f64>() / (busy_vals.len() as f64);
         if mean_busy >= 90.0 {
+            if idle_poll && pkg_vals.is_empty() {
+                return LoadWaveform::Normal;
+            }
             return LoadWaveform::SteadyHighLoad;
         }
         // 4. LowLoad: max CPU busy < 20.0%
@@ -1231,6 +1270,7 @@ pub struct HardwareHealthInput<'a> {
     pub blackbox_frames: &'a [IngestFrameV1],
     pub blackbox_tail: Option<&'a BlackboxTailSummary>,
     pub has_acpi_hest: bool,
+    pub pcie_aer_sysfs_devices: Option<usize>,
     pub psu_redundancy_ok_reported: Option<bool>,
 }
 
@@ -1347,9 +1387,16 @@ pub fn build_hardware_health(input: &HardwareHealthInput<'_>) -> HardwareHealthS
 
     let pcie_aer = if pcie_errors {
         HealthState::Errors
-    } else if input.has_acpi_hest && !has_sysfs_aer_telemetry {
+    } else if input.has_acpi_hest
+        && input
+            .pcie_aer_sysfs_devices
+            .map_or(!has_sysfs_aer_telemetry, |n| n == 0)
+    {
         HealthState::FirmwareFirst
-    } else if collector_is_ok(input.collectors_status, "pcie_aer") {
+    } else if match input.pcie_aer_sysfs_devices {
+        Some(n) => n > 0,
+        None => collector_is_ok(input.collectors_status, "pcie_aer"),
+    } {
         HealthState::Clean
     } else {
         HealthState::Unavailable
@@ -1431,6 +1478,16 @@ pub fn compute_blackbox_tail_summary(
     events: &[FaultEvent],
     frames: &[&IngestFrameV1],
     window_sec: u64,
+) -> Option<BlackboxTailSummary> {
+    compute_blackbox_tail_summary_with_idle_poll(events, frames, window_sec, false)
+}
+
+/// Compute a universal blackbox telemetry tail summary with optional `idle=poll` waveform guard.
+pub fn compute_blackbox_tail_summary_with_idle_poll(
+    events: &[FaultEvent],
+    frames: &[&IngestFrameV1],
+    window_sec: u64,
+    idle_poll: bool,
 ) -> Option<BlackboxTailSummary> {
     if frames.is_empty() {
         return None;
@@ -1536,11 +1593,12 @@ pub fn compute_blackbox_tail_summary(
             }
         }
 
-        summary.load_waveform = Some(classify_load_waveform(
+        summary.load_waveform = Some(classify_load_waveform_with_idle_poll(
             &telemetry_frames,
             window_ns,
             summary.delta_pkg_power_w,
             summary.delta_cpu_busy_pct,
+            idle_poll,
         ));
     }
 
@@ -3834,6 +3892,7 @@ mod tests {
             blackbox_frames: &[f1],
             blackbox_tail: Some(&tail),
             has_acpi_hest: true,
+            pcie_aer_sysfs_devices: None,
             psu_redundancy_ok_reported: Some(true),
         });
         assert_eq!(health.ecc, HealthState::Clean);
@@ -3884,6 +3943,7 @@ mod tests {
             blackbox_frames: &[],
             blackbox_tail: None,
             has_acpi_hest: false,
+            pcie_aer_sysfs_devices: None,
             psu_redundancy_ok_reported: None,
         });
         assert_eq!(err_health.ecc, HealthState::Errors);
@@ -3902,5 +3962,145 @@ mod tests {
         assert_eq!(empty_health.nvme, HealthState::Unavailable);
         assert_eq!(empty_health.pcie_aer, HealthState::Unavailable);
         assert_eq!(empty_health.psu, HealthState::Unknown);
+    }
+
+    #[test]
+    fn v041_idle_poll_waveform_guard_degrades_only_when_pkg_power_absent() {
+        // 1. High CPU busy (>= 90%) WITHOUT pkg_power_w under idle=poll -> Normal!
+        let mut no_pwr_1 = make_frame(1, "boot-el7", 10);
+        no_pwr_1.set_cpu_busy_bp(Some(9_950));
+        let mut no_pwr_2 = make_frame(2, "boot-el7", 11);
+        no_pwr_2.set_cpu_busy_bp(Some(9_980));
+
+        assert_eq!(
+            classify_load_waveform_with_idle_poll(
+                &[&no_pwr_1, &no_pwr_2],
+                WINDOW_10S_NS,
+                None,
+                Some(0.3),
+                false,
+            ),
+            LoadWaveform::SteadyHighLoad
+        );
+        assert_eq!(
+            classify_load_waveform_with_idle_poll(
+                &[&no_pwr_1, &no_pwr_2],
+                WINDOW_10S_NS,
+                None,
+                Some(0.3),
+                true,
+            ),
+            LoadWaveform::Normal
+        );
+
+        // Through compute_blackbox_tail_summary_with_idle_poll and classify_incident_with_journal_tail_and_cmdline
+        let tail_idle_poll =
+            compute_blackbox_tail_summary_with_idle_poll(&[], &[&no_pwr_1, &no_pwr_2], 10, true)
+                .expect("tail summary");
+        assert_eq!(tail_idle_poll.load_waveform, Some(LoadWaveform::Normal));
+
+        let out_idle_poll = classify_incident_with_journal_tail_and_cmdline(
+            &ClassificationInput {
+                kind: IncidentKind::BootCollect,
+                events: &[],
+                blackbox_frames: &[no_pwr_1.clone(), no_pwr_2.clone()],
+                prev_boot_id: Some("boot-el7"),
+                current_boot_id: "boot-next",
+                boot_changed: true,
+            },
+            None,
+            true,
+        );
+        assert_eq!(
+            out_idle_poll
+                .blackbox_tail_summary
+                .as_ref()
+                .and_then(|t| t.load_waveform),
+            Some(LoadWaveform::Normal)
+        );
+
+        // 2. High CPU busy WITH real pkg_power_w telemetry under idle=poll -> stays SteadyHighLoad!
+        let mut with_pwr_1 = no_pwr_1;
+        with_pwr_1.set_pkg_power_mw(Some(280_000));
+        let mut with_pwr_2 = no_pwr_2;
+        with_pwr_2.set_pkg_power_mw(Some(285_000));
+        assert_eq!(
+            classify_load_waveform_with_idle_poll(
+                &[&with_pwr_1, &with_pwr_2],
+                WINDOW_10S_NS,
+                Some(5.0),
+                Some(0.3),
+                true,
+            ),
+            LoadWaveform::SteadyHighLoad
+        );
+    }
+
+    #[test]
+    fn v041_hest_pcie_aer_sysfs_device_count_alignment() {
+        let ok_collectors = vec![CollectorStatus {
+            name: "pcie_aer".to_string(),
+            status: CollectorState::Ok,
+            detail: None,
+        }];
+        let mut static_aer = FaultEvent::new(
+            "pcie-static-zero",
+            Subsystem::PcieAer,
+            Severity::Info,
+            "PCIE_AER_BASELINE",
+            "Static zero AER",
+        );
+        static_aer.details = json!({"static_zero_aer": true});
+
+        // 1. HEST present + 0 sysfs AER devices -> FirmwareFirst even if static_zero_aer/collector ok!
+        let ff = build_hardware_health(&HardwareHealthInput {
+            events: std::slice::from_ref(&static_aer),
+            collectors_status: &ok_collectors,
+            has_acpi_hest: true,
+            pcie_aer_sysfs_devices: Some(0),
+            ..HardwareHealthInput::default()
+        });
+        assert_eq!(ff.pcie_aer, HealthState::FirmwareFirst);
+
+        // 2. HEST present + >0 sysfs AER devices -> Clean (OS-native AER exposed despite HEST).
+        let clean_hest = build_hardware_health(&HardwareHealthInput {
+            has_acpi_hest: true,
+            pcie_aer_sysfs_devices: Some(4),
+            ..HardwareHealthInput::default()
+        });
+        assert_eq!(clean_hest.pcie_aer, HealthState::Clean);
+
+        // 3. No HEST + >0 sysfs AER devices (even without collector status) -> Clean.
+        let clean_no_hest = build_hardware_health(&HardwareHealthInput {
+            has_acpi_hest: false,
+            pcie_aer_sysfs_devices: Some(2),
+            ..HardwareHealthInput::default()
+        });
+        assert_eq!(clean_no_hest.pcie_aer, HealthState::Clean);
+
+        // 4. Errors ALWAYS beat FirmwareFirst.
+        let fatal_aer = FaultEvent::new(
+            "cper-pcie-1",
+            Subsystem::AcpiCper,
+            Severity::Fatal,
+            "CPER_PCIE_FATAL",
+            "CPER PCIe fatal",
+        );
+        let errs = build_hardware_health(&HardwareHealthInput {
+            events: &[fatal_aer],
+            has_acpi_hest: true,
+            pcie_aer_sysfs_devices: Some(0),
+            ..HardwareHealthInput::default()
+        });
+        assert_eq!(errs.pcie_aer, HealthState::Errors);
+
+        // 5. RT-03: No HEST + 0 sysfs AER devices -> Unavailable even when pcie_aer collector is Ok!
+        let unavail_no_hest = build_hardware_health(&HardwareHealthInput {
+            collectors_status: &ok_collectors,
+            has_acpi_hest: false,
+            pcie_aer_sysfs_devices: Some(0),
+            ..HardwareHealthInput::default()
+        });
+        assert_eq!(unavail_no_hest.pcie_aer, HealthState::Unavailable);
     }
 }
