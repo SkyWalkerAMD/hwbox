@@ -5,9 +5,9 @@
 [English](README.md) | 简体中文
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Version: 0.5.0](https://img.shields.io/badge/Version-0.5.0-brightgreen.svg)](CHANGELOG.md)
+[![Version: 0.6.0](https://img.shields.io/badge/Version-0.6.0-brightgreen.svg)](CHANGELOG.md)
 
-`hwbox` 是面向 Linux 服务器与工作站的单文件静态 Rust 二进制工具。它以极低开销常驻运行，将宕机前的功耗、温度、频率、电压与降频告警遥测持续写入固定大小的本地环形缓冲区（并支持加密认证的远程 UDP 实时镜像）；在机器异常重启后的下次启动早期自动汇聚固件、内核与 BMC 多源证据，按确定性的 **P0–P4** 优先级体系裁决重启根因，并提供一键故障诊断报告与默认脱敏的支持诊断包。
+`hwbox` 是面向 Linux 服务器与工作站的单文件静态 Rust 二进制工具。它以极低开销常驻运行，将宕机前的功耗、温度、频率、电压与降频告警遥测持续写入固定大小的本地环形缓冲区（并支持加密认证的远程 UDP 实时镜像）；在机器异常重启后的下次启动早期自动汇聚固件、内核与 BMC 多源证据，按确定性的 **P0–P4** 优先级体系裁决重启根因，并为运维提供两大一键入口：**`hwbox check`**（装后一键只读健康总览）与 **`hwbox grab`**（一键统一平铺脱敏诊断包）。
 
 ---
 
@@ -31,7 +31,8 @@
 
 - **宕机前飞行记录仪（`hwbox watch`）**：将固定 `256` 字节、带 IEEE 802.3 CRC-32（`0xEDB88320`）校验的遥测帧（`IngestFrameV1`）写入预分配环形文件（`/var/lib/hwbox/blackbox.ring`，默认 `8 MiB` = 32,768 帧，1 Hz 采样可覆盖约 9.1 小时），彻底杜绝日志无限膨胀；可选开启 HMAC-SHA256 认证的远程 UDP 镜像（`364` 字节 `HwboxUdpPacketV1`），在瞬间断电或 VRM 保护跳闸时仍能完整保留临终帧。
 - **启动早期取证采集器（`hwbox collect`）**：每次开机自动运行一次（`hwbox-collect.service`），将固件、内核与 BMC 证据同上一次启动的黑匣子尾部遥测做时间关联，在 `/var/lib/hwbox/incidents/` 下落盘不可变 JSON 事件报告（`report.json`）及有界原始证据快照（单事件总预算 `<= 512 KiB`）。
-- **一键故障诊断与脱敏打包（`hwbox triage` & `hwbox bundle`）**：宕机重启后直接输出裁决结论、启动连续性、硬件复位与 BMC 摘要、临终前 10 秒黑匣子指标和上次启动遗言日志，并可一键导出确定性、默认脱敏的 `.tar.gz` 离线支持诊断包。
+- **装后一键体检与统一打包（`hwbox check` & `hwbox grab`，`v0.6.0+`）**：一条严格只读、零子进程的命令即可一屏查看宿主机就绪度、黑匣子实时帧与最新事件（`hwbox check [--strict --json]`）；一条命令即可生成单层平铺脱敏诊断包（`hwbox grab`，零嵌套 `.tar.gz`），一次性打包在线快照、最近历史事件、完整黑匣子环形文件与纯 Rust `wtmp` 启动历史。
+- **深度诊断与定向打包（`hwbox triage` & `hwbox bundle`）**：宕机重启后直接输出裁决结论、启动连续性、硬件复位与 BMC 摘要、临终前 10 秒黑匣子指标和上次启动遗言日志，并支持按需导出单事件、多事件（`--last`）或仅在线（`--live`）的 `.tar.gz` 诊断包。
 
 ### 永久安全与工程红线保证
 
@@ -68,7 +69,7 @@
             /var/lib/hwbox/receiver/<host>/             /var/lib/hwbox/incidents/<id>/
                   blackbox.ring                           report.json + raw/ (<= 512 KiB)
                                                                         |
-                                                        hwbox triage / analyze / bundle / api
+                                                hwbox check / grab / triage / analyze / bundle / api
 ```
 
 ### P0–P4 根因裁决优先级体系
@@ -149,9 +150,9 @@
 ## 3. 安装部署
 
 每个发布版本均提供 `x86_64` Linux 预编译包及 `SHA256SUMS` 校验清单：
-- RPM 包：`hwbox-0.5.0-1.x86_64.rpm`（CentOS 7.9、Rocky Linux 8/9/10、RHEL 7–10、AlmaLinux）
-- DEB 包：`hwbox_0.5.0-1_amd64.deb`（Debian 12+、Ubuntu 22.04 / 24.04 / 26.04）
-- 静态二进制压缩包：`hwbox-0.5.0-x86_64-unknown-linux-musl.tar.gz`（任意 Linux `x86_64` 内核，零 `glibc` 依赖）
+- RPM 包：`hwbox-0.6.0-1.x86_64.rpm`（CentOS 7.9、Rocky Linux 8/9/10、RHEL 7–10、AlmaLinux）
+- DEB 包：`hwbox_0.6.0-1_amd64.deb`（Debian 12+、Ubuntu 22.04 / 24.04 / 26.04）
+- 静态二进制压缩包：`hwbox-0.6.0-x86_64-unknown-linux-musl.tar.gz`（任意 Linux `x86_64` 内核，零 `glibc` 依赖）
 
 安装前建议先校验 SHA-256：
 
@@ -163,25 +164,25 @@ sha256sum -c SHA256SUMS --ignore-missing
 
 ```bash
 # Rocky Linux 8/9/10 或 RHEL 8+
-sudo dnf install ./hwbox-0.5.0-1.x86_64.rpm
+sudo dnf install ./hwbox-0.6.0-1.x86_64.rpm
 
 # CentOS 7.9
-sudo yum localinstall ./hwbox-0.5.0-1.x86_64.rpm
+sudo yum localinstall ./hwbox-0.6.0-1.x86_64.rpm
 ```
 
 ### 方式 B：DEB 安装（Debian 12 / Ubuntu 22.04–26.04）
 
 ```bash
-sudo apt install ./hwbox_0.5.0-1_amd64.deb
+sudo apt install ./hwbox_0.6.0-1_amd64.deb
 # 或直接使用 dpkg（零外部运行时依赖）：
-sudo dpkg -i ./hwbox_0.5.0-1_amd64.deb
+sudo dpkg -i ./hwbox_0.6.0-1_amd64.deb
 ```
 
 ### 方式 C：静态 musl 压缩包（`install.sh` / `uninstall.sh`）
 
 ```bash
-tar -xzf hwbox-0.5.0-x86_64-unknown-linux-musl.tar.gz
-cd hwbox-0.5.0-x86_64-unknown-linux-musl
+tar -xzf hwbox-0.6.0-x86_64-unknown-linux-musl.tar.gz
+cd hwbox-0.6.0-x86_64-unknown-linux-musl
 
 # 安装 /usr/bin/hwbox、/etc/hwbox 示例配置、状态目录、systemd 单元、
 # 按版本自适应的加固 drop-in 及 85-hwbox.preset 预设。
@@ -233,9 +234,8 @@ sudo systemctl start hwbox-watch.service
 sudo systemctl enable hwbox-collect.service
 sudo systemctl enable --now hwbox-watch.service
 
-# 检查服务状态与零子进程宿主机就绪度
-systemctl status hwbox-watch.service
-sudo hwbox doctor
+# 一条命令验收服务状态、黑匣子实时帧与宿主机取证就绪度
+sudo hwbox check
 ```
 
 > **提示**：`hwbox-receiver.service` 仅需在集中接收远程 UDP 黑匣子镜像的汇聚节点上启用（见[第 7 节](#7-远程-udp-镜像与集中接收端hwbox-receiverservice)），普通计算节点保持默认禁用即可。
@@ -244,48 +244,148 @@ sudo hwbox doctor
 
 ## 4. 3 分钟快速上手
 
-### 第一步：检查宿主机取证就绪度（`hwbox doctor`）
+日常运维只需记住**两条命令**：用 **`hwbox check`** 一键体检装后状态，用 **`hwbox grab`** 一键导出全量支持诊断包。
 
-启动 `hwbox-watch.service` 后立即运行 `hwbox doctor`，确认 IPMI、ACPI BERT、pstore、kdump、持久化 `journald`、EDAC、PCIe AER、watchdog、lockdown 以及遥测数据源链路的健康状态：
+### 第一步：装后一键健康体检（`hwbox check`）
+
+安装并启动 `hwbox-watch.service` 后，直接执行 `hwbox check`，一屏查看宿主机运行状态、黑匣子实时写入帧、当前生效遥测源、最新事件摘要与 `doctor` 告警（严格只读、默认零子进程、零读取 `psk_file`）：
 
 ```bash
-sudo hwbox doctor
+# 终端一屏健康总览
+sudo hwbox check
+
+# 自动化 / Ansible / CI 严格门禁（退出码 0 = 健康，退出码 2 = 严格门禁未通过）
+sudo hwbox check --strict --json
 ```
 
-如发现缺失项（例如未开启 `journald` 持久化存储或未加载 `ipmi_si` 模块），`doctor` 会直接给出可执行的修复建议。推荐的服务器 BIOS/UEFI RAS 配置请参考 [docs/BIOS-GUIDE.md](docs/BIOS-GUIDE.md)。
+- 传入 `-v` / `--verbose` 可展开全部 `[OK]` 与 `[INFO]` 检查项；传入 `--frames 0` 可隐藏尾部帧明细表；传入 `--test-providers` 可主动实测外部 `exec-json` 探针。
+- 若存在缺失项（例如未开启 `journald` 持久化或未加载 `ipmi_si`），`check` 会直接给出可执行修复命令。服务器 BIOS/UEFI RAS 推荐设置请参考 [docs/BIOS-GUIDE.md](docs/BIOS-GUIDE.md)。
 
-### 第二步：确认黑匣子正在实时写入（`hwbox api status --api 1`）
+### 第二步：一键统一支持诊断包（`hwbox grab`）
 
-检查 `hwbox-watch.service` 是否已持续向 `/var/lib/hwbox/blackbox.ring` 写入有效帧：
+无论机器刚刚经历异常重启、当前运行不稳但尚未重启，还是刚装好机需要留存基线快照，统一只需执行**一条命令**：
 
 ```bash
-sudo hwbox api status --api 1
+sudo hwbox grab
 ```
 
-关注输出中的 `"ok":true`、`"ring_exists":true`、递增的 `"last_seq"`、较小的 `"last_frame_age_s"`（通常为 `0`–`2` 秒）以及 `"provider_state":"ok"`。
+- **单层平铺 `.tar.gz` 归档（绝对零嵌套 `.tar.gz`）**：默认在 `/tmp/hwbox-grab-<YYYYMMDDTHHMMSSZ>.tar.gz` 生成确定性压缩包，一站式汇总 `GRAB_SUMMARY.txt`、`manifest.json`（`GrabManifestV1`）、当前主机在线快照（`live/`）、最近 `3` 次历史事件（`incidents/`）、完整 `blackbox.ring` 及启动清单（`raw/blackbox_full.ring`、`raw/blackbox_boots.txt`）、纯 Rust `/var/log/wtmp` 开关机历史（`raw/boot_history.txt`）以及脱敏配置（`doctor.json`、`api_status.json`、`config_redacted.toml`、`providers_redacted/*.toml`）。
+- **智能自动采集与 0 事件平滑兼容**：若节点已有历史状态或崩溃残留且当前启动尚未采集，`grab` 会自动幂等采集一次；若是全新空白节点则平滑输出 `incident_count = 0`（传入 `--no-collect` 则保证严格零写入）。
+- **安全默认项**：默认脱敏主机名与序列号（`--redact`），指定 `--raw-id` 时自动将压缩包权限锁定为 `0600`，终端输出紧凑诊断卡片与 SHA-256 校验值，且**绝不**打开或读取 `remote_udp.psk_file`。可通过 `/etc/hwbox/hwbox.toml` 的 `[bundle]` 段自定义默认值（见[第 5.2 节](#52-hwbox-grab--一键统一单层支持诊断包v060)）。
 
-### 第三步：异常重启后的 2 步标准排查流程
+### 第三步：深度交互排障（进阶子命令）
 
-每当机器发生非预期重启，只需执行两条命令：
+如需在终端交互式深挖单个事件或回放历史环形文件，所有原有专业命令完全保留：
 
 ```bash
-# 1. 在终端直接查看 6 大模块的一键根因诊断报告
+# 终端 6 大模块一键宕机后根因诊断
 sudo hwbox triage
 
-# 2. 导出安全、自包含且默认脱敏的离线支持诊断包（.tar.gz）
-sudo hwbox bundle --redact
-```
+# 离线多启动黑匣子环形文件回放
+sudo hwbox analyze --ring /var/lib/hwbox/blackbox.ring --list-boots
 
-- `hwbox triage` 在当前启动尚未采集时会自动执行一次幂等采集（否则严格零写入只读），依次呈现根因裁决、启动连续性、硬件复位与 BMC 摘要、临终前 10 秒黑匣子遥测、上次启动尾部日志与 `doctor` 告警。
-- `hwbox bundle --redact` 将 `SUMMARY.txt`、`report.json`、有界 `raw/` 证据快照、`doctor.json`、`api_status.json` 及脱敏配置打包为确定性 `.tar.gz` 压缩包（例如 `hwbox-bundle-redacted-host-<incident_id>.tar.gz`），并在输出中附带 SHA-256 校验值与一键检视命令。若遇到连续多次重启故障或机器尚未重启但已出现不稳定征兆，可直接使用 `sudo hwbox bundle --last 5 --redact` 或 `sudo hwbox bundle --live --redact`（详见[第 5.2 节](#52-hwbox-bundle--全场景一键离线支持诊断包)）。
+# 自动化单行 JSON 接口（hwbox-api-v1）
+sudo hwbox api status --api 1
+```
 
 ---
 
 ## 5. 完整命令手册
 
-所有子命令均支持 `-h` / `--help`，顶层命令支持 `hwbox --version`（`-V`）。
+所有子命令均支持 `-h` / `--help`。顶层 `hwbox --help` 将 **`QUICK COMMANDS (Recommended)`**（`grab`、`check`）置顶于 **`CORE & ADVANCED COMMANDS`** 之上，`hwbox --version`（`-V`）打印版本号。
 
-### 5.1 `hwbox triage` — 一键宕机后根因诊断报告
+### 5.1 `hwbox check` — 一键只读健康总览（`v0.6.0+`）
+
+```bash
+sudo hwbox check [-n|--frames <0..20>] [--test-providers] [-v|--verbose] [--strict] [--json] [--config PATH] [--state-dir DIR]
+```
+
+| 选项 | 说明 |
+| :--- | :--- |
+| `-n`、`--frames <0..20>` | 显示当前最新启动周期内黑匣子尾部帧的数量（默认 `5`；`0` 隐藏明细表；`> 20` 报错拒绝）。 |
+| `--test-providers` | 按需主动实测已启用的 `providers.d/*.toml` 外部探针（默认 `false`：**严格零子进程**）。 |
+| `-v`、`--verbose` | 展开显示所有 `[OK]` 与 `[INFO]` 项（默认仅显示计数汇总以及 `[WARN]`/`[FAIL]` 项与修复提示）。 |
+| `--strict` | 自动化健康门禁：仍完整输出文本或 JSON 报告，当 `strict_ok == true` 时返回退出码 **`0`**，任一严格条件不满足时返回退出码 **`2`**。 |
+| `--json` | 向 `stdout` 输出单行紧凑 `CheckReportV1` JSON（[schemas/check-report-v1.schema.json](schemas/check-report-v1.schema.json)），完成时 **`stderr` 严格为 0 字节**。 |
+| `--config <PATH>` | 指定配置文件路径（覆盖 `/etc/hwbox/hwbox.toml`）。 |
+| `--state-dir <DIR>` | 指定状态目录（覆盖 `/var/lib/hwbox`）。 |
+
+**一屏 4 大模块、自动化退出码与安全保证**：
+- **4 大输出模块**：
+  1. `=== HWBOX CHECK (v<ver>) ===`：宿主机、内核版本、运行时间、Watch Ring（存在性、有效帧数、最新帧间隔、跳过标记帧后的 `active_provider` 与 `provider_state`）以及 `systemd_units` 启用状态。
+  2. `=== LIVE TELEMETRY & TAIL ===`：最近 10 秒 `BlackboxTailSummary`（自动检测本机 `/proc/cmdline` 的 `idle=poll` 并在 `Load Waveform:` 行标注 `(host /proc/cmdline idle=poll applied)`），并在 `--frames > 0` 时附带最新 `N` 帧遥测表。
+  3. `=== LATEST INCIDENT ===`：单行最新事件摘要（`id | priority category | attr | oc | sdc | summary`）或 `none recorded`。
+  4. `=== READINESS & PROVIDERS ===`：`Summary: OK=.. INFO=.. WARN=.. FAIL=..`、`[WARN]`/`[FAIL]` 告警及修复提示（`--verbose` 展开全部）、紧凑遥测数据源链，以及启用 `--test-providers` 时的外部探针实测结果。
+- **`--strict` 退出码约定**：
+  - **`0`**：健康通过（`strict_ok == true`、`strict_reasons == []`），或未指定 `--strict` 且正常执行完毕。
+  - **`2`**：`--strict` 门禁未通过（`strict_ok == false`）。触发条件包括：存在 `doctor_fail_count > 0`、`systemd_units` 为 `warn`/`fail`（`systemd_units_not_enabled`）、`blackbox.ring` 缺失/为空/无有效挂钟时间戳，或最新帧过期（`last_frame_age_s > 30`）。
+  - **`1`**：CLI 参数非法（如 `--frames 21`）或不可恢复的运行错误。
+- **零写入 / 零子进程 / 零 PSK 读取保证**：绝不向 `state_dir` 写入任何文件；未传 `--test-providers` 时**零子进程**；对 `remote_udp.psk_file` 严格仅做元数据检查（零 `open()`/`read()`）。
+
+---
+
+### 5.2 `hwbox grab` — 一键统一单层支持诊断包（`v0.6.0+`）
+
+```bash
+sudo hwbox grab [-o PATH] [--last <0..10>] [--no-full-ring] [--no-collect] [--redact|--raw-id] [-q|--quiet] [--json] [--config PATH] [--state-dir DIR]
+```
+
+| 选项 | 说明 |
+| :--- | :--- |
+| `-o`、`--output <PATH>` | 显式指定输出 `.tar.gz` 路径（拒绝已存在的符号链接目标及父级符号链接目录）。缺省时默认写入 `<default_output_dir>/hwbox-grab-<YYYYMMDDTHHMMSSZ>.tar.gz`（脱敏模式，文件名不含主机名），开启 `--raw-id` 时写入 `<default_output_dir>/hwbox-grab-<host>-<YYYYMMDDTHHMMSSZ>.tar.gz`（Unix 权限 `0600`；默认目录 `/tmp/`）。 |
+| `--last <0..10>` | 打包最近最多 `N` 条有效历史事件（`0` 跳过历史事件；上限 `10`；默认取 `[bundle].default_last = 3`）。 |
+| `--no-full-ring` | 不附带 `raw/blackbox_full.ring` 与 `raw/blackbox_boots.txt`（覆盖 `[bundle].default_full_ring = true`）。 |
+| `--no-collect` | 严格只读模式：绝不触发自动采集，绝不修改 `incidents/`、`last_boot_id`、`prev_boot_id` 或 `kdump_ownership.json`。 |
+| `--redact` | **默认模式**（取 `[bundle].default_redact = true`）。统一脱敏主机名（`REDACTED-HOST`）、序列号、`boot_history.txt` 中的 `ut_host` 以及含序列号的二进制表（附 `REDACTION_NOTICE.txt`）。与 `--raw-id` 互斥。 |
+| `--raw-id` | 保留原始主机名与硬件序列号供内部机房排查，并在 Unix 上强制将输出 `.tar.gz` 权限设为 `0600`。与 `--redact` 互斥。 |
+| `-q`、`--quiet` | 省略终端紧凑诊断卡片，仅保留简洁的输出路径、大小与 `sha256` 摘要（创建失败时仍在 stderr 报错并返回非零退出码）。 |
+| `--json` | 向 `stdout` 输出单行紧凑 `GrabResultV1` JSON（含 `ok`、`output_path`、`archive_root`、`size_bytes`、`sha256`、`incident_count`、`latest_verdict`、`active_provider`、`warnings` 等），成功时 stderr 为 0 字节。 |
+| `--config <PATH>` | 指定配置文件路径（覆盖 `/etc/hwbox/hwbox.toml`）。 |
+| `--state-dir <DIR>` | 指定状态目录（覆盖 `/var/lib/hwbox`）。 |
+
+#### `[bundle]` 默认配置项（`/etc/hwbox/hwbox.toml`）
+
+```toml
+[bundle]
+default_last = 3            # 默认打包最近 N 条历史事件（0..=10）
+default_full_ring = true    # 默认附带 raw/blackbox_full.ring（<= 16 MiB）与 blackbox_boots.txt
+default_redact = true       # 默认安全脱敏主机名与序列号
+default_output_dir = "/tmp" # 自动命名压缩包输出目录（禁止为空或含 '..'）
+```
+
+#### 单层平铺归档目录结构（零嵌套 `.tar.gz`）
+
+每个 `hwbox grab` 归档均使用确定性元数据（`mtime=0`、`uid=0`、`gid=0`），解压后直接展开为清晰的单层目录树：
+
+```text
+hwbox-grab-<YYYYMMDDTHHMMSSZ>/
+├── GRAB_SUMMARY.txt                # 5 大板块总览：宿主机与采集、最近事件、在线快照与 SDC、在线黑匣子尾部、Doctor 告警
+├── manifest.json                   # GrabManifestV1（schemas/grab-manifest-v1.schema.json，mode="unified_grab"）
+├── doctor.json                     # 零子进程、零 PSK 读取的宿主机就绪度快照
+├── api_status.json                 # 只读黑匣子环与事件库状态
+├── config_redacted.toml            # 脱敏后的 hwbox.toml（仅记录 PSK 路径与权限位；零读取 psk_file）
+├── providers_redacted/*.toml       # 脱敏后的 drop-in 数据源配置
+├── REDACTION_NOTICE.txt            # 仅当 --redact 剔除二进制序列号表或损坏/超限 pstore 文件时存在
+├── live/
+│   ├── LIVE_SUMMARY.txt            # 在线主机诊断摘要
+│   ├── live_report.json            # LiveSnapshotV1
+│   └── raw/                        # 可选 live_kernel_tail.log、mcelog_tail.log、blackbox_live_tail.ring
+├── incidents/
+│   └── <incident_id>/              # 最近 N 条有效历史事件（0..=10）
+│       ├── SUMMARY.txt
+│       ├── report.json             # IncidentReport（schemas/report-v1.schema.json）
+│       └── raw/*
+└── raw/
+    ├── blackbox_full.ring          # 完整环形文件（<= 16 MiB、非符号链接），除非指定 --no-full-ring 或缺失
+    ├── blackbox_boots.txt          # blackbox_full.ring 的多启动周期清单
+    └── boot_history.txt            # 纯 Rust 解析 /var/log/wtmp 的最近开关机历史（最多 15 条，零子进程）
+```
+
+> **绝对零读取 PSK 密钥防泄漏保证**：与 `hwbox bundle` 完全一致，无论传入何种选项（包括 `--raw-id`），`hwbox grab` **绝不**打开或读取 `remote_udp.psk_file`。当节点尚无历史事件、缺少 `blackbox.ring` 或无 `/var/log/wtmp` 时，均平滑成功并将提示记录在 `manifest.json` 的 `warnings` 数组中。
+
+---
+
+### 5.3 `hwbox triage` — 一键宕机后根因诊断报告
 
 ```bash
 sudo hwbox triage [OPTIONS]
@@ -313,7 +413,7 @@ sudo hwbox triage [OPTIONS]
 
 ---
 
-### 5.2 `hwbox bundle` — 全场景一键离线支持诊断包
+### 5.4 `hwbox bundle` — 全场景一键离线支持诊断包
 
 ```bash
 sudo hwbox bundle [latest|<incident_id>] [OPTIONS]
@@ -356,7 +456,7 @@ sudo hwbox bundle [latest|<incident_id>] [OPTIONS]
 
 ---
 
-### 5.3 `hwbox analyze` — 事件报告与离线环形文件深度分析
+### 5.5 `hwbox analyze` — 事件报告与离线环形文件深度分析
 
 `hwbox analyze` 提供两种严格只读模式：**事件报告分析** 与 **直接 `.ring` 环形文件离线解析**。
 
@@ -403,7 +503,7 @@ sudo hwbox analyze --ring /var/lib/hwbox/blackbox.ring --boot-hash 0x1a2b3c4d5e6
 
 ---
 
-### 5.4 `hwbox collect` — 启动早期取证采集器
+### 5.6 `hwbox collect` — 启动早期取证采集器
 
 ```bash
 sudo hwbox collect [--config PATH] [--force] [--no-raw-snapshots] [--state-dir DIR]
@@ -429,7 +529,7 @@ sudo hwbox collect [--config PATH] [--force] [--no-raw-snapshots] [--state-dir D
 
 ---
 
-### 5.5 `hwbox doctor` — 宿主机就绪度与数据源验证
+### 5.7 `hwbox doctor` — 宿主机就绪度与数据源验证
 
 ```bash
 sudo hwbox doctor [--config PATH] [--json] [--state-dir DIR] [--test-providers]
@@ -447,7 +547,7 @@ sudo hwbox doctor [--config PATH] [--json] [--state-dir DIR] [--test-providers]
 
 ---
 
-### 5.6 `hwbox events` — 跨事件硬件告警检索
+### 5.8 `hwbox events` — 跨事件硬件告警检索
 
 ```bash
 sudo hwbox events [--subsystem NAME] [--severity LEVEL] [--limit N] [--state-dir DIR] [--config PATH]
@@ -466,7 +566,7 @@ sudo hwbox events --subsystem memory_edac --severity error --limit 20
 
 ---
 
-### 5.7 `hwbox api` — 稳定单行 JSON 自动化接口
+### 5.9 `hwbox api` — 稳定单行 JSON 自动化接口
 
 ```bash
 sudo hwbox api <version|status|latest|list|report> --api <V> [OPTIONS]
@@ -495,7 +595,7 @@ sudo hwbox api report --api 1 --incident latest
 
 ---
 
-### 5.8 `hwbox watch` — 持续遥测黑匣子守护进程
+### 5.10 `hwbox watch` — 持续遥测黑匣子守护进程
 
 ```bash
 sudo hwbox watch [--config PATH] [--once] [--state-dir DIR]
@@ -508,7 +608,7 @@ sudo hwbox watch [--config PATH] [--once] [--state-dir DIR]
 
 ---
 
-### 5.9 `hwbox receiver` — 多主机认证远程 UDP 接收端
+### 5.11 `hwbox receiver` — 多主机认证远程 UDP 接收端
 
 ```bash
 sudo hwbox receiver [OPTIONS]
@@ -824,7 +924,7 @@ python3 tests/validate_schemas.py
 - [docs/BIOS-GUIDE.md](docs/BIOS-GUIDE.md) — 服务器 BIOS/UEFI RAS、WHEA/APEI BERT、pstore、watchdog 与 BMC SEL 推荐配置指南
 - [docs/API.md](docs/API.md) — 自动化 CLI API v1 协议规范与错误码定义
 - [docs/PROVIDER-PROTOCOL.md](docs/PROVIDER-PROTOCOL.md) — 通道 A（`exec-json`）与通道 B（`hwbox-ingest-v1` Unix 数据报）协议参考
-- [schemas/report-v1.schema.json](schemas/report-v1.schema.json)、[schemas/event-v1.schema.json](schemas/event-v1.schema.json)、[schemas/hwbox-api-v1.schema.json](schemas/hwbox-api-v1.schema.json) — JSON Schema 定义
+- [schemas/report-v1.schema.json](schemas/report-v1.schema.json)、[schemas/event-v1.schema.json](schemas/event-v1.schema.json)、[schemas/hwbox-api-v1.schema.json](schemas/hwbox-api-v1.schema.json)、[schemas/grab-manifest-v1.schema.json](schemas/grab-manifest-v1.schema.json)、[schemas/check-report-v1.schema.json](schemas/check-report-v1.schema.json) — Draft-07 JSON Schema 定义
 - [schemas/ingest-v1.h](schemas/ingest-v1.h)、[schemas/udp-v1.h](schemas/udp-v1.h) — C ABI 线协议头文件
 - [CHANGELOG.md](CHANGELOG.md) — 完整版本变更日志
 

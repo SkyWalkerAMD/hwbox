@@ -100,6 +100,24 @@ impl TelemetryManager {
         Self::with_dropins_readonly(cfg, dropins, clock)
     }
 
+    /// Construct a non-binding read-only `TelemetryManager` respecting `sysfs.is_custom_root()`:
+    /// under a custom sysfs/fixture root, skips probing real host `/usr/bin/turbostat` and
+    /// `/usr/bin/sensors` binaries for strict hermetic isolation.
+    pub fn new_readonly_for_sysfs(
+        cfg: &HwboxConfig,
+        sysfs: &dyn SysfsAccess,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        let dropins = load_dropin_providers(&cfg.providers_dirs);
+        Self::build_inner(
+            cfg,
+            dropins,
+            clock,
+            IngestReceiver::new_readonly(&cfg.run_dir, cfg.ingest_stale_timeout_ms),
+            !sysfs.is_custom_root(),
+        )
+    }
+
     /// Construct a `TelemetryManager` with an explicit list of drop-in provider configs
     /// (binding `<run_dir>/ingest.sock` on Unix).
     pub fn with_dropins(
@@ -137,6 +155,16 @@ impl TelemetryManager {
         clock: Arc<dyn Clock>,
         ingest: IngestReceiver,
     ) -> Self {
+        Self::build_inner(cfg, dropins, clock, ingest, true)
+    }
+
+    fn build_inner(
+        cfg: &HwboxConfig,
+        dropins: Vec<DropinProviderConfig>,
+        clock: Arc<dyn Clock>,
+        ingest: IngestReceiver,
+        allow_host_bin_probe: bool,
+    ) -> Self {
         let mut enabled_dropins: Vec<DropinProviderConfig> =
             dropins.into_iter().filter(|d| d.enabled).collect();
         enabled_dropins.sort_by_key(|d| d.priority);
@@ -146,8 +174,11 @@ impl TelemetryManager {
             ingest,
             dropins: enabled_dropins,
             dropin_last_detail: BTreeMap::new(),
-            turbostat: TurbostatProvider::new(cfg.enable_turbostat, cfg.watch_interval_ms),
-            sensors: SensorsProvider::new(cfg.enable_sensors),
+            turbostat: TurbostatProvider::new(
+                cfg.enable_turbostat && allow_host_bin_probe,
+                cfg.watch_interval_ms,
+            ),
+            sensors: SensorsProvider::new(cfg.enable_sensors && allow_host_bin_probe),
             native: NativeLinuxProvider::new(),
             backfill_from_native_linux: cfg.telemetry.backfill_from_native_linux,
             last_active_kind: PROVIDER_UNKNOWN,
@@ -188,7 +219,7 @@ impl TelemetryManager {
         let native_detail = format!(
             "pure-rust sysfs ({sensor_summary}; backfill_from_native_linux={backfill_state})"
         );
-        self.discover_status_inner(native_detail)
+        self.discover_status_inner(native_detail, sysfs.is_custom_root())
     }
 
     /// Report availability, active state, and diagnostic detail for all 5 provider levels.
@@ -202,10 +233,14 @@ impl TelemetryManager {
         let native_detail = format!(
             "pure-rust sysfs hwmon/powercap/cpufreq/procfs (backfill_from_native_linux={backfill_state})"
         );
-        self.discover_status_inner(native_detail)
+        self.discover_status_inner(native_detail, false)
     }
 
-    fn discover_status_inner(&self, native_detail: String) -> Vec<ProviderStatusInfo> {
+    fn discover_status_inner(
+        &self,
+        native_detail: String,
+        custom_root: bool,
+    ) -> Vec<ProviderStatusInfo> {
         let mut out = Vec::new();
 
         // Level 1: Ingest
@@ -269,21 +304,47 @@ impl TelemetryManager {
         }
 
         // Level 3: Turbostat
+        let (turbostat_avail, turbostat_active, turbostat_detail) = if custom_root {
+            (
+                false,
+                false,
+                "unavailable under custom sysfs_root".to_string(),
+            )
+        } else {
+            (
+                self.turbostat.is_available(),
+                self.last_active_kind == PROVIDER_TURBOSTAT,
+                self.turbostat.detail().to_string(),
+            )
+        };
         out.push(ProviderStatusInfo {
             name: "turbostat".to_string(),
             kind: PROVIDER_TURBOSTAT,
-            available: self.turbostat.is_available(),
-            active: self.last_active_kind == PROVIDER_TURBOSTAT,
-            detail: self.turbostat.detail().to_string(),
+            available: turbostat_avail,
+            active: turbostat_active,
+            detail: turbostat_detail,
         });
 
         // Level 4: Sensors supplement
+        let (sensors_avail, sensors_active, sensors_detail) = if custom_root {
+            (
+                false,
+                false,
+                "unavailable under custom sysfs_root".to_string(),
+            )
+        } else {
+            (
+                self.sensors.is_available(),
+                self.last_active_kind == PROVIDER_SENSORS || self.sensors_supplemented_last,
+                self.sensors.detail().to_string(),
+            )
+        };
         out.push(ProviderStatusInfo {
             name: "sensors".to_string(),
             kind: PROVIDER_SENSORS,
-            available: self.sensors.is_available(),
-            active: self.last_active_kind == PROVIDER_SENSORS || self.sensors_supplemented_last,
-            detail: self.sensors.detail().to_string(),
+            available: sensors_avail,
+            active: sensors_active,
+            detail: sensors_detail,
         });
 
         // Level 5: Native Linux sysfs
@@ -1552,6 +1613,42 @@ mod tests {
         let res = tm.sample_into_frame_interruptible(&mut frame, &sysfs, Some(stop.as_ref()));
         assert_eq!(res, None);
         assert_eq!(frame.provider_kind, PROVIDER_UNKNOWN);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_sysfs_root_marks_turbostat_and_sensors_unavailable_hermetically() {
+        use hwbox_os::sysfs::RealSysfs;
+
+        let dir = temp_dir("tm-custom-root");
+        let sysroot = dir.join("sysroot");
+        fs::create_dir_all(&sysroot).expect("mkdir sysroot");
+        let sysfs = RealSysfs::with_root(&sysroot);
+        assert!(sysfs.is_custom_root());
+
+        let mut cfg = test_cfg(dir.join("run"));
+        cfg.enable_turbostat = true;
+        cfg.enable_sensors = true;
+        let clock = Arc::new(MockClock::from_secs(1_796_400_000, 100));
+
+        let tm = TelemetryManager::new_readonly_for_sysfs(&cfg, &sysfs, clock);
+        let status = tm.discover_status_with_sysfs(&sysfs);
+        let turbo = status
+            .iter()
+            .find(|p| p.name == "turbostat")
+            .expect("turbostat status");
+        assert!(!turbo.available);
+        assert!(!turbo.active);
+        assert!(turbo.detail.contains("custom sysfs_root"));
+
+        let sensors = status
+            .iter()
+            .find(|p| p.name == "sensors")
+            .expect("sensors status");
+        assert!(!sensors.available);
+        assert!(!sensors.active);
+        assert!(sensors.detail.contains("custom sysfs_root"));
 
         let _ = fs::remove_dir_all(&dir);
     }

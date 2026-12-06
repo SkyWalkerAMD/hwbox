@@ -5,9 +5,9 @@
 English | [简体中文](README.zh-CN.md)
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Version: 0.5.0](https://img.shields.io/badge/Version-0.5.0-brightgreen.svg)](CHANGELOG.md)
+[![Version: 0.6.0](https://img.shields.io/badge/Version-0.6.0-brightgreen.svg)](CHANGELOG.md)
 
-`hwbox` is a single static Rust binary for Linux servers and workstations. It runs continuously with minimal overhead to record pre-crash power, thermal, clock, voltage, and throttle telemetry into a fixed-size local ring buffer (and optional remote authenticated UDP mirrors), automatically harvests multi-source firmware and kernel evidence on the next boot, classifies why a machine rebooted across a deterministic **P0–P4** hierarchy, and produces a one-command triage report or redacted support bundle.
+`hwbox` is a single static Rust binary for Linux servers and workstations. It runs continuously with minimal overhead to record pre-crash power, thermal, clock, voltage, and throttle telemetry into a fixed-size local ring buffer (and optional remote authenticated UDP mirrors), automatically harvests multi-source firmware and kernel evidence on the next boot, classifies why a machine rebooted across a deterministic **P0–P4** hierarchy, and gives operators two one-command entry points: **`hwbox check`** (instant read-only health dashboard) and **`hwbox grab`** (unified single-layer redacted support bundle).
 
 ---
 
@@ -31,7 +31,8 @@ When a Linux server suddenly resets under load, critical clues are scattered acr
 
 - **Pre-crash flight recorder (`hwbox watch`)**: Writes fixed-size 256-byte IEEE 802.3 CRC-32 (`0xEDB88320`) verified frames (`IngestFrameV1`) into a pre-allocated ring file (`/var/lib/hwbox/blackbox.ring`, default `8 MiB` = 32,768 frames, ~9.1 hours at 1 Hz) with zero unbounded log growth, plus optional HMAC-SHA256 authenticated remote UDP mirroring (`364 B` `HwboxUdpPacketV1`) that survives instantaneous PSU/VRM trips.
 - **Early-boot forensic collector (`hwbox collect`)**: Runs once per boot (`hwbox-collect.service`), correlates firmware/kernel/BMC evidence against the previous boot's blackbox tail, and stores an immutable JSON incident report (`report.json`) plus bounded raw evidence snapshots (`<= 512 KiB` total per incident) under `/var/lib/hwbox/incidents/`.
-- **One-click post-crash workflow (`hwbox triage` & `hwbox bundle`)**: Immediately summarizes the verdict, boot continuity, hardware reset status, pre-death blackbox metrics, and previous-boot kernel/journal tail, and exports a deterministic, safe-by-default redacted `.tar.gz` support archive.
+- **One-command health check & unified capture (`hwbox check` & `hwbox grab`, `v0.6.0+`)**: Verify host readiness, active watch ring telemetry, and latest incident status in one strictly read-only, zero-subprocess command (`hwbox check [--strict --json]`), or capture a flat single-layer redacted support bundle (`hwbox grab`) containing live diagnostics, recent incidents, full blackbox ring, and pure-Rust `wtmp` boot history with zero nested `.tar.gz` archives.
+- **Deep post-crash workflow (`hwbox triage` & `hwbox bundle`)**: Immediately summarizes the verdict, boot continuity, hardware reset status, pre-death blackbox metrics, and previous-boot kernel/journal tail, and exports targeted single-incident, multi-incident (`--last`), or live-only (`--live`) `.tar.gz` archives.
 
 ### Permanent Safety & Operational Guarantees
 
@@ -68,7 +69,7 @@ When a Linux server suddenly resets under load, critical clues are scattered acr
             /var/lib/hwbox/receiver/<host>/           /var/lib/hwbox/incidents/<id>/
                   blackbox.ring                         report.json + raw/ (<= 512 KiB)
                                                                       |
-                                                      hwbox triage / analyze / bundle / api
+                                              hwbox check / grab / triage / analyze / bundle / api
 ```
 
 ### P0–P4 Root-Cause Verdict Hierarchy
@@ -149,9 +150,9 @@ For deeper internals, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs
 ## 3. Installation
 
 Pre-built release assets are published for `x86_64` Linux along with `SHA256SUMS`:
-- RPM: `hwbox-0.5.0-1.x86_64.rpm` (CentOS 7.9, Rocky Linux 8/9/10, RHEL 7–10, AlmaLinux)
-- DEB: `hwbox_0.5.0-1_amd64.deb` (Debian 12+, Ubuntu 22.04 / 24.04 / 26.04)
-- Static tarball: `hwbox-0.5.0-x86_64-unknown-linux-musl.tar.gz` (any Linux `x86_64` kernel, zero glibc dependency)
+- RPM: `hwbox-0.6.0-1.x86_64.rpm` (CentOS 7.9, Rocky Linux 8/9/10, RHEL 7–10, AlmaLinux)
+- DEB: `hwbox_0.6.0-1_amd64.deb` (Debian 12+, Ubuntu 22.04 / 24.04 / 26.04)
+- Static tarball: `hwbox-0.6.0-x86_64-unknown-linux-musl.tar.gz` (any Linux `x86_64` kernel, zero glibc dependency)
 
 Always verify checksums first:
 
@@ -163,25 +164,25 @@ sha256sum -c SHA256SUMS --ignore-missing
 
 ```bash
 # Rocky Linux 8/9/10 or RHEL 8+
-sudo dnf install ./hwbox-0.5.0-1.x86_64.rpm
+sudo dnf install ./hwbox-0.6.0-1.x86_64.rpm
 
 # CentOS 7.9
-sudo yum localinstall ./hwbox-0.5.0-1.x86_64.rpm
+sudo yum localinstall ./hwbox-0.6.0-1.x86_64.rpm
 ```
 
 ### Option B: DEB Package (Debian 12 / Ubuntu 22.04–26.04)
 
 ```bash
-sudo apt install ./hwbox_0.5.0-1_amd64.deb
+sudo apt install ./hwbox_0.6.0-1_amd64.deb
 # Or with dpkg directly (zero external runtime dependencies):
-sudo dpkg -i ./hwbox_0.5.0-1_amd64.deb
+sudo dpkg -i ./hwbox_0.6.0-1_amd64.deb
 ```
 
 ### Option C: Static musl Tarball (`install.sh` / `uninstall.sh`)
 
 ```bash
-tar -xzf hwbox-0.5.0-x86_64-unknown-linux-musl.tar.gz
-cd hwbox-0.5.0-x86_64-unknown-linux-musl
+tar -xzf hwbox-0.6.0-x86_64-unknown-linux-musl.tar.gz
+cd hwbox-0.6.0-x86_64-unknown-linux-musl
 
 # Install /usr/bin/hwbox, /etc/hwbox examples, state dirs, systemd units,
 # version-conditional hardening drop-ins, and 85-hwbox.preset.
@@ -233,9 +234,8 @@ sudo systemctl start hwbox-watch.service
 sudo systemctl enable hwbox-collect.service
 sudo systemctl enable --now hwbox-watch.service
 
-# Verify service health and zero-subprocess doctor readiness
-systemctl status hwbox-watch.service
-sudo hwbox doctor
+# Verify service health, live blackbox ring, and host readiness in one command
+sudo hwbox check
 ```
 
 > **Note**: `hwbox-receiver.service` is only needed on a central collection host receiving remote UDP mirrors (see [Section 7](#7-remote-udp-mirroring--central-receiver-hwbox-receiverservice)). Leave it disabled on regular compute nodes.
@@ -244,48 +244,148 @@ sudo hwbox doctor
 
 ## 4. Quick Start (3-Minute Onboarding)
 
-### Step 1: Verify Host Readiness (`hwbox doctor`)
+For everyday operations, you only need **two commands**: **`hwbox check`** to verify deployment health, and **`hwbox grab`** to capture everything for support or post-crash analysis.
 
-Run `hwbox doctor` right after enabling `hwbox-watch.service` to verify kernel/firmware forensic sources (IPMI, ACPI BERT, pstore, kdump, persistent journald, EDAC, PCIe AER, watchdog, lockdown) and telemetry provider discovery:
+### Step 1: Post-Install One-Command Health Check (`hwbox check`)
+
+Right after installing and starting `hwbox-watch.service`, run `hwbox check` to verify host readiness, live blackbox ring recording, active telemetry provider, latest incident summary, and any `doctor` warnings in a single read-only screen (0 subprocesses by default, 0 reads on `psk_file`):
 
 ```bash
-sudo hwbox doctor
+# Human one-screen health dashboard
+sudo hwbox check
+
+# Automation / Ansible / CI readiness gate (exit 0 = healthy, exit 2 = strict failure)
+sudo hwbox check --strict --json
 ```
 
-If any host capability is missing (for example, non-persistent `journald` or unloaded `ipmi_si`), `doctor` prints concrete remediation hints. See [docs/BIOS-GUIDE.md](docs/BIOS-GUIDE.md) for recommended BIOS/UEFI RAS settings.
+- Pass `--verbose` (`-v`) to expand all `[OK]` / `[INFO]` doctor checks, `--frames 0` to hide the live frame table, or `--test-providers` to actively test drop-in `exec-json` probes.
+- If any host capability is missing (for example, non-persistent `journald` or unloaded `ipmi_si`), `check` displays concrete remediation hints. See [docs/BIOS-GUIDE.md](docs/BIOS-GUIDE.md) for recommended BIOS/UEFI RAS settings.
 
-### Step 2: Confirm Live Blackbox Recording (`hwbox api status --api 1`)
+### Step 2: One-Command Unified Support Bundle (`hwbox grab`)
 
-Verify that `hwbox-watch.service` is actively writing frames to `/var/lib/hwbox/blackbox.ring`:
+Whether a server just experienced an unexpected reboot, is showing live instability without rebooting, or is a freshly deployed node needing a baseline snapshot, run **one command**:
 
 ```bash
-sudo hwbox api status --api 1
+sudo hwbox grab
 ```
 
-Look for `"ok":true`, `"ring_exists":true`, incrementing `"last_seq"`, low `"last_frame_age_s"` (typically `0`–`2` seconds), and `"provider_state":"ok"`.
+- **Unified flat single-layer `.tar.gz` archive (ZERO nested `.tar.gz`)**: Automatically writes `/tmp/hwbox-grab-<YYYYMMDDTHHMMSSZ>.tar.gz` containing `GRAB_SUMMARY.txt`, `manifest.json` (`GrabManifestV1`), live host diagnostics (`live/`), the newest `3` stored incidents (`incidents/`), the full `blackbox.ring` + boot inventory (`raw/blackbox_full.ring`, `raw/blackbox_boots.txt`), pure-Rust `/var/log/wtmp` boot history (`raw/boot_history.txt`), and redacted configs (`doctor.json`, `api_status.json`, `config_redacted.toml`, `providers_redacted/*.toml`).
+- **Smart auto-collect & 0-incident friendly**: If prior state or crash evidence exists and the current boot has not been collected yet, `grab` automatically collects once; on a brand-new blank node it succeeds cleanly with `incident_count = 0` (pass `--no-collect` for strict zero-write capture).
+- **Safe by default**: Redacts hostnames and serial numbers by default (`--redact`), enforces `0600` archive permissions if `--raw-id` is requested, prints a compact terminal diagnostic card + SHA-256 digest, and **never** opens or reads `remote_udp.psk_file`. Defaults can be customized under `[bundle]` in `/etc/hwbox/hwbox.toml` (see [Section 5.2](#52-hwbox-grab--one-command-unified-support-bundle-v060)).
 
-### Step 3: After an Unexpected Reboot — 2-Step Post-Crash Workflow
+### Step 3: Deep-Dive Diagnostics (When You Need Granular Control)
 
-Whenever a server reboots unexpectedly, run just two commands:
+For interactive terminal triage or targeted offline inspection, all classic commands remain available:
 
 ```bash
-# 1. Instant 6-block post-crash diagnosis on your terminal
+# Instant 6-block post-crash diagnosis on your terminal
 sudo hwbox triage
 
-# 2. Export a safe, self-contained, redacted support bundle (.tar.gz)
-sudo hwbox bundle --redact
-```
+# Offline multi-boot ring replay
+sudo hwbox analyze --ring /var/lib/hwbox/blackbox.ring --list-boots
 
-- `hwbox triage` auto-collects once if the current boot has not yet been collected (otherwise strictly read-only) and prints the verdict, boot continuity, hardware reset/BMC findings, pre-death last-10-second blackbox summary, previous-boot log tail, and doctor warnings.
-- `hwbox bundle --redact` packages `SUMMARY.txt`, `report.json`, bounded `raw/` snapshots, `doctor.json`, `api_status.json`, and redacted configs into a deterministic `.tar.gz` archive (e.g. `hwbox-bundle-redacted-host-<incident_id>.tar.gz`) and prints its SHA-256 checksum plus an inspection command. For recurring multi-reboot crashes or a live unstable host that has not rebooted yet, use `sudo hwbox bundle --last 5 --redact` or `sudo hwbox bundle --live --redact` (see [Section 5.2](#52-hwbox-bundle--full-scenario-one-click-support-archive)).
+# Machine-readable automation API envelope (hwbox-api-v1)
+sudo hwbox api status --api 1
+```
 
 ---
 
 ## 5. Complete Command Manual
 
-All subcommands accept `-h` / `--help`. Top-level binary also supports `hwbox --version` (`-V`).
+All subcommands accept `-h` / `--help`. Top-level `hwbox --help` showcases **`QUICK COMMANDS (Recommended)`** (`grab`, `check`) above **`CORE & ADVANCED COMMANDS`**, and `hwbox --version` (`-V`) prints the package version.
 
-### 5.1 `hwbox triage` — One-Click Post-Crash Diagnostic Report
+### 5.1 `hwbox check` — One-Command Read-Only Health Dashboard (`v0.6.0+`)
+
+```bash
+sudo hwbox check [-n|--frames <0..20>] [--test-providers] [-v|--verbose] [--strict] [--json] [--config PATH] [--state-dir DIR]
+```
+
+| Option | Description |
+| :--- | :--- |
+| `-n`, `--frames <0..20>` | Number of newest frames from the active boot in `blackbox.ring` to display in the tail table (default `5`; `0` hides the table; values `> 20` are rejected). |
+| `--test-providers` | Opt-in live execution of enabled drop-in `providers.d/*.toml` probes (default `false`: **strictly 0 subprocesses**). |
+| `-v`, `--verbose` | Expand all `[OK]` and `[INFO]` Doctor checks (default shows summary counts plus `[WARN]` and `[FAIL]` items with hints). |
+| `--strict` | Automation readiness gate: still prints the full human dashboard or JSON payload, returning exit code **`0`** when `strict_ok == true` and **`2`** when any strict gate fails. |
+| `--json` | Emit a single-line compact `CheckReportV1` JSON object to `stdout` ([schemas/check-report-v1.schema.json](schemas/check-report-v1.schema.json)) with **0 bytes to `stderr`** on completion. |
+| `--config <PATH>` | Override `/etc/hwbox/hwbox.toml`. |
+| `--state-dir <DIR>` | Override `/var/lib/hwbox`. |
+
+**4-Block Dashboard, Automation Exit Codes & Safety Invariants**:
+- **4 Dashboard Blocks**:
+  1. `=== HWBOX CHECK (v<ver>) ===`: Host, Kernel, Uptime, Watch Ring (`exists`, `valid_frames`, `last_frame_age_s`, marker-skipping `active_provider` & `provider_state`), and `systemd_units` status.
+  2. `=== LIVE TELEMETRY & TAIL ===`: 10-second `BlackboxTailSummary` (automatically applying the host `/proc/cmdline` `idle=poll` guard and annotating `(host /proc/cmdline idle=poll applied)` on `Load Waveform:` when set), followed by the latest `N` frames table when `--frames > 0`.
+  3. `=== LATEST INCIDENT ===`: Compact one-line summary (`id | priority category | attr | oc | sdc | summary`) or `none recorded`.
+  4. `=== READINESS & PROVIDERS ===`: `Summary: OK=.. INFO=.. WARN=.. FAIL=..`, `[WARN]`/`[FAIL]` items + hints (or all checks with `--verbose`), compact telemetry provider chain, and live drop-in test results when `--test-providers` is passed.
+- **`--strict` Exit Codes**:
+  - **`0`**: Healthy (`strict_ok == true`, `strict_reasons == []`), or `--strict` was not passed and the check completed normally.
+  - **`2`**: `--strict` failed (`strict_ok == false`). Triggers on: any failing Doctor check (`doctor_fail_count > 0`), `systemd_units` in `warn`/`fail` state (`systemd_units_not_enabled`), missing/empty/no-wall-timestamp `blackbox.ring`, or stale ring (`last_frame_age_s > 30`).
+  - **`1`**: Invalid CLI option (e.g. `--frames 21`) or unrecoverable runtime error.
+- **Zero-Write / Zero-Subprocess / Zero-PSK Contract**: Never writes to `state_dir`, spawns **0 subprocesses** unless `--test-providers` is passed, and **never** opens or reads `remote_udp.psk_file` (metadata-only check).
+
+---
+
+### 5.2 `hwbox grab` — One-Command Unified Support Bundle (`v0.6.0+`)
+
+```bash
+sudo hwbox grab [-o PATH] [--last <0..10>] [--no-full-ring] [--no-collect] [--redact|--raw-id] [-q|--quiet] [--json] [--config PATH] [--state-dir DIR]
+```
+
+| Option | Description |
+| :--- | :--- |
+| `-o`, `--output <PATH>` | Explicit destination `.tar.gz` path (rejects existing symlinks and symlinked parent ancestors). When omitted, writes `<default_output_dir>/hwbox-grab-<YYYYMMDDTHHMMSSZ>.tar.gz` by default (redacted, no hostname in filename), or `<default_output_dir>/hwbox-grab-<host>-<YYYYMMDDTHHMMSSZ>.tar.gz` (`0600` on Unix) under `--raw-id` (default directory `/tmp/`). |
+| `--last <0..10>` | Number of newest valid stored incidents to embed (`0` skips historical incidents; max `10`; defaults to `[bundle].default_last = 3`). |
+| `--no-full-ring` | Omit `raw/blackbox_full.ring` and `raw/blackbox_boots.txt` (overrides `[bundle].default_full_ring = true`). |
+| `--no-collect` | Strict read-only mode: never triggers auto-collect and never modifies `incidents/`, `last_boot_id`, `prev_boot_id`, or `kdump_ownership.json`. |
+| `--redact` | **Default** (via `[bundle].default_redact = true`). Scrubs hostnames (`REDACTED-HOST`), serial numbers, `ut_host` entries in `boot_history.txt`, and binary serial dumps (`REDACTION_NOTICE.txt`). Mutually exclusive with `--raw-id`. |
+| `--raw-id` | Preserve hostnames and hardware serial numbers for internal debugging and enforce Unix `0600` permissions on the output `.tar.gz` archive. Mutually exclusive with `--redact`. |
+| `-q`, `--quiet` | Suppress the compact terminal diagnostic card on stdout while still printing the concise path / size / `sha256` summary (exits non-zero with error on stderr if archive creation fails). |
+| `--json` | Emit a single-line compact `GrabResultV1` JSON summary (`ok`, `output_path`, `archive_root`, `size_bytes`, `sha256`, `incident_count`, `latest_verdict`, `active_provider`, `warnings`, etc.) to `stdout` with 0-byte stderr on success. |
+| `--config <PATH>` | Override `/etc/hwbox/hwbox.toml`. |
+| `--state-dir <DIR>` | Override `/var/lib/hwbox`. |
+
+#### `[bundle]` Configuration Defaults (`/etc/hwbox/hwbox.toml`)
+
+```toml
+[bundle]
+default_last = 3            # 0..=10 newest stored incidents
+default_full_ring = true    # include raw/blackbox_full.ring (<= 16 MiB) + blackbox_boots.txt
+default_redact = true       # safe-by-default hostname/serial redaction
+default_output_dir = "/tmp" # auto-named archive directory (must not be empty or contain '..')
+```
+
+#### Flat Single-Layer Archive Structure (ZERO Nested `.tar.gz`)
+
+Every `hwbox grab` archive is deterministic (`mtime=0`, `uid=0`, `gid=0`) and unpacks cleanly into a single top-level directory:
+
+```text
+hwbox-grab-<YYYYMMDDTHHMMSSZ>/
+├── GRAB_SUMMARY.txt                # 5-block summary: Host, Recent Incidents, Live & SDC, Live Ring Tail, Doctor Warnings
+├── manifest.json                   # GrabManifestV1 (schemas/grab-manifest-v1.schema.json, mode="unified_grab")
+├── doctor.json                     # Zero-subprocess, zero-PSK-read host readiness snapshot
+├── api_status.json                 # Read-only blackbox ring & incident store status
+├── config_redacted.toml            # Redacted hwbox.toml (PSK path/mode metadata only; 0 reads on psk_file)
+├── providers_redacted/*.toml       # Sanitized drop-in provider configs
+├── REDACTION_NOTICE.txt            # Included only if --redact omitted binary serials or corrupt/oversized pstore files
+├── live/
+│   ├── LIVE_SUMMARY.txt            # Live host diagnostic summary
+│   ├── live_report.json            # LiveSnapshotV1
+│   └── raw/                        # Optional live_kernel_tail.log, mcelog_tail.log, blackbox_live_tail.ring
+├── incidents/
+│   └── <incident_id>/              # Top N newest valid incidents (0..=10)
+│       ├── SUMMARY.txt
+│       ├── report.json             # IncidentReport (schemas/report-v1.schema.json)
+│       └── raw/*
+└── raw/
+    ├── blackbox_full.ring          # Complete ring (<= 16 MiB, non-symlink) unless --no-full-ring or absent
+    ├── blackbox_boots.txt          # Multi-boot inventory of blackbox_full.ring
+    └── boot_history.txt            # Pure-Rust /var/log/wtmp boot/shutdown history (up to 15 records, 0 subprocesses)
+```
+
+> **Absolute Zero-Read PSK Defense**: Identical to `hwbox bundle`, `hwbox grab` **never** opens or reads `remote_udp.psk_file` under any flag combination (including `--raw-id`). Missing `incidents/`, absent `blackbox.ring`, or missing `/var/log/wtmp` are tolerated smoothly and recorded in `manifest.json` `warnings`.
+
+---
+
+### 5.3 `hwbox triage` — One-Click Post-Crash Diagnostic Report
 
 ```bash
 sudo hwbox triage [OPTIONS]
@@ -313,7 +413,7 @@ sudo hwbox triage [OPTIONS]
 
 ---
 
-### 5.2 `hwbox bundle` — Full-Scenario One-Click Support Archive
+### 5.4 `hwbox bundle` — Full-Scenario One-Click Support Archive
 
 ```bash
 sudo hwbox bundle [latest|<incident_id>] [OPTIONS]
@@ -356,7 +456,7 @@ After creation, `hwbox bundle` prints the archive path, byte size, SHA-256 diges
 
 ---
 
-### 5.3 `hwbox analyze` — Incident & Offline Ring Inspection
+### 5.5 `hwbox analyze` — Incident & Offline Ring Inspection
 
 `hwbox analyze` operates in two strictly read-only modes: **incident analysis** and **direct `.ring` file inspection**.
 
@@ -403,7 +503,7 @@ sudo hwbox analyze --ring /var/lib/hwbox/blackbox.ring --boot-hash 0x1a2b3c4d5e6
 
 ---
 
-### 5.4 `hwbox collect` — Early-Boot Forensic Collector
+### 5.6 `hwbox collect` — Early-Boot Forensic Collector
 
 ```bash
 sudo hwbox collect [--config PATH] [--force] [--no-raw-snapshots] [--state-dir DIR]
@@ -429,7 +529,7 @@ sudo hwbox collect [--config PATH] [--force] [--no-raw-snapshots] [--state-dir D
 
 ---
 
-### 5.5 `hwbox doctor` — Readiness & Provider Verification
+### 5.7 `hwbox doctor` — Readiness & Provider Verification
 
 ```bash
 sudo hwbox doctor [--config PATH] [--json] [--state-dir DIR] [--test-providers]
@@ -447,7 +547,7 @@ sudo hwbox doctor [--config PATH] [--json] [--state-dir DIR] [--test-providers]
 
 ---
 
-### 5.6 `hwbox events` — Cross-Incident Hardware Event Query
+### 5.8 `hwbox events` — Cross-Incident Hardware Event Query
 
 ```bash
 sudo hwbox events [--subsystem NAME] [--severity LEVEL] [--limit N] [--state-dir DIR] [--config PATH]
@@ -466,7 +566,7 @@ sudo hwbox events --subsystem memory_edac --severity error --limit 20
 
 ---
 
-### 5.7 `hwbox api` — Stable Single-Line JSON Automation API
+### 5.9 `hwbox api` — Stable Single-Line JSON Automation API
 
 ```bash
 sudo hwbox api <version|status|latest|list|report> --api <V> [OPTIONS]
@@ -495,7 +595,7 @@ sudo hwbox api report --api 1 --incident latest
 
 ---
 
-### 5.8 `hwbox watch` — Continuous Blackbox Daemon
+### 5.10 `hwbox watch` — Continuous Blackbox Daemon
 
 ```bash
 sudo hwbox watch [--config PATH] [--once] [--state-dir DIR]
@@ -508,7 +608,7 @@ Normally managed by `hwbox-watch.service`. Use `--once` for a single diagnostic 
 
 ---
 
-### 5.9 `hwbox receiver` — Authenticated Multi-Host Remote UDP Receiver
+### 5.11 `hwbox receiver` — Authenticated Multi-Host Remote UDP Receiver
 
 ```bash
 sudo hwbox receiver [OPTIONS]
@@ -824,7 +924,7 @@ python3 tests/validate_schemas.py
 - [docs/BIOS-GUIDE.md](docs/BIOS-GUIDE.md) — Recommended server BIOS/UEFI RAS, WHEA/APEI BERT, pstore, watchdog, and BMC SEL settings
 - [docs/API.md](docs/API.md) — Automation CLI API v1 specification and error codes
 - [docs/PROVIDER-PROTOCOL.md](docs/PROVIDER-PROTOCOL.md) — Channel A (`exec-json`) & Channel B (`hwbox-ingest-v1` Unix datagram) protocol reference
-- [schemas/report-v1.schema.json](schemas/report-v1.schema.json), [schemas/event-v1.schema.json](schemas/event-v1.schema.json), [schemas/hwbox-api-v1.schema.json](schemas/hwbox-api-v1.schema.json) — JSON Schemas
+- [schemas/report-v1.schema.json](schemas/report-v1.schema.json), [schemas/event-v1.schema.json](schemas/event-v1.schema.json), [schemas/hwbox-api-v1.schema.json](schemas/hwbox-api-v1.schema.json), [schemas/grab-manifest-v1.schema.json](schemas/grab-manifest-v1.schema.json), [schemas/check-report-v1.schema.json](schemas/check-report-v1.schema.json) — Draft-07 JSON Schemas
 - [schemas/ingest-v1.h](schemas/ingest-v1.h), [schemas/udp-v1.h](schemas/udp-v1.h) — C ABI wire headers
 - [CHANGELOG.md](CHANGELOG.md) — Full release history
 

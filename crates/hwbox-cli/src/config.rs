@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use hwbox_proto::udp::UDP_MIN_PSK_LEN;
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,8 @@ pub const MAX_REMOTE_UDP_TARGETS: usize = 4;
 pub const MAX_PSK_FILE_BYTES: usize = 4096;
 /// Upper bound (64 KiB) for any single `providers.d/*.toml` drop-in file.
 pub const MAX_DROPIN_TOML_BYTES: usize = 65_536;
+/// Maximum allowed value for `[bundle] default_last`.
+pub const MAX_BUNDLE_DEFAULT_LAST: usize = 10;
 
 /// Optional authenticated remote UDP blackbox mirroring configuration (`[remote_udp]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +60,56 @@ impl Default for TelemetryConfig {
     }
 }
 
+/// Optional support-bundle / `hwbox grab` defaults (`[bundle]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BundleConfig {
+    pub default_last: usize,
+    pub default_full_ring: bool,
+    pub default_redact: bool,
+    pub default_output_dir: String,
+}
+
+impl Default for BundleConfig {
+    fn default() -> Self {
+        Self {
+            default_last: 3,
+            default_full_ring: true,
+            default_redact: true,
+            default_output_dir: "/tmp".to_string(),
+        }
+    }
+}
+
+impl BundleConfig {
+    /// Validate `[bundle]` bounds and output directory safety invariants.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.default_last > MAX_BUNDLE_DEFAULT_LAST {
+            return Err(format!(
+                "[bundle] default_last must be between 0 and {MAX_BUNDLE_DEFAULT_LAST} (got {})",
+                self.default_last
+            ));
+        }
+        if self.default_output_dir.contains('\0') {
+            return Err("[bundle] default_output_dir must not contain NUL bytes".to_string());
+        }
+        let trimmed = self.default_output_dir.trim();
+        if trimmed.is_empty() {
+            return Err("[bundle] default_output_dir must not be empty".to_string());
+        }
+        if Path::new(trimmed)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+            || trimmed.split(['/', '\\']).any(|seg| seg == "..")
+        {
+            return Err(format!(
+                "[bundle] default_output_dir must not contain parent directory traversal ('..'): {trimmed}"
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Main `hwbox` runtime and storage configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -72,6 +124,7 @@ pub struct HwboxConfig {
     pub udp_mirror: Option<String>,
     pub remote_udp: RemoteUdpConfig,
     pub telemetry: TelemetryConfig,
+    pub bundle: BundleConfig,
     pub enable_turbostat: bool,
     pub enable_sensors: bool,
 }
@@ -92,6 +145,7 @@ impl Default for HwboxConfig {
             udp_mirror: None,
             remote_udp: RemoteUdpConfig::default(),
             telemetry: TelemetryConfig::default(),
+            bundle: BundleConfig::default(),
             enable_turbostat: true,
             enable_sensors: true,
         }
@@ -205,8 +259,12 @@ impl HwboxConfig {
     fn load_from_file(path: &Path) -> Result<Self, String> {
         let raw = fs::read_to_string(path)
             .map_err(|e| format!("failed to read config {}: {e}", path.display()))?;
-        toml::from_str::<Self>(&raw)
-            .map_err(|e| format!("failed to parse config {}: {e}", path.display()))
+        let cfg = toml::from_str::<Self>(&raw)
+            .map_err(|e| format!("failed to parse config {}: {e}", path.display()))?;
+        cfg.bundle
+            .validate()
+            .map_err(|e| format!("invalid config {}: {e}", path.display()))?;
+        Ok(cfg)
     }
 }
 
@@ -521,6 +579,11 @@ mod tests {
         assert_eq!(cfg.ingest_stale_timeout_ms, 3000);
         assert_eq!(cfg.udp_mirror, None);
         assert!(cfg.telemetry.backfill_from_native_linux);
+        assert_eq!(cfg.bundle, BundleConfig::default());
+        assert_eq!(cfg.bundle.default_last, 3);
+        assert!(cfg.bundle.default_full_ring);
+        assert!(cfg.bundle.default_redact);
+        assert_eq!(cfg.bundle.default_output_dir, "/tmp");
         assert!(cfg.enable_turbostat);
         assert!(cfg.enable_sensors);
     }
@@ -1037,6 +1100,98 @@ fclk_mhz = ["max:/data/sockets/*/fclk_mhz", "/data/oc/fclk_mhz"]
                 "symlink target must never be opened or parsed: {err}"
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundle_config_defaults_parsing_backward_compat_and_validation() {
+        let dir = temp_test_dir("bundle-cfg");
+
+        // 1. Backward compat: legacy TOML without [bundle] inherits all built-in defaults
+        let legacy_path = dir.join("legacy.toml");
+        fs::write(
+            &legacy_path,
+            "state_dir = \"/tmp/hwbox-legacy\"\nwatch_interval_ms = 500\n",
+        )
+        .unwrap();
+        let legacy = HwboxConfig::load(Some(&legacy_path)).expect("legacy config valid");
+        assert_eq!(legacy.bundle, BundleConfig::default());
+        assert_eq!(legacy.bundle.default_last, 3);
+        assert!(legacy.bundle.default_full_ring);
+        assert!(legacy.bundle.default_redact);
+        assert_eq!(legacy.bundle.default_output_dir, "/tmp");
+
+        // 2. Valid explicit [bundle] section
+        let valid_path = dir.join("valid-bundle.toml");
+        fs::write(
+            &valid_path,
+            r#"
+[bundle]
+default_last = 5
+default_full_ring = false
+default_redact = false
+default_output_dir = "/var/tmp/hwbox-out"
+"#,
+        )
+        .unwrap();
+        let valid = HwboxConfig::load(Some(&valid_path)).expect("valid [bundle]");
+        assert_eq!(valid.bundle.default_last, 5);
+        assert!(!valid.bundle.default_full_ring);
+        assert!(!valid.bundle.default_redact);
+        assert_eq!(valid.bundle.default_output_dir, "/var/tmp/hwbox-out");
+
+        // 3. Boundary values: default_last = 0 and 10 are valid; 11 is rejected
+        let zero_path = dir.join("zero-last.toml");
+        fs::write(&zero_path, "[bundle]\ndefault_last = 0\n").unwrap();
+        let zero_cfg = HwboxConfig::load(Some(&zero_path)).expect("default_last = 0 valid");
+        assert_eq!(zero_cfg.bundle.default_last, 0);
+        assert!(zero_cfg.bundle.default_full_ring);
+        assert!(zero_cfg.bundle.default_redact);
+
+        let ten_path = dir.join("ten-last.toml");
+        fs::write(&ten_path, "[bundle]\ndefault_last = 10\n").unwrap();
+        let ten_cfg = HwboxConfig::load(Some(&ten_path)).expect("default_last = 10 valid");
+        assert_eq!(ten_cfg.bundle.default_last, 10);
+
+        let eleven_path = dir.join("eleven-last.toml");
+        fs::write(&eleven_path, "[bundle]\ndefault_last = 11\n").unwrap();
+        let eleven_err = HwboxConfig::load(Some(&eleven_path)).expect_err("default_last = 11 fail");
+        assert!(
+            eleven_err.contains("default_last"),
+            "unexpected error for default_last=11: {eleven_err}"
+        );
+
+        // 4. Empty / whitespace / NUL / parent-dir ('..') default_output_dir rejected
+        for (tag, raw_dir, expected_substr) in [
+            ("empty", "", "must not be empty"),
+            ("spaces", "   \t  ", "must not be empty"),
+            ("dotdot-only", "..", "parent directory traversal"),
+            ("dotdot-prefix", "../tmp", "parent directory traversal"),
+            ("dotdot-mid", "/tmp/../etc", "parent directory traversal"),
+            ("dotdot-win", "sub\\..\\out", "parent directory traversal"),
+        ] {
+            let bad_path = dir.join(format!("bad-{tag}.toml"));
+            let escaped = raw_dir.replace('\\', "\\\\");
+            fs::write(
+                &bad_path,
+                format!("[bundle]\ndefault_output_dir = \"{escaped}\"\n"),
+            )
+            .unwrap();
+            let err = HwboxConfig::load(Some(&bad_path))
+                .expect_err(&format!("expected rejection for {tag}"));
+            assert!(
+                err.contains(expected_substr),
+                "unexpected error for {tag}: {err}"
+            );
+        }
+
+        let nul_cfg = BundleConfig {
+            default_output_dir: "/tmp/bad\0dir".to_string(),
+            ..BundleConfig::default()
+        };
+        let nul_err = nul_cfg.validate().expect_err("NUL byte must be rejected");
+        assert!(nul_err.contains("NUL"), "unexpected NUL error: {nul_err}");
 
         let _ = fs::remove_dir_all(&dir);
     }

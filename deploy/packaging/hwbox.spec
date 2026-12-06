@@ -1,5 +1,5 @@
 Name:           hwbox
-Version:        0.5.0
+Version:        0.6.0
 Release:        1%{?dist}
 Summary:        Read-only Linux hardware fault blackbox and reboot root-cause analyzer
 
@@ -149,6 +149,22 @@ fi
 %dir %attr(0750, root, root) %{_sharedstatedir}/hwbox/receiver
 
 %changelog
+* Sun Dec 06 2026 hwbox Maintainers <maintainers@example.invalid> - 0.6.0-1
+- Add one-command unified support capture (`hwbox grab`) producing a flat
+  single-layer `.tar.gz` archive (GRAB_SUMMARY.txt, manifest.json
+  GrabManifestV1, live snapshot, top N recent incidents, full blackbox.ring,
+  and pure-Rust /var/log/wtmp boot_history.txt; zero nested .tar.gz) with
+  smart auto-collect, `[bundle]` config defaults, `--raw-id` 0600 permissions,
+  terminal diagnostic card, `--json` GrabResultV1 output, and absolute
+  zero-PSK-read guarantee.
+- Add one-command read-only health dashboard (`hwbox check`) with zero
+  subprocesses by default, zero PSK file reads, watch ring + tail frames +
+  `idle=poll` auto-guard, latest incident summary, doctor readiness summary,
+  `--strict` automation exit codes (0/2), and `--json` CheckReportV1 output.
+- Promote `grab` and `check` to `QUICK COMMANDS (Recommended)` in top-level
+  CLI help, add Draft-07 schemas (`grab-manifest-v1`, `check-report-v1`), and
+  extend 8-distro smoke tests with `hwbox check --json` and `hwbox grab`.
+
 * Sun Dec 06 2026 hwbox Maintainers <maintainers@example.invalid> - 0.5.0-1
 - Add field-level native Linux telemetry backfill ([telemetry]
   backfill_from_native_linux = true) with thermal_zone* fallback, primary

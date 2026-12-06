@@ -41,7 +41,7 @@ pub fn write_file_atomic_mode(
         .map(|d| d.as_nanos())
         .unwrap_or(0);
 
-    let (tmp_path, mut tmp_file) = create_unique_temp(parent, &base_name, pid, stamp)?;
+    let (tmp_path, mut tmp_file) = create_unique_temp(parent, &base_name, pid, stamp, unix_mode)?;
 
     let write_res = (|| -> std::io::Result<()> {
         tmp_file.write_all(data)?;
@@ -81,7 +81,11 @@ fn create_unique_temp(
     base_name: &str,
     pid: u32,
     stamp: u128,
+    unix_mode: Option<u32>,
 ) -> Result<(PathBuf, File), OsError> {
+    #[cfg(not(unix))]
+    let _ = unix_mode;
+
     for _ in 0..64 {
         let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(".{base_name}.hwbox-tmp-{pid}-{stamp}-{seq}");
@@ -93,6 +97,9 @@ fn create_unique_temp(
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.custom_flags(libc::O_CLOEXEC);
+            if let Some(mode) = unix_mode {
+                opts.mode(mode);
+            }
         }
 
         match opts.open(&tmp_path) {
@@ -248,6 +255,53 @@ mod tests {
 
         write_file_atomic(&file, b"{\"v\":2}\n").unwrap();
         assert_eq!(fs::read(&file).unwrap(), b"{\"v\":2}\n");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_mode_applies_0600_at_temp_open_time_and_final_file() {
+        let dir =
+            std::env::temp_dir().join(format!("hwbox-atomic-mode-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        // 1. Verify create_unique_temp applies 0o600 immediately at open() time (zero 0o644 race window).
+        let (tmp_path, tmp_file) =
+            create_unique_temp(&dir, "secret.tar.gz", std::process::id(), 1, Some(0o600))
+                .expect("create_unique_temp 0600");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let open_mode = tmp_file
+                .metadata()
+                .expect("stat newly opened temp file")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                open_mode, 0o600,
+                "temp file must be created atomically with mode 0o600 at open() time, got {open_mode:o}"
+            );
+        }
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp_path);
+
+        // 2. Verify write_file_atomic_mode preserves content and 0o600 mode on final path.
+        let final_file = dir.join("raw-id.tar.gz");
+        write_file_atomic_mode(&final_file, b"sensitive-payload", Some(0o600))
+            .expect("write_file_atomic_mode 0600");
+        assert_eq!(fs::read(&final_file).unwrap(), b"sensitive-payload");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let final_mode = fs::metadata(&final_file)
+                .expect("stat final file")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(final_mode, 0o600);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

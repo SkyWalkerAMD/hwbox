@@ -10,7 +10,7 @@ if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
 fi
 
 PKG="$1"
-EXPECTED_VERSION="${2:-0.5.0}"
+EXPECTED_VERSION="${2:-0.6.0}"
 
 if [ ! -f "$PKG" ]; then
     echo "error: package file not found: $PKG" >&2
@@ -31,7 +31,11 @@ case "$PKG" in
 esac
 
 TMP_STATE=""
+SMOKE_GRAB=""
 cleanup() {
+    if [ -n "${SMOKE_GRAB:-}" ]; then
+        rm -f "${SMOKE_GRAB}"
+    fi
     if [ -n "${TMP_STATE:-}" ] && [ -d "${TMP_STATE}" ]; then
         rm -rf "${TMP_STATE}"
     fi
@@ -95,8 +99,69 @@ for tpl_file in \
     fi
 done
 
-echo "[smoke] Running offline doctor/collect/analyze/triage/api checks in temporary state dir"
+echo "[smoke] Running offline check/grab/doctor/collect/analyze/triage/api checks in temporary state dir"
 TMP_STATE="$(mktemp -d /tmp/hwbox-smoke.XXXXXX)"
+SMOKE_GRAB="${TMP_STATE}/smoke-grab.tar.gz"
+
+CHECK_STDOUT="${TMP_STATE}/check.out"
+CHECK_STDERR="${TMP_STATE}/check.err"
+/usr/bin/hwbox check --json --state-dir "${TMP_STATE}" >"${CHECK_STDOUT}" 2>"${CHECK_STDERR}"
+
+if [ -s "${CHECK_STDERR}" ]; then
+    echo "error: hwbox check --json wrote non-empty stderr:" >&2
+    cat "${CHECK_STDERR}" >&2
+    exit 1
+fi
+
+CHECK_LINES="$(wc -l < "${CHECK_STDOUT}" | tr -d '[:space:]')"
+if [ "${CHECK_LINES}" != "1" ]; then
+    echo "error: hwbox check --json stdout expected 1 line, got ${CHECK_LINES}" >&2
+    cat "${CHECK_STDOUT}" >&2
+    exit 1
+fi
+
+if ! grep -Fq '"schema_version":1' "${CHECK_STDOUT}"; then
+    echo "error: hwbox check --json stdout missing '\"schema_version\":1':" >&2
+    cat "${CHECK_STDOUT}" >&2
+    exit 1
+fi
+
+if ! grep -Fq "\"hwbox_version\":\"${EXPECTED_VERSION}\"" "${CHECK_STDOUT}"; then
+    echo "error: hwbox check --json stdout missing '\"hwbox_version\":\"${EXPECTED_VERSION}\"':" >&2
+    cat "${CHECK_STDOUT}" >&2
+    exit 1
+fi
+
+rm -f "${SMOKE_GRAB}"
+/usr/bin/hwbox grab --no-collect --quiet --state-dir "${TMP_STATE}" -o "${SMOKE_GRAB}"
+
+if [ ! -f "${SMOKE_GRAB}" ]; then
+    echo "error: hwbox grab did not create archive: ${SMOKE_GRAB}" >&2
+    exit 1
+fi
+
+GRAB_LIST="${TMP_STATE}/grab-list.txt"
+tar -tzf "${SMOKE_GRAB}" >"${GRAB_LIST}"
+
+if ! grep -Fq 'GRAB_SUMMARY.txt' "${GRAB_LIST}"; then
+    echo "error: hwbox grab archive missing GRAB_SUMMARY.txt:" >&2
+    cat "${GRAB_LIST}" >&2
+    exit 1
+fi
+
+if ! grep -Fq 'manifest.json' "${GRAB_LIST}"; then
+    echo "error: hwbox grab archive missing manifest.json:" >&2
+    cat "${GRAB_LIST}" >&2
+    exit 1
+fi
+
+if grep -Fq '.tar.gz' "${GRAB_LIST}"; then
+    echo "error: hwbox grab archive unexpectedly contains nested .tar.gz:" >&2
+    cat "${GRAB_LIST}" >&2
+    exit 1
+fi
+
+rm -f "${SMOKE_GRAB}"
 
 /usr/bin/hwbox doctor --state-dir "${TMP_STATE}" >/dev/null
 /usr/bin/hwbox collect --force --state-dir "${TMP_STATE}" >/dev/null

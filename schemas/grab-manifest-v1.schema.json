@@ -1,0 +1,139 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/SkyWalkerAMD/hwbox/schemas/grab-manifest-v1.schema.json",
+  "title": "hwbox GrabManifest v1",
+  "description": "Strict Draft-07 JSON Schema for the unified single-layer support archive manifest (manifest.json) emitted by `hwbox grab`.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "hwbox_version",
+    "captured_at_utc",
+    "mode",
+    "host_hostname",
+    "boot_id",
+    "redacted",
+    "no_collect",
+    "full_ring_included",
+    "live_included",
+    "boot_history_included",
+    "requested_last",
+    "incident_count",
+    "incidents",
+    "warnings"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "hwbox_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "captured_at_utc": {
+      "type": "string",
+      "minLength": 1
+    },
+    "mode": {
+      "type": "string",
+      "const": "unified_grab"
+    },
+    "host_hostname": {
+      "type": "string"
+    },
+    "boot_id": {
+      "type": "string"
+    },
+    "redacted": {
+      "type": "boolean"
+    },
+    "no_collect": {
+      "type": "boolean"
+    },
+    "full_ring_included": {
+      "type": "boolean"
+    },
+    "live_included": {
+      "type": "boolean"
+    },
+    "boot_history_included": {
+      "type": "boolean"
+    },
+    "requested_last": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 10
+    },
+    "incident_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "incidents": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/BundleIndexEntry"
+      }
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "definitions": {
+    "BundleIndexEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "incident_id",
+        "boot_id",
+        "generated_at_utc",
+        "priority",
+        "category",
+        "summary",
+        "relative_dir"
+      ],
+      "properties": {
+        "incident_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "boot_id": {
+          "type": "string"
+        },
+        "generated_at_utc": {
+          "type": "string"
+        },
+        "priority": {
+          "type": "string",
+          "enum": [
+            "P0",
+            "P1",
+            "P2",
+            "P3",
+            "P4"
+          ]
+        },
+        "category": {
+          "type": "string",
+          "minLength": 1
+        },
+        "attribution": {
+          "type": ["string", "null"]
+        },
+        "oc_posture": {
+          "type": ["string", "null"]
+        },
+        "summary": {
+          "type": "string"
+        },
+        "relative_dir": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  }
+}

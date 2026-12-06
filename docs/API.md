@@ -59,7 +59,7 @@ Every response is a JSON object with the following fields:
 | `action` | string | Requested action (or `"usage"` / `"internal"` if unresolved) |
 | `ok` | boolean | `true` on success, `false` on error |
 | `product` | string | Always `"hwbox"` |
-| `product_version` | string | Package SemVer string (e.g. `"0.5.0"`) |
+| `product_version` | string | Package SemVer string (e.g. `"0.6.0"`) |
 | `request_id` | string \| null | Validated `--request-id` or `null` |
 | `mode` | string | `"ro"` (schema also reserves `"rw"` for future mutating endpoints) |
 | `data` | any JSON value | **Required** when `ok == true`; **omitted (forbidden)** when `ok == false` |
@@ -87,7 +87,7 @@ hwbox api version --api 1 --request-id probe-01
 ```
 
 ```json
-{"api":1,"action":"version","ok":true,"product":"hwbox","product_version":"0.5.0","request_id":"probe-01","mode":"ro","data":{"api_versions":[1]}}
+{"api":1,"action":"version","ok":true,"product":"hwbox","product_version":"0.6.0","request_id":"probe-01","mode":"ro","data":{"api_versions":[1]}}
 ```
 
 ### `status`
@@ -118,13 +118,13 @@ hwbox api status --api 1 --state-dir /var/lib/hwbox
 Active ring example (with `v0.4.0+` `latest_attribution` present):
 
 ```json
-{"api":1,"action":"status","ok":true,"product":"hwbox","product_version":"0.5.0","request_id":null,"mode":"ro","data":{"state_dir":"/var/lib/hwbox","incident_count":3,"latest_incident_id":"20261206T090000Z-11111111","ring_exists":true,"ring_valid_frames":128,"last_seq":128,"last_frame_age_s":1,"active_provider_kind":"turbostat","provider_state":"ok","latest_attribution":"hardware_oc_suspected"}}
+{"api":1,"action":"status","ok":true,"product":"hwbox","product_version":"0.6.0","request_id":null,"mode":"ro","data":{"state_dir":"/var/lib/hwbox","incident_count":3,"latest_incident_id":"20261206T090000Z-11111111","ring_exists":true,"ring_valid_frames":128,"last_seq":128,"last_frame_age_s":1,"active_provider_kind":"turbostat","provider_state":"ok","latest_attribution":"hardware_oc_suspected"}}
 ```
 
 Absent ring example:
 
 ```json
-{"api":1,"action":"status","ok":true,"product":"hwbox","product_version":"0.5.0","request_id":"status-check","mode":"ro","data":{"state_dir":"/var/lib/hwbox","incident_count":0,"latest_incident_id":null,"ring_exists":false,"ring_valid_frames":0,"last_seq":null,"last_frame_age_s":null,"active_provider_kind":null,"provider_state":null}}
+{"api":1,"action":"status","ok":true,"product":"hwbox","product_version":"0.6.0","request_id":"status-check","mode":"ro","data":{"state_dir":"/var/lib/hwbox","incident_count":0,"latest_incident_id":null,"ring_exists":false,"ring_valid_frames":0,"last_seq":null,"last_frame_age_s":null,"active_provider_kind":null,"provider_state":null}}
 ```
 
 ### `latest`
@@ -144,7 +144,7 @@ hwbox api list --api 1 --limit 10
 ```
 
 ```json
-{"api":1,"action":"list","ok":true,"product":"hwbox","product_version":"0.5.0","request_id":null,"mode":"ro","data":{"incidents":["20261206T090000Z-11111111","20261202T073000Z-aaaaaaaa"]}}
+{"api":1,"action":"list","ok":true,"product":"hwbox","product_version":"0.6.0","request_id":null,"mode":"ro","data":{"incidents":["20261206T090000Z-11111111","20261202T073000Z-aaaaaaaa"]}}
 ```
 
 ### `report`
@@ -158,7 +158,7 @@ hwbox api report --api 1 --incident 20261206T090000Z-11111111
 Missing `--incident` returns `usage`; an unknown ID returns `not_found`:
 
 ```json
-{"api":1,"action":"report","ok":false,"product":"hwbox","product_version":"0.5.0","request_id":null,"mode":"ro","error":{"code":"not_found","reason":"incident_not_found","changed":"no","product_exit":null,"message":"incident not found: missing-id","details":{"incident_id":"missing-id"}}}
+{"api":1,"action":"report","ok":false,"product":"hwbox","product_version":"0.6.0","request_id":null,"mode":"ro","error":{"code":"not_found","reason":"incident_not_found","changed":"no","product_exit":null,"message":"incident not found: missing-id","details":{"incident_id":"missing-id"}}}
 ```
 
 ---
@@ -176,8 +176,44 @@ Missing `--incident` returns `usage`; an unknown ID returns `not_found`:
 
 ---
 
-## 7. Validating Responses Against the Draft-07 Schema
+## 7. Quick-Command Machine-Readable Schemas (`v0.6.0+`)
+
+In addition to `hwbox api`, `v0.6.0` introduces two automation-friendly single-line JSON interfaces with strict Draft-07 JSON Schemas:
+
+### 7.1 `hwbox check --json` (`CheckReportV1`)
+
+- **Schema**: [`schemas/check-report-v1.schema.json`](../schemas/check-report-v1.schema.json) (`schema_version: 1`)
+- **Transport**: Emits a single-line compact `CheckReportV1` JSON object to `stdout` with **0 bytes to `stderr`** on completion.
+- **Safety Guarantees**: Strictly read-only (zero writes to `state_dir`), **0 subprocesses** unless `--test-providers` is passed, and **0 `open()`/`read()` syscalls on `remote_udp.psk_file`**.
+- **Exit Codes**:
+  - `0` — Normal completion (or `--strict` passed with `strict_ok == true`).
+  - `2` — `--strict` was passed and `strict_ok == false` (`strict_reasons` lists every failing gate: `doctor_fail_present`, `systemd_units_not_enabled`, `blackbox_ring_missing`, `blackbox_ring_empty`, `blackbox_ring_no_wall_timestamp`, or `blackbox_ring_stale` when `last_frame_age_s > 30`). The full `CheckReportV1` JSON is still emitted to `stdout` so CI/monitoring pipelines can inspect `strict_reasons` directly.
+  - `1` — Invalid CLI flags or unrecoverable I/O error.
 
 ```bash
+hwbox check --strict --json --state-dir /var/lib/hwbox
+```
+
+### 7.2 `hwbox grab --json` (`GrabResultV1`) & Archive `manifest.json` (`GrabManifestV1`)
+
+- **Manifest Schema**: [`schemas/grab-manifest-v1.schema.json`](../schemas/grab-manifest-v1.schema.json) (`schema_version: 1`, `mode: "unified_grab"`), embedded as `<archive_root>/manifest.json` inside every flat single-layer `.tar.gz` archive created by `hwbox grab`.
+  - Records capture provenance (`hwbox_version`, `captured_at_utc`, `host_hostname`, `boot_id`), flags (`redacted`, `no_collect`, `full_ring_included`, `live_included`, `boot_history_included`, `requested_last` in `0..=10`), embedded incident inventory (`incident_count`, `incidents[]` as `BundleIndexEntry`), and non-fatal `warnings[]` (e.g., `"no_historical_incidents"`, `"blackbox_ring_absent"`, `"boot_history_unavailable"`).
+- **CLI Result Output (`hwbox grab --json`)**: Emits a single-line compact `GrabResultV1` JSON object to `stdout` (with 0-byte `stderr` on success) reporting `ok`, `hwbox_version`, `output_path`, `archive_root`, `size_bytes`, `sha256`, `redacted`, `incident_count`, `full_ring_included`, `live_included`, optional `latest_verdict` / `latest_attribution` / `active_provider`, `doctor_warn_count`, `doctor_fail_count`, and `warnings`.
+
+```bash
+hwbox grab --no-collect --json --state-dir /var/lib/hwbox -o /tmp/node-grab.tar.gz
+```
+
+---
+
+## 8. Validating Responses Against Draft-07 Schemas
+
+```bash
+# Validate all 5 built-in Draft-07 schemas and self-test fixtures
+python3 tests/validate_schemas.py
+
+# Validate live command outputs directly via stdin
 hwbox api status --api 1 | python3 tests/validate_schemas.py --schema schemas/hwbox-api-v1.schema.json -
+hwbox check --json | python3 tests/validate_schemas.py --schema schemas/check-report-v1.schema.json -
+tar -xOzf /tmp/node-grab.tar.gz --wildcards '*/manifest.json' | python3 tests/validate_schemas.py --schema schemas/grab-manifest-v1.schema.json -
 ```

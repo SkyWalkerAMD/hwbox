@@ -412,7 +412,7 @@ def make_valid_api_ok() -> dict[str, Any]:
         "action": "version",
         "ok": True,
         "product": "hwbox",
-        "product_version": "0.5.0",
+        "product_version": "0.6.0",
         "request_id": "req-01.abc_XYZ",
         "mode": "ro",
         "data": {
@@ -427,7 +427,7 @@ def make_valid_api_status_no_ring() -> dict[str, Any]:
         "action": "status",
         "ok": True,
         "product": "hwbox",
-        "product_version": "0.5.0",
+        "product_version": "0.6.0",
         "request_id": "status-no-ring",
         "mode": "ro",
         "data": {
@@ -450,7 +450,7 @@ def make_valid_api_status_active_turbostat() -> dict[str, Any]:
         "action": "status",
         "ok": True,
         "product": "hwbox",
-        "product_version": "0.5.0",
+        "product_version": "0.6.0",
         "request_id": "status-active-1",
         "mode": "ro",
         "data": {
@@ -473,7 +473,7 @@ def make_valid_api_status_degraded_native() -> dict[str, Any]:
         "action": "status",
         "ok": True,
         "product": "hwbox",
-        "product_version": "0.5.0",
+        "product_version": "0.6.0",
         "request_id": None,
         "mode": "ro",
         "data": {
@@ -496,7 +496,7 @@ def make_valid_api_err() -> dict[str, Any]:
         "action": "report",
         "ok": False,
         "product": "hwbox",
-        "product_version": "0.5.0",
+        "product_version": "0.6.0",
         "request_id": None,
         "mode": "ro",
         "error": {
@@ -512,12 +512,191 @@ def make_valid_api_err() -> dict[str, Any]:
     }
 
 
+def make_valid_grab_manifest_empty() -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "hwbox_version": "0.6.0",
+        "captured_at_utc": "2026-12-06T12:00:00Z",
+        "mode": "unified_grab",
+        "host_hostname": "REDACTED-HOST",
+        "boot_id": "11111111-2222-3333-4444-555555555555",
+        "redacted": True,
+        "no_collect": True,
+        "full_ring_included": False,
+        "live_included": True,
+        "boot_history_included": False,
+        "requested_last": 3,
+        "incident_count": 0,
+        "incidents": [],
+        "warnings": [
+            "no_historical_incidents",
+            "blackbox_ring_absent",
+            "boot_history_unavailable",
+        ],
+    }
+
+
+def make_valid_grab_manifest_multi() -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "hwbox_version": "0.6.0",
+        "captured_at_utc": "2026-12-06T12:05:00Z",
+        "mode": "unified_grab",
+        "host_hostname": "node-sim-amd",
+        "boot_id": "11111111-2222-3333-4444-555555555555",
+        "redacted": False,
+        "no_collect": False,
+        "full_ring_included": True,
+        "live_included": True,
+        "boot_history_included": True,
+        "requested_last": 3,
+        "incident_count": 2,
+        "incidents": [
+            {
+                "incident_id": "20261206T090000Z-11111111",
+                "boot_id": "11111111-2222-3333-4444-555555555555",
+                "generated_at_utc": "2026-12-06T09:00:00Z",
+                "priority": "P4",
+                "category": "silent_hard_reset",
+                "attribution": "hardware_oc_suspected",
+                "oc_posture": "undervolted_or_co",
+                "summary": "P4 silent_hard_reset",
+                "relative_dir": "incidents/20261206T090000Z-11111111",
+            },
+            {
+                "incident_id": "20261205T201500Z-aaaaaaaa",
+                "boot_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                "generated_at_utc": "2026-12-05T20:15:00Z",
+                "priority": "P2",
+                "category": "hw_mce_fatal",
+                "summary": "P2 hw_mce_fatal",
+                "relative_dir": "incidents/20261205T201500Z-aaaaaaaa",
+            },
+        ],
+        "warnings": [],
+    }
+
+
+def make_valid_check_report_active() -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "hwbox_version": "0.6.0",
+        "checked_at_utc": "2026-12-06T12:10:00Z",
+        "host": {
+            "hostname": "node-sim-amd",
+            "kernel": "6.8.0-generic",
+            "arch": "x86_64",
+            "lockdown": "none",
+            "secure_boot": False,
+        },
+        "uptime_s": 7200,
+        "strict_ok": True,
+        "strict_reasons": [],
+        "ring_exists": True,
+        "ring_valid_frames": 240,
+        "last_frame_age_s": 1,
+        "active_provider": "exec_json",
+        "provider_state": "ok",
+        "blackbox_tail": {
+            "boot_id_hash": 6914551598431754489,
+            "matched_frames": 240,
+            "window_sec": 10,
+            "window_frames": 10,
+            "tail_wall_utc": "2026-12-06T12:09:59Z",
+            "tail_mono_ns": 7200000000000,
+            "provider_kind": "exec_json",
+            "provider_state": "ok",
+            "pkg_power_w": 245.5,
+            "psu_input_w": 480.0,
+            "cpu_temp_c": 72.5,
+            "dimm_temp_c": None,
+            "vrm_temp_c": 61.0,
+            "core_freq_mhz": 4650,
+            "min_vcore_mv": 1120,
+            "delta_pkg_power_w": 5.0,
+            "delta_cpu_busy_pct": 2.5,
+            "throttle_flags": 0,
+            "throttle_reported": True,
+            "missing_metrics": ["dimm_temp_c"],
+            "precursor_soft_errors_5m": [],
+            "slope_window_s": 3,
+            "load_waveform": "normal",
+        },
+        "idle_poll_applied": True,
+        "latest_incident": {
+            "incident_id": "20261206T090000Z-11111111",
+            "boot_id": "11111111-2222-3333-4444-555555555555",
+            "generated_at_utc": "2026-12-06T09:00:00Z",
+            "priority": "P4",
+            "category": "silent_hard_reset",
+            "attribution": "hardware_oc_suspected",
+            "oc_posture": "overclocked",
+            "summary": "P4 silent_hard_reset",
+            "relative_dir": "incidents/20261206T090000Z-11111111",
+        },
+        "doctor_ok_count": 9,
+        "doctor_info_count": 3,
+        "doctor_warn_count": 1,
+        "doctor_fail_count": 0,
+        "doctor_checks": [
+            {
+                "name": "systemd_units",
+                "status": "ok",
+                "detail": "hwbox-watch.service and hwbox-collect.service enabled",
+            },
+            {
+                "name": "ipmi",
+                "status": "warn",
+                "detail": "/dev/ipmi0 not found",
+                "hint": "Load ipmi_si and ipmi_devintf if a BMC is present",
+            },
+        ],
+    }
+
+
+def make_valid_check_report_minimal_fresh() -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "hwbox_version": "0.6.0",
+        "checked_at_utc": "2026-12-06T12:12:00Z",
+        "host": {
+            "hostname": "node-sim-el7",
+            "kernel": "3.10.0-1160.el7.x86_64",
+            "arch": "x86_64",
+            "lockdown": "unknown",
+            "secure_boot": None,
+        },
+        "strict_ok": False,
+        "strict_reasons": [
+            "systemd_units_not_enabled",
+            "blackbox_ring_missing",
+        ],
+        "ring_exists": False,
+        "ring_valid_frames": 0,
+        "idle_poll_applied": False,
+        "doctor_ok_count": 5,
+        "doctor_info_count": 4,
+        "doctor_warn_count": 2,
+        "doctor_fail_count": 0,
+        "doctor_checks": [
+            {
+                "name": "blackbox_ring",
+                "status": "warn",
+                "detail": "ring file not found",
+                "hint": "Start hwbox-watch.service",
+            },
+        ],
+    }
+
+
 def run_self_tests() -> int:
     failures: list[str] = []
 
     event_validator = load_validator(SCHEMAS_DIR / "event-v1.schema.json")
     report_validator = load_validator(SCHEMAS_DIR / "report-v1.schema.json")
     api_validator = load_validator(SCHEMAS_DIR / "hwbox-api-v1.schema.json")
+    grab_manifest_validator = load_validator(SCHEMAS_DIR / "grab-manifest-v1.schema.json")
+    check_report_validator = load_validator(SCHEMAS_DIR / "check-report-v1.schema.json")
 
     def expect_valid(name: str, validator: Draft7Validator, doc: Any) -> None:
         errs = format_errors(validator, doc)
@@ -1022,12 +1201,139 @@ def run_self_tests() -> int:
     bad_api_mode["mode"] = "admin"
     expect_invalid("hwbox-api-v1 invalid mode rejected", api_validator, bad_api_mode)
 
+    # --- grab-manifest-v1 positive & negative fixtures ---
+    valid_grab_empty = make_valid_grab_manifest_empty()
+    expect_valid("grab-manifest-v1 fresh 0-incident grab", grab_manifest_validator, valid_grab_empty)
+
+    valid_grab_multi = make_valid_grab_manifest_multi()
+    expect_valid("grab-manifest-v1 multi-incident grab", grab_manifest_validator, valid_grab_multi)
+
+    valid_grab_null_opts = copy.deepcopy(valid_grab_multi)
+    valid_grab_null_opts["incidents"][0]["attribution"] = None
+    valid_grab_null_opts["incidents"][0]["oc_posture"] = None
+    valid_grab_null_opts["requested_last"] = 0
+    expect_valid(
+        "grab-manifest-v1 nullable entry fields + requested_last=0",
+        grab_manifest_validator,
+        valid_grab_null_opts,
+    )
+
+    valid_grab_max_last = copy.deepcopy(valid_grab_multi)
+    valid_grab_max_last["requested_last"] = 10
+    expect_valid("grab-manifest-v1 requested_last=10 boundary", grab_manifest_validator, valid_grab_max_last)
+
+    for prio in ["P0", "P1", "P2", "P3", "P4"]:
+        doc = copy.deepcopy(valid_grab_multi)
+        doc["incidents"][0]["priority"] = prio
+        expect_valid(f"grab-manifest-v1 incident priority={prio}", grab_manifest_validator, doc)
+
+    bad_grab_ver = copy.deepcopy(valid_grab_empty)
+    bad_grab_ver["schema_version"] = 2
+    expect_invalid("grab-manifest-v1 wrong schema_version rejected", grab_manifest_validator, bad_grab_ver)
+
+    bad_grab_mode = copy.deepcopy(valid_grab_empty)
+    bad_grab_mode["mode"] = "multi_incident"
+    expect_invalid("grab-manifest-v1 invalid mode rejected", grab_manifest_validator, bad_grab_mode)
+
+    bad_grab_neg_count = copy.deepcopy(valid_grab_empty)
+    bad_grab_neg_count["incident_count"] = -1
+    expect_invalid("grab-manifest-v1 negative incident_count rejected", grab_manifest_validator, bad_grab_neg_count)
+
+    bad_grab_last_high = copy.deepcopy(valid_grab_empty)
+    bad_grab_last_high["requested_last"] = 11
+    expect_invalid("grab-manifest-v1 requested_last > 10 rejected", grab_manifest_validator, bad_grab_last_high)
+
+    bad_grab_last_neg = copy.deepcopy(valid_grab_empty)
+    bad_grab_last_neg["requested_last"] = -1
+    expect_invalid("grab-manifest-v1 negative requested_last rejected", grab_manifest_validator, bad_grab_last_neg)
+
+    bad_grab_missing = copy.deepcopy(valid_grab_empty)
+    del bad_grab_missing["boot_history_included"]
+    expect_invalid("grab-manifest-v1 missing required boot_history_included rejected", grab_manifest_validator, bad_grab_missing)
+
+    bad_grab_extra = copy.deepcopy(valid_grab_empty)
+    bad_grab_extra["unexpected_field"] = True
+    expect_invalid("grab-manifest-v1 extra root property rejected", grab_manifest_validator, bad_grab_extra)
+
+    bad_grab_entry_prio = copy.deepcopy(valid_grab_multi)
+    bad_grab_entry_prio["incidents"][0]["priority"] = "P5"
+    expect_invalid("grab-manifest-v1 invalid incident priority rejected", grab_manifest_validator, bad_grab_entry_prio)
+
+    bad_grab_entry_extra = copy.deepcopy(valid_grab_multi)
+    bad_grab_entry_extra["incidents"][0]["extra_key"] = "nope"
+    expect_invalid("grab-manifest-v1 BundleIndexEntry extra property rejected", grab_manifest_validator, bad_grab_entry_extra)
+
+    bad_grab_warnings_item = copy.deepcopy(valid_grab_empty)
+    bad_grab_warnings_item["warnings"] = [123]
+    expect_invalid("grab-manifest-v1 non-string warning item rejected", grab_manifest_validator, bad_grab_warnings_item)
+
+    # --- check-report-v1 positive & negative fixtures ---
+    valid_check_active = make_valid_check_report_active()
+    expect_valid("check-report-v1 healthy active node with tail + incident", check_report_validator, valid_check_active)
+
+    valid_check_minimal = make_valid_check_report_minimal_fresh()
+    expect_valid("check-report-v1 minimal fresh node with omitted optionals + strict failure", check_report_validator, valid_check_minimal)
+
+    valid_check_nulls = copy.deepcopy(valid_check_minimal)
+    valid_check_nulls["uptime_s"] = None
+    valid_check_nulls["last_frame_age_s"] = None
+    valid_check_nulls["active_provider"] = None
+    valid_check_nulls["provider_state"] = None
+    valid_check_nulls["blackbox_tail"] = None
+    valid_check_nulls["latest_incident"] = None
+    valid_check_nulls["doctor_checks"][0]["hint"] = None
+    expect_valid("check-report-v1 explicit null optionals", check_report_validator, valid_check_nulls)
+
+    bad_check_ver = copy.deepcopy(valid_check_active)
+    bad_check_ver["schema_version"] = 2
+    expect_invalid("check-report-v1 wrong schema_version rejected", check_report_validator, bad_check_ver)
+
+    bad_check_missing_strict = copy.deepcopy(valid_check_active)
+    del bad_check_missing_strict["strict_ok"]
+    expect_invalid("check-report-v1 missing required strict_ok rejected", check_report_validator, bad_check_missing_strict)
+
+    bad_check_neg_fail = copy.deepcopy(valid_check_active)
+    bad_check_neg_fail["doctor_fail_count"] = -1
+    expect_invalid("check-report-v1 negative doctor_fail_count rejected", check_report_validator, bad_check_neg_fail)
+
+    bad_check_neg_frames = copy.deepcopy(valid_check_active)
+    bad_check_neg_frames["ring_valid_frames"] = -1
+    expect_invalid("check-report-v1 negative ring_valid_frames rejected", check_report_validator, bad_check_neg_frames)
+
+    bad_check_neg_uptime = copy.deepcopy(valid_check_active)
+    bad_check_neg_uptime["uptime_s"] = -5
+    expect_invalid("check-report-v1 negative uptime_s rejected", check_report_validator, bad_check_neg_uptime)
+
+    bad_check_neg_age = copy.deepcopy(valid_check_active)
+    bad_check_neg_age["last_frame_age_s"] = -1
+    expect_invalid("check-report-v1 negative last_frame_age_s rejected", check_report_validator, bad_check_neg_age)
+
+    bad_check_waveform = copy.deepcopy(valid_check_active)
+    bad_check_waveform["blackbox_tail"]["load_waveform"] = "turbo_spike"
+    expect_invalid("check-report-v1 invalid blackbox_tail.load_waveform rejected", check_report_validator, bad_check_waveform)
+
+    bad_check_incident_prio = copy.deepcopy(valid_check_active)
+    bad_check_incident_prio["latest_incident"]["priority"] = "p4"
+    expect_invalid("check-report-v1 invalid latest_incident.priority rejected", check_report_validator, bad_check_incident_prio)
+
+    bad_check_extra = copy.deepcopy(valid_check_active)
+    bad_check_extra["unexpected_root_field"] = 42
+    expect_invalid("check-report-v1 extra root property rejected", check_report_validator, bad_check_extra)
+
+    bad_check_doctor_extra = copy.deepcopy(valid_check_active)
+    bad_check_doctor_extra["doctor_checks"][0]["extra"] = True
+    expect_invalid("check-report-v1 DoctorCheckSummary extra property rejected", check_report_validator, bad_check_doctor_extra)
+
+    bad_check_host_extra = copy.deepcopy(valid_check_active)
+    bad_check_host_extra["host"]["extra"] = "nope"
+    expect_invalid("check-report-v1 HostSummary extra property rejected", check_report_validator, bad_check_host_extra)
+
     if failures:
         for item in failures:
             sys.stderr.write(f"FAIL: {item}\n")
         return 1
 
-    print("validate_schemas: OK (3 Draft-07 schemas verified + all positive/negative fixtures passed)")
+    print("validate_schemas: OK (5 Draft-07 schemas verified + all positive/negative fixtures passed)")
     return 0
 
 

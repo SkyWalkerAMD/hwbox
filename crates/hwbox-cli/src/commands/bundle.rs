@@ -25,11 +25,14 @@ use hwbox_os::sysfs::{count_sysfs_pcie_aer_devices, has_acpi_hest, RealSysfs};
 use hwbox_os::{
     read_live_kmsg_tail, read_regular_file_bounded, Clock, MockClock, SysfsAccess, SystemClock,
 };
+use hwbox_proto::fault::FaultEvent;
 use hwbox_proto::hash::{boot_id_hash, sha256_hex};
-use hwbox_proto::ingest::IngestFrameV1;
+use hwbox_proto::ingest::{
+    provider_kind_name, provider_state_name, IngestFrameV1, FRAME_TYPE_TELEMETRY,
+};
 use hwbox_proto::report::{
-    BundleIndexEntry, BundleIndexV1, IncidentReport, LiveSnapshotV1, BUNDLE_INDEX_SCHEMA_VERSION,
-    LIVE_SNAPSHOT_SCHEMA_VERSION,
+    BlackboxTailSummary, BundleIndexEntry, BundleIndexV1, IncidentReport, LiveSnapshotV1,
+    BUNDLE_INDEX_SCHEMA_VERSION, LIVE_SNAPSHOT_SCHEMA_VERSION,
 };
 use hwbox_proto::PRODUCT_VERSION;
 use serde_json::Value;
@@ -58,7 +61,7 @@ const MAX_BUNDLE_RAW_FILE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_FULL_RING_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_LIVE_KMSG_TAIL_BYTES: usize = 256 * 1024;
 const MIN_LAST_N: usize = 1;
-const MAX_LAST_N: usize = 10;
+pub(crate) const MAX_LAST_N: usize = 10;
 const SENTINEL_HOST: &str = "\u{E000}";
 const SENTINEL_SERIAL: &str = "\u{E001}";
 
@@ -105,7 +108,7 @@ pub struct BundleResult {
 
 /// Collected sensitive strings (hostnames and hardware serial numbers) to scrub under `--redact`.
 #[derive(Debug, Clone, Default)]
-struct RedactionContext {
+pub(crate) struct RedactionContext {
     hostnames: Vec<String>,
     serials: Vec<String>,
 }
@@ -119,7 +122,7 @@ impl RedactionContext {
         Self::from_multiple(&[report], &[original_hostname.to_string()], extra_serials)
     }
 
-    fn from_multiple(
+    pub(crate) fn from_multiple(
         values: &[&Value],
         original_hostnames: &[String],
         extra_serials: &[String],
@@ -159,7 +162,7 @@ impl RedactionContext {
     }
 
     /// Scrub all collected serials and full/short hostnames using non-colliding sentinels.
-    fn scrub_text(&self, input: &str) -> String {
+    pub(crate) fn scrub_text(&self, input: &str) -> String {
         let mut s = input.to_string();
         let mut touched = false;
         for host in &self.hostnames {
@@ -448,12 +451,12 @@ pub fn create_bundle(
     Ok(res.incident_id)
 }
 
-struct FullRingArtifacts {
-    raw_bytes: Vec<u8>,
-    boots_txt: String,
+pub(crate) struct FullRingArtifacts {
+    pub(crate) raw_bytes: Vec<u8>,
+    pub(crate) boots_txt: String,
 }
 
-fn load_full_ring_if_requested(
+pub(crate) fn load_full_ring_if_requested(
     state_dir: &Path,
     requested: bool,
 ) -> Result<Option<FullRingArtifacts>, String> {
@@ -505,7 +508,7 @@ fn load_full_ring_if_requested(
     }))
 }
 
-fn append_full_ring_entries(
+pub(crate) fn append_full_ring_entries(
     archive_root: &str,
     full_ring: Option<FullRingArtifacts>,
     redact: bool,
@@ -528,16 +531,18 @@ fn append_full_ring_entries(
     true
 }
 
-struct LoadedIncidentBundleInput {
-    incident_id: String,
-    inc_dir: PathBuf,
-    report_typed: IncidentReport,
-    report_val: Value,
-    report_text: String,
-    raw_paths: Vec<(String, PathBuf)>,
+pub(crate) struct LoadedIncidentBundleInput {
+    pub(crate) incident_id: String,
+    pub(crate) inc_dir: PathBuf,
+    pub(crate) report_typed: IncidentReport,
+    pub(crate) report_val: Value,
+    pub(crate) report_text: String,
+    pub(crate) raw_paths: Vec<(String, PathBuf)>,
 }
 
-fn load_incident_bundle_input(inc_dir: &Path) -> Result<LoadedIncidentBundleInput, String> {
+pub(crate) fn load_incident_bundle_input(
+    inc_dir: &Path,
+) -> Result<LoadedIncidentBundleInput, String> {
     let inc_meta = fs::symlink_metadata(inc_dir)
         .map_err(|e| format!("failed to stat incident dir {}: {e}", inc_dir.display()))?;
     if inc_meta.file_type().is_symlink() {
@@ -629,7 +634,10 @@ fn load_incident_bundle_input(inc_dir: &Path) -> Result<LoadedIncidentBundleInpu
     })
 }
 
-fn harvest_incident_binary_serials(raw_paths: &[(String, PathBuf)], out: &mut Vec<String>) {
+pub(crate) fn harvest_incident_binary_serials(
+    raw_paths: &[(String, PathBuf)],
+    out: &mut Vec<String>,
+) {
     for (rel_slash, full_path) in raw_paths {
         if is_binary_serial_artifact(rel_slash) {
             if let Some(bytes) = read_regular_file_bounded(full_path, MAX_BUNDLE_RAW_FILE_BYTES) {
@@ -639,8 +647,18 @@ fn harvest_incident_binary_serials(raw_paths: &[(String, PathBuf)], out: &mut Ve
     }
 }
 
+pub(crate) struct AppendIncidentOutcome {
+    pub(crate) omitted_redaction_paths: Vec<String>,
+    pub(crate) skipped_nested_archives: Vec<String>,
+}
+
+pub(crate) fn is_nested_tarball_artifact(rel_slash: &str) -> bool {
+    let lower = rel_slash.to_ascii_lowercase();
+    lower.ends_with(".tar.gz") || lower.ends_with(".tgz")
+}
+
 #[allow(clippy::too_many_arguments)]
-fn append_incident_entries(
+pub(crate) fn append_incident_entries(
     prefix: &str,
     mut inc: LoadedIncidentBundleInput,
     doc_report: &DoctorReport,
@@ -648,7 +666,7 @@ fn append_incident_entries(
     redact: bool,
     redact_ctx: &RedactionContext,
     entries: &mut Vec<(String, Vec<u8>)>,
-) -> Result<(), String> {
+) -> Result<AppendIncidentOutcome, String> {
     let report_bytes = if redact {
         redact_report_json_with_ctx(&mut inc.report_val, redact_ctx);
         let mut bytes = serde_json::to_vec_pretty(&inc.report_val)
@@ -674,10 +692,15 @@ fn append_incident_entries(
     };
     entries.push((format!("{prefix}/SUMMARY.txt"), summary_text.into_bytes()));
 
-    let mut omitted_raw_paths: Vec<String> = Vec::new();
+    let mut omitted_redaction_paths: Vec<String> = Vec::new();
+    let mut skipped_nested_archives: Vec<String> = Vec::new();
     for (rel_slash, full_path) in inc.raw_paths {
+        if is_nested_tarball_artifact(&rel_slash) {
+            skipped_nested_archives.push(format!("raw/{rel_slash}"));
+            continue;
+        }
         if redact && is_binary_serial_artifact(&rel_slash) {
-            omitted_raw_paths.push(format!("raw/{rel_slash}"));
+            omitted_redaction_paths.push(format!("raw/{rel_slash}"));
             continue;
         }
         let meta = fs::symlink_metadata(&full_path)
@@ -703,7 +726,7 @@ fn append_incident_entries(
             match redact_raw_artifact(&rel_slash, &data, redact_ctx) {
                 Some(redacted) => data = redacted,
                 None => {
-                    omitted_raw_paths.push(format!("raw/{rel_slash}"));
+                    omitted_redaction_paths.push(format!("raw/{rel_slash}"));
                     continue;
                 }
             }
@@ -711,12 +734,12 @@ fn append_incident_entries(
         entries.push((format!("{prefix}/raw/{rel_slash}"), data));
     }
 
-    if redact && !omitted_raw_paths.is_empty() {
-        omitted_raw_paths.sort();
+    if redact && !omitted_redaction_paths.is_empty() {
+        omitted_redaction_paths.sort();
         let mut notice = String::from(
             "hwbox bundle --redact omitted raw artifacts that embed plaintext hardware serial numbers or could not be safely decompressed/redacted:\n",
         );
-        for p in &omitted_raw_paths {
+        for p in &omitted_redaction_paths {
             notice.push_str("- ");
             notice.push_str(p);
             notice.push('\n');
@@ -726,12 +749,16 @@ fn append_incident_entries(
             notice.into_bytes(),
         ));
     }
+    skipped_nested_archives.sort();
 
-    Ok(())
+    Ok(AppendIncidentOutcome {
+        omitted_redaction_paths,
+        skipped_nested_archives,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
-fn append_common_support_entries(
+pub(crate) fn append_common_support_entries(
     archive_root: &str,
     cfg: &HwboxConfig,
     store: &IncidentStore,
@@ -783,7 +810,9 @@ fn append_common_support_entries(
     Ok(())
 }
 
-fn build_deterministic_tar_gz(mut entries: Vec<(String, Vec<u8>)>) -> Result<Vec<u8>, String> {
+pub(crate) fn build_deterministic_tar_gz(
+    mut entries: Vec<(String, Vec<u8>)>,
+) -> Result<Vec<u8>, String> {
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
     let gz_encoder = GzBuilder::new()
@@ -815,20 +844,20 @@ fn build_deterministic_tar_gz(mut entries: Vec<(String, Vec<u8>)>) -> Result<Vec
         .map_err(|e| format!("failed to finalize gzip stream: {e}"))
 }
 
-fn collect_doctor_warnings(doc_report: &DoctorReport) -> Vec<&DoctorCheck> {
+pub(crate) fn collect_doctor_warnings(doc_report: &DoctorReport) -> Vec<&DoctorCheck> {
     doc_report
         .checks
         .iter()
         .filter(|c| {
             matches!(
                 c.status.to_ascii_lowercase().as_str(),
-                "warn" | "err" | "error"
+                "warn" | "fail" | "err" | "error"
             )
         })
         .collect()
 }
 
-fn incident_sdc_label(report: &IncidentReport) -> &'static str {
+pub(crate) fn incident_sdc_label(report: &IncidentReport) -> &'static str {
     let kernel_sdc = report
         .software_faults
         .iter()
@@ -845,7 +874,7 @@ fn incident_sdc_label(report: &IncidentReport) -> &'static str {
     }
 }
 
-fn sanitize_single_line(text: &str) -> String {
+pub(crate) fn sanitize_single_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -863,7 +892,7 @@ fn sanitize_boot8(boot_id: &str) -> String {
     }
 }
 
-fn parse_proc_uptime_secs(raw: &str) -> Option<u64> {
+pub(crate) fn parse_proc_uptime_secs(raw: &str) -> Option<u64> {
     let first = raw.split_ascii_whitespace().next()?;
     let secs = first.parse::<f64>().ok()?;
     if secs.is_finite() && secs >= 0.0 {
@@ -902,7 +931,7 @@ pub fn create_bundle_with_options(
     create_single_incident_bundle(cfg, sysfs, clock, opts)
 }
 
-fn extra_hostnames_for_redaction(cfg: &HwboxConfig, sysfs: &RealSysfs) -> Vec<String> {
+pub(crate) fn extra_hostnames_for_redaction(cfg: &HwboxConfig, sysfs: &RealSysfs) -> Vec<String> {
     let mut hosts = Vec::new();
     let live_host = read_host_summary(sysfs);
     if !live_host.hostname.trim().is_empty() {
@@ -959,7 +988,7 @@ fn create_single_incident_bundle(
     let doc_report = run_doctor_no_secret_read(cfg, sysfs);
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
 
-    append_incident_entries(
+    let _ = append_incident_entries(
         &incident_id,
         inc,
         &doc_report,
@@ -1255,7 +1284,7 @@ fn create_multi_incident_bundle(
     // 4. Individual incidents under <root>/incidents/<id>/
     for item in loaded {
         let inc_prefix = format!("{archive_root}/incidents/{}", item.incident_id);
-        append_incident_entries(
+        let _ = append_incident_entries(
             &inc_prefix,
             item,
             &doc_report,
@@ -1296,25 +1325,38 @@ fn create_multi_incident_bundle(
     })
 }
 
-fn create_live_bundle(
+/// Reusable strictly read-only live capture artifacts shared by `hwbox bundle --live`
+/// and `hwbox grab`.
+pub(crate) struct LiveCaptureBundleData {
+    pub(crate) snapshot: LiveSnapshotV1,
+    pub(crate) live_kmsg_tail: Option<String>,
+    pub(crate) mcelog_tail: Option<String>,
+    pub(crate) live_tail_ring_bytes: Vec<u8>,
+    pub(crate) live_tail_ring_frames: usize,
+    pub(crate) live_ring_warning: Option<String>,
+    pub(crate) live_events: Vec<FaultEvent>,
+    pub(crate) extra_serials: Vec<String>,
+    pub(crate) doc_report: DoctorReport,
+    pub(crate) active_provider: Option<String>,
+    pub(crate) provider_state: Option<String>,
+    pub(crate) idle_poll_applied: bool,
+}
+
+/// Capture a strictly read-only live-host snapshot without ever modifying `state_dir`,
+/// spawning subprocesses, or reading `remote_udp.psk_file`.
+pub(crate) fn capture_live_bundle_data(
     cfg: &HwboxConfig,
     sysfs: &RealSysfs,
-    clock: Arc<dyn Clock>,
-    opts: &BundleOptions,
-) -> Result<BundleResult, String> {
-    // STRICTLY READ-ONLY: NEVER touch incidents/, kdump_ownership.json, last_boot_id, or psk_file!
-    let full_ring = load_full_ring_if_requested(&cfg.state_dir, opts.full_ring)?;
-
-    let now_s = clock.now_realtime_s();
-    let captured_at_utc = format_utc_iso8601(now_s);
-    let ts_compact = format_utc_timestamp(now_s);
-    let boot_id = read_boot_id(sysfs, clock.as_ref());
-    let boot8 = sanitize_boot8(&boot_id);
-    let archive_root = format!("hwbox-live-{ts_compact}-{boot8}");
+    clock: &dyn Clock,
+    captured_at_s: i64,
+    full_ring: Option<&FullRingArtifacts>,
+) -> LiveCaptureBundleData {
+    let captured_at_utc = format_utc_iso8601(captured_at_s);
+    let boot_id = read_boot_id(sysfs, clock);
 
     let host = read_host_summary(sysfs);
-    let original_hostname = host.hostname.clone();
     let cmdline_flags = probe_kernel_cmdline(sysfs);
+    let idle_poll_applied = cmdline_flags.idle_poll;
     let uptime_s = sysfs
         .read_to_string("proc/uptime")
         .ok()
@@ -1356,7 +1398,7 @@ fn create_live_bundle(
     // Read-only blackbox ring inspection filtered to current boot (strictly bounded <= 16 MiB,
     // zero symlink follow, zero unbounded fallback).
     let mut live_ring_warning: Option<String> = None;
-    let all_ring_frames: Vec<IngestFrameV1> = if let Some(ref fr) = full_ring {
+    let all_ring_frames: Vec<IngestFrameV1> = if let Some(fr) = full_ring {
         decode_valid_frames_from_bytes(&fr.raw_bytes)
     } else {
         let ring_path = cfg.state_dir.join("blackbox.ring");
@@ -1389,14 +1431,32 @@ fn create_live_bundle(
         }
     };
     let cur_boot_frames: Vec<IngestFrameV1> = all_ring_frames
-        .into_iter()
+        .iter()
         .filter(|f| f.boot_id_hash == cur_boot_hash)
+        .cloned()
         .collect();
+
+    // Resolve active provider & state skipping trailing marker frames (provider_kind == 0).
+    let provider_frame = cur_boot_frames
+        .iter()
+        .rev()
+        .find(|f| f.frame_type == FRAME_TYPE_TELEMETRY && f.provider_kind != 0)
+        .or_else(|| {
+            all_ring_frames
+                .iter()
+                .rev()
+                .find(|f| f.frame_type == FRAME_TYPE_TELEMETRY && f.provider_kind != 0)
+        })
+        .or_else(|| cur_boot_frames.last())
+        .or_else(|| all_ring_frames.last());
+    let active_provider = provider_frame.map(|f| provider_kind_name(f.provider_kind).to_string());
+    let provider_state = provider_frame.map(|f| provider_state_name(f.provider_state).to_string());
+
     let (live_tail_ring_bytes, live_tail_ring_frames) =
         slice_blackbox_tail_ring_bytes(&cur_boot_frames);
     let cur_refs: Vec<&IngestFrameV1> = cur_boot_frames.iter().collect();
     let blackbox_tail =
-        compute_blackbox_tail_summary_with_idle_poll(&[], &cur_refs, 10, cmdline_flags.idle_poll);
+        compute_blackbox_tail_summary_with_idle_poll(&[], &cur_refs, 10, idle_poll_applied);
 
     // Evaluate OC posture (read-only)
     let (mem_rated_mts, mem_configured_mts) = summarize_dimm_speeds(&smbios_table.dimms);
@@ -1499,13 +1559,13 @@ fn create_live_bundle(
     let snapshot = LiveSnapshotV1 {
         schema_version: LIVE_SNAPSHOT_SCHEMA_VERSION,
         hwbox_version: PRODUCT_VERSION.to_string(),
-        captured_at_utc: captured_at_utc.clone(),
-        host: host.clone(),
-        boot_id: boot_id.clone(),
+        captured_at_utc,
+        host,
+        boot_id,
         uptime_s,
         kernel_cmdline_flags: cmdline_flags
             .has_diagnostic_flags()
-            .then_some(cmdline_flags.clone()),
+            .then_some(cmdline_flags),
         oc_posture,
         hardware_health,
         software_faults,
@@ -1516,25 +1576,61 @@ fn create_live_bundle(
         summary_lines,
     };
 
-    let mut live_val = serde_json::to_value(&snapshot)
-        .map_err(|e| format!("failed to serialize live_report.json: {e}"))?;
-
-    // Harvest serials from SMBIOS DIMMs, NVMe identify fixtures, and live_events/snapshot JSON.
+    // Harvest serials from SMBIOS DIMMs and NVMe identify fixtures for `--redact` callers.
     let mut extra_serials = Vec::new();
-    if opts.redact {
-        for dimm in &smbios_table.dimms {
-            let trimmed = dimm.serial.trim();
-            if is_redactable_serial(trimmed) {
-                extra_serials.push(trimmed.to_string());
-            }
-        }
-        for (rel_slash, bytes) in &nvme_raw_tmp {
-            if is_binary_serial_artifact(rel_slash) {
-                harvest_serials_from_raw_binary(rel_slash, bytes, &mut extra_serials);
-            }
+    for dimm in &smbios_table.dimms {
+        let trimmed = dimm.serial.trim();
+        if is_redactable_serial(trimmed) {
+            extra_serials.push(trimmed.to_string());
         }
     }
-    let live_events_val = serde_json::to_value(&live_events).unwrap_or(Value::Null);
+    for (rel_slash, bytes) in &nvme_raw_tmp {
+        if is_binary_serial_artifact(rel_slash) {
+            harvest_serials_from_raw_binary(rel_slash, bytes, &mut extra_serials);
+        }
+    }
+
+    LiveCaptureBundleData {
+        snapshot,
+        live_kmsg_tail,
+        mcelog_tail,
+        live_tail_ring_bytes,
+        live_tail_ring_frames,
+        live_ring_warning,
+        live_events,
+        extra_serials,
+        doc_report,
+        active_provider,
+        provider_state,
+        idle_poll_applied,
+    }
+}
+
+fn create_live_bundle(
+    cfg: &HwboxConfig,
+    sysfs: &RealSysfs,
+    clock: Arc<dyn Clock>,
+    opts: &BundleOptions,
+) -> Result<BundleResult, String> {
+    // STRICTLY READ-ONLY: NEVER touch incidents/, kdump_ownership.json, last_boot_id, or psk_file!
+    let full_ring = load_full_ring_if_requested(&cfg.state_dir, opts.full_ring)?;
+
+    let now_s = clock.now_realtime_s();
+    let ts_compact = format_utc_timestamp(now_s);
+    let live = capture_live_bundle_data(cfg, sysfs, clock.as_ref(), now_s, full_ring.as_ref());
+    let boot8 = sanitize_boot8(&live.snapshot.boot_id);
+    let archive_root = format!("hwbox-live-{ts_compact}-{boot8}");
+    let original_hostname = live.snapshot.host.hostname.clone();
+
+    let mut live_val = serde_json::to_value(&live.snapshot)
+        .map_err(|e| format!("failed to serialize live_report.json: {e}"))?;
+
+    let extra_serials: &[String] = if opts.redact {
+        &live.extra_serials
+    } else {
+        &[]
+    };
+    let live_events_val = serde_json::to_value(&live.live_events).unwrap_or(Value::Null);
     let mut live_hostnames = vec![original_hostname.clone()];
     if let Some(ref ov) = cfg.remote_udp.hostname_override {
         if !ov.trim().is_empty() {
@@ -1544,7 +1640,7 @@ fn create_live_bundle(
     let redact_ctx = RedactionContext::from_multiple(
         &[&live_val, &live_events_val],
         &live_hostnames,
-        &extra_serials,
+        extra_serials,
     );
 
     if opts.redact {
@@ -1560,14 +1656,17 @@ fn create_live_bundle(
         .map_err(|e| format!("failed to format live_report.json: {e}"))?;
     live_report_bytes.push(b'\n');
 
+    let doc_warnings = collect_doctor_warnings(&live.doc_report);
     let live_summary_raw = render_live_summary(
         &archive_root,
-        &snapshot,
-        live_kmsg_tail.as_deref().map(str::len),
-        mcelog_tail.as_deref().map(str::len),
-        live_tail_ring_frames,
+        &live.snapshot,
+        live.live_kmsg_tail.as_deref().map(str::len),
+        live.mcelog_tail.as_deref().map(str::len),
+        live.live_tail_ring_frames,
         &doc_warnings,
-        live_ring_warning.as_deref(),
+        live.live_ring_warning.as_deref(),
+        live.idle_poll_applied,
+        opts.redact,
     );
     let live_summary = if opts.redact {
         redact_text_lines(&live_summary_raw, &redact_ctx)
@@ -1585,7 +1684,7 @@ fn create_live_bundle(
         live_report_bytes,
     ));
 
-    if let Some(ref kmsg_txt) = live_kmsg_tail {
+    if let Some(ref kmsg_txt) = live.live_kmsg_tail {
         let data = if opts.redact {
             redact_text_lines(kmsg_txt, &redact_ctx).into_bytes()
         } else {
@@ -1593,7 +1692,7 @@ fn create_live_bundle(
         };
         entries.push((format!("{archive_root}/raw/live_kernel_tail.log"), data));
     }
-    if let Some(ref mce_txt) = mcelog_tail {
+    if let Some(ref mce_txt) = live.mcelog_tail {
         let data = if opts.redact {
             redact_text_lines(mce_txt, &redact_ctx).into_bytes()
         } else {
@@ -1601,10 +1700,10 @@ fn create_live_bundle(
         };
         entries.push((format!("{archive_root}/raw/mcelog_tail.log"), data));
     }
-    if !live_tail_ring_bytes.is_empty() {
+    if !live.live_tail_ring_bytes.is_empty() {
         entries.push((
             format!("{archive_root}/raw/blackbox_live_tail.ring"),
-            live_tail_ring_bytes,
+            live.live_tail_ring_bytes,
         ));
     }
 
@@ -1613,7 +1712,7 @@ fn create_live_bundle(
         &archive_root,
         cfg,
         &store,
-        &doc_report,
+        &live.doc_report,
         now_s,
         opts.redact,
         &redact_ctx,
@@ -1657,7 +1756,30 @@ fn create_live_bundle(
     })
 }
 
-fn render_live_summary(
+pub(crate) fn format_blackbox_tail_block(
+    bts: &BlackboxTailSummary,
+    idle_poll_applied: bool,
+) -> String {
+    let mut buf = String::new();
+    render_blackbox_tail_summary(&mut buf, bts);
+    let mut out = String::new();
+    for line in buf
+        .lines()
+        .skip_while(|l| l.trim().is_empty() || l.starts_with("==="))
+    {
+        if idle_poll_applied && line.starts_with("Load Waveform:") {
+            out.push_str(line);
+            out.push_str(" (host /proc/cmdline idle=poll applied)\n");
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_live_summary(
     archive_root: &str,
     snapshot: &LiveSnapshotV1,
     live_kmsg_bytes: Option<usize>,
@@ -1665,8 +1787,15 @@ fn render_live_summary(
     live_tail_ring_frames: usize,
     doc_warnings: &[&DoctorCheck],
     live_ring_warning: Option<&str>,
+    idle_poll_applied: bool,
+    redact: bool,
 ) -> String {
     let mut out = String::new();
+    let display_host = if redact {
+        "REDACTED-HOST"
+    } else {
+        snapshot.host.hostname.as_str()
+    };
 
     // Block 1: Host & Uptime
     out.push_str("=== [1/6] HOST & UPTIME ===\n");
@@ -1674,8 +1803,7 @@ fn render_live_summary(
     out.push_str(&format!("Captured:        {}\n", snapshot.captured_at_utc));
     out.push_str(&format!("Version:         {}\n", snapshot.hwbox_version));
     out.push_str(&format!(
-        "Host:            {} (kernel={}, arch={}, lockdown={}, secure_boot={})\n",
-        snapshot.host.hostname,
+        "Host:            {display_host} (kernel={}, arch={}, lockdown={}, secure_boot={})\n",
         snapshot.host.kernel,
         snapshot.host.arch,
         snapshot.host.lockdown,
@@ -1778,15 +1906,7 @@ fn render_live_summary(
     // Block 4: Live Blackbox Tail
     out.push_str("\n=== [4/6] LIVE BLACKBOX TAIL ===\n");
     if let Some(ref bts) = snapshot.blackbox_tail {
-        let mut buf = String::new();
-        render_blackbox_tail_summary(&mut buf, bts);
-        for line in buf
-            .lines()
-            .skip_while(|l| l.trim().is_empty() || l.starts_with("==="))
-        {
-            out.push_str(line);
-            out.push('\n');
-        }
+        out.push_str(&format_blackbox_tail_block(bts, idle_poll_applied));
         if live_tail_ring_frames > 0 {
             out.push_str(&format!(
                 "Live Tail Ring:  {live_tail_ring_frames} frame(s) captured in raw/blackbox_live_tail.ring\n"
@@ -1845,7 +1965,7 @@ fn default_bundle_filename(hostname: &str, incident_id: &str, redact: bool) -> S
     format!("hwbox-bundle-{safe_host}-{safe_inc}.tar.gz")
 }
 
-fn reject_existing_symlink_output(path: &Path) -> Result<(), String> {
+pub(crate) fn reject_existing_symlink_output(path: &Path) -> Result<(), String> {
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return Err(format!(
@@ -1915,7 +2035,7 @@ fn default_fallback_temp_dir() -> PathBuf {
     }
 }
 
-fn sanitize_filename_component(raw: &str) -> String {
+pub(crate) fn sanitize_filename_component(raw: &str) -> String {
     let cleaned: String = raw
         .trim()
         .chars()
@@ -2170,13 +2290,49 @@ fn collect_serials_from_json(value: &Value, out: &mut BTreeSet<String>) {
     }
 }
 
-fn redact_json_recursive(value: &mut Value, ctx: &RedactionContext) {
+fn is_protected_schema_key(key_lower: &str) -> bool {
+    matches!(
+        key_lower,
+        "schema_version"
+            | "mode"
+            | "hwbox_version"
+            | "priority"
+            | "category"
+            | "status"
+            | "kind"
+            | "relative_dir"
+            | "incident_id"
+            | "boot_id"
+            | "prev_boot_id"
+            | "generated_at_utc"
+            | "captured_at_utc"
+            | "checked_at_utc"
+            | "arch"
+            | "lockdown"
+            | "provider_kind"
+            | "provider_state"
+            | "load_waveform"
+            | "domain"
+            | "primary"
+            | "confidence"
+            | "ecc"
+            | "nvme"
+            | "pcie_aer"
+            | "psu"
+            | "subsystem"
+            | "severity"
+    )
+}
+
+pub(crate) fn redact_json_recursive(value: &mut Value, ctx: &RedactionContext) {
     match value {
         Value::Object(map) => {
             for (k, v) in map.iter_mut() {
                 let lower = k.to_ascii_lowercase();
                 if (is_serial_key(&lower) && !v.is_null()) || lower == "hostname" {
                     *v = Value::String("REDACTED".to_string());
+                } else if is_protected_schema_key(&lower) && v.is_string() {
+                    // Preserve structural schema const/enum/metadata strings intact.
                 } else {
                     redact_json_recursive(v, ctx);
                 }
@@ -2198,7 +2354,7 @@ fn redact_json_recursive(value: &mut Value, ctx: &RedactionContext) {
 }
 
 fn is_redactable_hostname(hostname: &str) -> bool {
-    !hostname.is_empty()
+    hostname.len() >= 2
         && !hostname.eq_ignore_ascii_case("unknown")
         && !hostname.eq_ignore_ascii_case("localhost")
         && hostname != "REDACTED-HOST"
@@ -2241,8 +2397,48 @@ fn harvest_serials_from_raw_binary(rel_slash: &str, bytes: &[u8], out: &mut Vec<
     }
 }
 
+fn redact_wtmp_recent_json(data: &[u8], ctx: &RedactionContext) -> Option<Vec<u8>> {
+    let mut val: Value = serde_json::from_slice(data).ok()?;
+    if let Some(arr) = val.as_array_mut() {
+        for item in arr.iter_mut() {
+            let Some(obj) = item.as_object_mut() else {
+                continue;
+            };
+            let ut_type = obj.get("ut_type").and_then(Value::as_i64).unwrap_or(0);
+            let ut_user = obj
+                .get("ut_user")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let is_lifecycle =
+                ut_type == 1 || ut_type == 2 || ut_user == "reboot" || ut_user == "shutdown";
+            if !is_lifecycle {
+                if let Some(u) = obj.get_mut("ut_user") {
+                    if u.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                        *u = Value::String("REDACTED-USER".to_string());
+                    }
+                }
+                if let Some(h) = obj.get_mut("ut_host") {
+                    if h.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                        *h = Value::String("REDACTED-HOST".to_string());
+                    }
+                }
+            }
+        }
+    }
+    redact_json_recursive(&mut val, ctx);
+    let mut bytes = serde_json::to_vec_pretty(&val).ok()?;
+    bytes.push(b'\n');
+    Some(bytes)
+}
+
 fn redact_raw_artifact(rel_path: &str, data: &[u8], ctx: &RedactionContext) -> Option<Vec<u8>> {
     let lower = rel_path.to_ascii_lowercase();
+    if lower == "wtmp_recent.json" || lower.ends_with("/wtmp_recent.json") {
+        if let Some(redacted) = redact_wtmp_recent_json(data, ctx) {
+            return Some(redacted);
+        }
+    }
     let is_pstore_text =
         lower.contains("pstore/") && (lower.contains("dmesg-") || lower.contains("console-"));
     let is_plain_text = lower.ends_with(".log")
@@ -2278,7 +2474,7 @@ fn redact_raw_artifact(rel_path: &str, data: &[u8], ctx: &RedactionContext) -> O
     Some(data.to_vec())
 }
 
-fn redact_text_lines(text: &str, ctx: &RedactionContext) -> String {
+pub(crate) fn redact_text_lines(text: &str, ctx: &RedactionContext) -> String {
     let mut out = String::with_capacity(text.len());
     for chunk in text.split_inclusive('\n') {
         let (line, newline) = match chunk.strip_suffix('\n') {
@@ -4367,5 +4563,90 @@ enabled = true
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redaction_preserves_schema_consts_for_short_colliding_hostnames_and_scrubs_wtmp_recent_json()
+    {
+        // 1-char bare hostname must not be treated as a global substring redaction token.
+        assert!(!is_redactable_hostname("a"));
+        assert!(!is_redactable_hostname(""));
+        assert!(!is_redactable_hostname("localhost"));
+        assert!(is_redactable_hostname("P1"));
+        assert!(is_redactable_hostname("ok"));
+
+        // Short colliding hostnames ("P1", "ok", "grab") MUST NOT corrupt structural schema keys!
+        let mut manifest_val = json!({
+            "schema_version": 1,
+            "hwbox_version": "0.6.0",
+            "mode": "unified_grab",
+            "host_hostname": "grab",
+            "priority": "P1",
+            "category": "memory_ecc_ue",
+            "status": "ok",
+            "relative_dir": "incidents/20261206T000000Z-0000-11223344",
+            "summary": "Fault on host grab with P1 alert ok",
+            "hardware_health": {
+                "ecc": "ok",
+                "nvme": "ok",
+                "pcie_aer": "ok",
+                "psu": "ok"
+            },
+            "details": {
+                "nvme": {
+                    "serial": "SN-NVME-1234",
+                    "note": "host grab device"
+                }
+            }
+        });
+        let ctx = RedactionContext::from_multiple(
+            &[&manifest_val],
+            &["P1".to_string(), "ok".to_string(), "grab".to_string()],
+            &[],
+        );
+        redact_json_recursive(&mut manifest_val, &ctx);
+
+        assert_eq!(manifest_val["mode"], "unified_grab");
+        assert_eq!(manifest_val["priority"], "P1");
+        assert_eq!(manifest_val["category"], "memory_ecc_ue");
+        assert_eq!(manifest_val["status"], "ok");
+        assert_eq!(manifest_val["hardware_health"]["ecc"], "ok");
+        assert_eq!(manifest_val["hardware_health"]["nvme"], "ok");
+        assert_eq!(manifest_val["hardware_health"]["pcie_aer"], "ok");
+        assert_eq!(manifest_val["hardware_health"]["psu"], "ok");
+        // Free-form text and nested serials are still scrubbed.
+        assert!(!manifest_val["summary"].as_str().unwrap().contains("grab"));
+        assert_eq!(manifest_val["details"]["nvme"]["serial"], "REDACTED");
+        assert!(!manifest_val["details"]["nvme"]["note"]
+            .as_str()
+            .unwrap()
+            .contains("grab"));
+
+        // P1-4: redact_raw_artifact scrubs non-lifecycle ut_user & ut_host in wtmp_recent.json.
+        let wtmp_json = serde_json::to_vec(&json!([
+            {
+                "ut_type": 7,
+                "ut_pid": 999,
+                "ut_line": "pts/1",
+                "ut_user": "alice_ssh",
+                "ut_host": "192.0.2.88",
+                "tv_sec": 1796558000
+            },
+            {
+                "ut_type": 2,
+                "ut_pid": 0,
+                "ut_line": "~",
+                "ut_user": "reboot",
+                "ut_host": "6.8.0-sim",
+                "tv_sec": 1796550000
+            }
+        ]))
+        .unwrap();
+        let redacted_wtmp =
+            redact_raw_artifact("wtmp_recent.json", &wtmp_json, &ctx).expect("redacted wtmp json");
+        let parsed: Value = serde_json::from_slice(&redacted_wtmp).expect("valid json");
+        assert_eq!(parsed[0]["ut_user"], "REDACTED-USER");
+        assert_eq!(parsed[0]["ut_host"], "REDACTED-HOST");
+        assert_eq!(parsed[1]["ut_user"], "reboot");
     }
 }

@@ -192,15 +192,28 @@ pub fn run(args: &[String]) -> i32 {
     0
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PskReadPolicy {
+    ReadContents,
+    MetadataOnlyBundle,
+    MetadataOnlyCheck,
+}
+
 /// Fast, zero-subprocess read-only readiness check (`test_providers = false`).
 pub fn run_doctor(cfg: &HwboxConfig, sysfs: &RealSysfs) -> DoctorReport {
-    run_doctor_internal(cfg, sysfs, false, &SystemClock, true)
+    run_doctor_internal(cfg, sysfs, false, &SystemClock, PskReadPolicy::ReadContents)
 }
 
 /// Fast, zero-subprocess read-only readiness check for `hwbox bundle` that NEVER opens or
 /// reads `remote_udp.psk_file` contents (inspects `symlink_metadata` only).
 pub fn run_doctor_no_secret_read(cfg: &HwboxConfig, sysfs: &RealSysfs) -> DoctorReport {
-    run_doctor_internal(cfg, sysfs, false, &SystemClock, false)
+    run_doctor_internal(
+        cfg,
+        sysfs,
+        false,
+        &SystemClock,
+        PskReadPolicy::MetadataOnlyBundle,
+    )
 }
 
 /// Full readiness check with optional live drop-in provider verification (`test_providers`).
@@ -213,7 +226,30 @@ pub fn run_doctor_with_options(
     test_providers: bool,
     clock: &dyn Clock,
 ) -> DoctorReport {
-    run_doctor_internal(cfg, sysfs, test_providers, clock, true)
+    run_doctor_internal(
+        cfg,
+        sysfs,
+        test_providers,
+        clock,
+        PskReadPolicy::ReadContents,
+    )
+}
+
+/// Full readiness check with optional live drop-in provider verification that NEVER opens
+/// or reads `remote_udp.psk_file` contents (inspects `symlink_metadata` only).
+pub fn run_doctor_no_secret_read_with_options(
+    cfg: &HwboxConfig,
+    sysfs: &RealSysfs,
+    test_providers: bool,
+    clock: &dyn Clock,
+) -> DoctorReport {
+    run_doctor_internal(
+        cfg,
+        sysfs,
+        test_providers,
+        clock,
+        PskReadPolicy::MetadataOnlyCheck,
+    )
 }
 
 fn run_doctor_internal(
@@ -221,7 +257,7 @@ fn run_doctor_internal(
     sysfs: &RealSysfs,
     test_providers: bool,
     clock: &dyn Clock,
-    read_psk_contents: bool,
+    psk_policy: PskReadPolicy,
 ) -> DoctorReport {
     let mut checks = Vec::new();
 
@@ -534,33 +570,62 @@ fn run_doctor_internal(
         });
     }
 
-    // 11. Blackbox state_dir & ring
+    // 11. Blackbox state_dir & ring (strict symlink_metadata, never follow symlinks)
     let ring_path = cfg.state_dir.join("blackbox.ring");
-    if ring_path.is_file() {
-        checks.push(DoctorCheck {
-            name: "blackbox_ring".to_string(),
-            status: "ok".to_string(),
-            detail: format!("ring file present at {}", ring_path.display()),
-            hint: None,
-        });
-    } else {
-        checks.push(DoctorCheck {
-            name: "blackbox_ring".to_string(),
-            status: "info".to_string(),
-            detail: format!("ring file not yet created at {}", ring_path.display()),
-            hint: Some("Start `hwbox-watch.service` or run `hwbox watch --once`".to_string()),
-        });
+    match std::fs::symlink_metadata(&ring_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            checks.push(DoctorCheck {
+                name: "blackbox_ring".to_string(),
+                status: "warn".to_string(),
+                detail: format!(
+                    "ring path {} is a symlink (refused by O_NOFOLLOW policy)",
+                    ring_path.display()
+                ),
+                hint: Some(format!(
+                    "Remove the symlink at {} and restart `hwbox-watch.service` to create a regular ring file",
+                    ring_path.display()
+                )),
+            });
+        }
+        Ok(meta) if meta.file_type().is_file() => {
+            checks.push(DoctorCheck {
+                name: "blackbox_ring".to_string(),
+                status: "ok".to_string(),
+                detail: format!("ring file present at {}", ring_path.display()),
+                hint: None,
+            });
+        }
+        Ok(_) => {
+            checks.push(DoctorCheck {
+                name: "blackbox_ring".to_string(),
+                status: "warn".to_string(),
+                detail: format!("ring path {} is not a regular file", ring_path.display()),
+                hint: Some(format!(
+                    "Replace {} with a regular blackbox ring file via `hwbox-watch.service`",
+                    ring_path.display()
+                )),
+            });
+        }
+        Err(_) => {
+            checks.push(DoctorCheck {
+                name: "blackbox_ring".to_string(),
+                status: "info".to_string(),
+                detail: format!("ring file not yet created at {}", ring_path.display()),
+                hint: Some("Start `hwbox-watch.service` or run `hwbox watch --once`".to_string()),
+            });
+        }
     }
 
     // 12. Remote UDP blackbox mirroring configuration (`[remote_udp]`)
-    checks.push(check_remote_udp_config(cfg, read_psk_contents));
+    checks.push(check_remote_udp_config(cfg, psk_policy));
 
     // 13. Systemd unit enablement (pure sysfs/root check, strictly zero-subprocess)
     checks.push(check_systemd_units(sysfs));
 
-    // 14. Telemetry provider discovery chain (read-only: never touch live watch ingest socket)
+    // 14. Telemetry provider discovery chain (read-only: never touch live watch ingest socket,
+    //     and never probe host /usr/bin/{turbostat,sensors} under custom sysfs_root)
     let tm_clock = Arc::new(SystemClock);
-    let tm = TelemetryManager::new_readonly(cfg, tm_clock);
+    let tm = TelemetryManager::new_readonly_for_sysfs(cfg, sysfs, tm_clock);
     let providers = tm.discover_status_with_sysfs(sysfs);
 
     // 15. Optional live drop-in provider verification (`--test-providers` only)
@@ -667,7 +732,7 @@ fn check_systemd_units(sysfs: &dyn SysfsAccess) -> DoctorCheck {
     }
 }
 
-fn check_remote_udp_config(cfg: &HwboxConfig, read_psk_contents: bool) -> DoctorCheck {
+fn check_remote_udp_config(cfg: &HwboxConfig, psk_policy: PskReadPolicy) -> DoctorCheck {
     let ru = &cfg.remote_udp;
     if !ru.enabled {
         return DoctorCheck {
@@ -719,13 +784,13 @@ fn check_remote_udp_config(cfg: &HwboxConfig, read_psk_contents: bool) -> Doctor
     enum PskCheckOutcome {
         NoneConfigured,
         LoadedBytes(usize),
-        MetadataOnlyPresent,
+        MetadataOnlyPresent(&'static str),
     }
 
     let mut psk_outcome = PskCheckOutcome::NoneConfigured;
     if let Some(ref psk_path) = ru.psk_file {
-        if read_psk_contents {
-            match load_psk_file(psk_path) {
+        match psk_policy {
+            PskReadPolicy::ReadContents => match load_psk_file(psk_path) {
                 Ok(bytes) => {
                     psk_outcome = PskCheckOutcome::LoadedBytes(bytes.len());
                 }
@@ -737,20 +802,25 @@ fn check_remote_udp_config(cfg: &HwboxConfig, read_psk_contents: bool) -> Doctor
                         psk_path.display()
                     ));
                 }
-            }
-        } else {
-            // Strict metadata-only inspection: ZERO open()/read() calls on psk_file.
-            match check_psk_metadata_only(psk_path) {
-                Ok(()) => {
-                    psk_outcome = PskCheckOutcome::MetadataOnlyPresent;
-                }
-                Err(e) => {
-                    issues.push(format!("psk_file invalid: {e}"));
-                    hints.push(format!(
-                        "Ensure {} is a regular file with owner-only permissions (`chmod 600 {}`)",
-                        psk_path.display(),
-                        psk_path.display()
-                    ));
+            },
+            PskReadPolicy::MetadataOnlyBundle | PskReadPolicy::MetadataOnlyCheck => {
+                // Strict metadata-only inspection: ZERO open()/read() calls on psk_file.
+                let context_label = match psk_policy {
+                    PskReadPolicy::MetadataOnlyCheck => "check",
+                    _ => "bundle",
+                };
+                match check_psk_metadata_only(psk_path) {
+                    Ok(()) => {
+                        psk_outcome = PskCheckOutcome::MetadataOnlyPresent(context_label);
+                    }
+                    Err(e) => {
+                        issues.push(format!("psk_file invalid: {e}"));
+                        hints.push(format!(
+                            "Ensure {} is a regular file with owner-only permissions (`chmod 600 {}`)",
+                            psk_path.display(),
+                            psk_path.display()
+                        ));
+                    }
                 }
             }
         }
@@ -775,11 +845,11 @@ fn check_remote_udp_config(cfg: &HwboxConfig, read_psk_contents: bool) -> Doctor
             ),
             hint: None,
         },
-        PskCheckOutcome::MetadataOnlyPresent => DoctorCheck {
+        PskCheckOutcome::MetadataOnlyPresent(ctx) => DoctorCheck {
             name: "remote_udp".to_string(),
             status: "ok".to_string(),
             detail: format!(
-                "enabled with {} target(s), HMAC-SHA256 PSK path present (contents not read during bundle)",
+                "enabled with {} target(s), HMAC-SHA256 PSK path present (contents not read during {ctx})",
                 non_empty_targets.len()
             ),
             hint: None,
@@ -1111,7 +1181,7 @@ fn summarize_frame_metrics(frame: &IngestFrameV1) -> ProviderMetricsSummary {
     }
 }
 
-fn format_metrics_compact(m: &ProviderMetricsSummary) -> String {
+pub(crate) fn format_metrics_compact(m: &ProviderMetricsSummary) -> String {
     let mut parts = Vec::new();
     if let Some(v) = m.pkg_power_w {
         parts.push(format!("pkg={v:.1}W"));
@@ -1171,7 +1241,7 @@ fn format_metrics_compact(m: &ProviderMetricsSummary) -> String {
     parts.join(" ")
 }
 
-fn format_oc_meta_compact(oc: &ProviderOcMetadata) -> String {
+pub(crate) fn format_oc_meta_compact(oc: &ProviderOcMetadata) -> String {
     let mut parts = Vec::new();
     if let Some(active) = oc.oc_active {
         parts.push(format!("oc_active={active}"));
@@ -2404,6 +2474,118 @@ mod tests {
             nat_dis.detail,
             "pure-rust sysfs (hwmon_temp=k10temp, powercap=absent, cpufreq=ok; backfill_from_native_linux=disabled)"
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn doctor_blackbox_ring_rejects_non_regular_and_symlink_and_distinguishes_no_secret_read_context(
+    ) {
+        use crate::config::RemoteUdpConfig;
+
+        let base = temp_dir("ring-and-psk-ctx");
+        let sysroot = base.join("sysroot");
+        let state_dir = base.join("state");
+        fs::create_dir_all(&sysroot).expect("mkdir sysroot");
+        fs::create_dir_all(&state_dir).expect("mkdir state");
+
+        // 0o600 short PSK file (proves zero open()/read() in both bundle and check contexts)
+        let psk_path = base.join("ctx.psk");
+        fs::write(&psk_path, b"SHORT").expect("write psk");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&psk_path, fs::Permissions::from_mode(0o600)).expect("chmod 600");
+        }
+
+        let cfg = HwboxConfig {
+            state_dir: state_dir.clone(),
+            run_dir: base.join("run"),
+            providers_dirs: Vec::new(),
+            enable_turbostat: true,
+            enable_sensors: true,
+            remote_udp: RemoteUdpConfig {
+                enabled: true,
+                targets: vec!["192.0.2.10:51400".to_string()],
+                psk_file: Some(psk_path),
+                hostname_override: None,
+                send_every_n_frames: 1,
+            },
+            ..HwboxConfig::default()
+        };
+        let sysfs = RealSysfs::with_root(&sysroot);
+
+        // 1. P2-5c context distinction + P2-1 hermetic custom sysfs_root isolation
+        let rep_bundle = run_doctor_no_secret_read(&cfg, &sysfs);
+        let udp_bundle = rep_bundle
+            .checks
+            .iter()
+            .find(|c| c.name == "remote_udp")
+            .expect("remote_udp bundle");
+        assert_eq!(udp_bundle.status, "ok");
+        assert!(udp_bundle
+            .detail
+            .contains("contents not read during bundle"));
+
+        let rep_check = run_doctor_no_secret_read_with_options(&cfg, &sysfs, false, &SystemClock);
+        let udp_check = rep_check
+            .checks
+            .iter()
+            .find(|c| c.name == "remote_udp")
+            .expect("remote_udp check");
+        assert_eq!(udp_check.status, "ok");
+        assert!(udp_check.detail.contains("contents not read during check"));
+        for pname in ["turbostat", "sensors"] {
+            let p = rep_check
+                .providers
+                .iter()
+                .find(|p| p.name == pname)
+                .expect("provider entry");
+            assert!(
+                !p.available,
+                "{pname} must be unavailable under custom root"
+            );
+            assert!(p.detail.contains("custom sysfs_root"));
+        }
+
+        // 2. P1-2: blackbox.ring directory -> warn; regular file -> ok; Unix symlink -> warn
+        let ring_path = state_dir.join("blackbox.ring");
+        fs::create_dir_all(&ring_path).expect("mkdir dir ring");
+        let rep_dir = run_doctor_no_secret_read(&cfg, &sysfs);
+        let ring_dir = rep_dir
+            .checks
+            .iter()
+            .find(|c| c.name == "blackbox_ring")
+            .expect("blackbox_ring dir");
+        assert_eq!(ring_dir.status, "warn");
+        assert!(ring_dir.detail.contains("not a regular file"));
+        fs::remove_dir_all(&ring_path).expect("rm dir ring");
+
+        fs::write(&ring_path, b"regular-ring").expect("write regular ring");
+        let rep_reg = run_doctor_no_secret_read(&cfg, &sysfs);
+        let ring_reg = rep_reg
+            .checks
+            .iter()
+            .find(|c| c.name == "blackbox_ring")
+            .expect("blackbox_ring reg");
+        assert_eq!(ring_reg.status, "ok");
+        fs::remove_file(&ring_path).expect("rm regular ring");
+
+        #[cfg(unix)]
+        {
+            let target = base.join("real.ring");
+            fs::write(&target, b"real").expect("write target");
+            std::os::unix::fs::symlink(&target, &ring_path).expect("symlink ring");
+            let rep_sym = run_doctor_no_secret_read(&cfg, &sysfs);
+            let ring_sym = rep_sym
+                .checks
+                .iter()
+                .find(|c| c.name == "blackbox_ring")
+                .expect("blackbox_ring symlink");
+            assert_eq!(ring_sym.status, "warn");
+            assert!(ring_sym.detail.contains("symlink"));
+            assert!(ring_sym.hint.is_some());
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

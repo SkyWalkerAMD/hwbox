@@ -8,6 +8,8 @@ use crate::fault::{CorrelationKey, FaultEvent, Severity, Subsystem};
 pub const REPORT_SCHEMA_VERSION: u32 = 1;
 pub const BUNDLE_INDEX_SCHEMA_VERSION: u32 = 1;
 pub const LIVE_SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+pub const GRAB_MANIFEST_SCHEMA_VERSION: u32 = 1;
+pub const CHECK_REPORT_SCHEMA_VERSION: u32 = 1;
 
 /// Type alias for host identity metadata shared by `IncidentReport` and `LiveSnapshotV1`.
 pub type HostIdentity = HostSummary;
@@ -731,6 +733,97 @@ pub struct LiveSnapshotV1 {
     pub summary_lines: Vec<String>,
 }
 
+/// Unified single-layer support archive manifest (`manifest.json`) written by `hwbox grab`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrabManifestV1 {
+    pub schema_version: u32,
+    pub hwbox_version: String,
+    pub captured_at_utc: String,
+    pub mode: String,
+    pub host_hostname: String,
+    pub boot_id: String,
+    pub redacted: bool,
+    pub no_collect: bool,
+    pub full_ring_included: bool,
+    pub live_included: bool,
+    pub boot_history_included: bool,
+    pub requested_last: u32,
+    pub incident_count: u32,
+    #[serde(default)]
+    pub incidents: Vec<BundleIndexEntry>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Machine-readable single-line JSON output emitted by `hwbox grab --json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrabResultV1 {
+    pub ok: bool,
+    pub hwbox_version: String,
+    pub output_path: String,
+    pub archive_root: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub redacted: bool,
+    pub incident_count: u32,
+    pub full_ring_included: bool,
+    pub live_included: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_verdict: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_attribution: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_provider: Option<String>,
+    pub doctor_warn_count: u32,
+    pub doctor_fail_count: u32,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Serializable readiness check summary shared by `CheckReportV1` (`hwbox check --json`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorCheckSummary {
+    pub name: String,
+    pub status: String,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+/// Machine-readable single-line JSON health dashboard emitted by `hwbox check --json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CheckReportV1 {
+    pub schema_version: u32,
+    pub hwbox_version: String,
+    pub checked_at_utc: String,
+    pub host: HostIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uptime_s: Option<u64>,
+    pub strict_ok: bool,
+    #[serde(default)]
+    pub strict_reasons: Vec<String>,
+    pub ring_exists: bool,
+    pub ring_valid_frames: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_frame_age_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blackbox_tail: Option<BlackboxTailSummary>,
+    #[serde(default)]
+    pub idle_poll_applied: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_incident: Option<BundleIndexEntry>,
+    pub doctor_ok_count: u32,
+    pub doctor_info_count: u32,
+    pub doctor_warn_count: u32,
+    pub doctor_fail_count: u32,
+    #[serde(default)]
+    pub doctor_checks: Vec<DoctorCheckSummary>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -806,5 +899,103 @@ mod tests {
         let live_back: LiveSnapshotV1 =
             serde_json::from_str(&live_json).expect("deserialize LiveSnapshotV1");
         assert_eq!(live_back, live);
+    }
+
+    #[test]
+    fn v060_grab_and_check_types_roundtrip() {
+        let entry = BundleIndexEntry {
+            incident_id: "20261206T080000Z-0000-11223344".to_string(),
+            boot_id: "11223344".to_string(),
+            generated_at_utc: "2026-12-06T08:00:00Z".to_string(),
+            priority: "P4".to_string(),
+            category: "silent_hard_reset".to_string(),
+            attribution: Some("hardware_oc_suspected".to_string()),
+            oc_posture: Some("overclocked".to_string()),
+            summary: "P4 silent_hard_reset".to_string(),
+            relative_dir: "incidents/20261206T080000Z-0000-11223344".to_string(),
+        };
+
+        let manifest = GrabManifestV1 {
+            schema_version: GRAB_MANIFEST_SCHEMA_VERSION,
+            hwbox_version: crate::PRODUCT_VERSION.to_string(),
+            captured_at_utc: "2026-12-06T12:00:00Z".to_string(),
+            mode: "unified_grab".to_string(),
+            host_hostname: "REDACTED-HOST".to_string(),
+            boot_id: "11223344-5566-7788-99aa-bbccddeeff00".to_string(),
+            redacted: true,
+            no_collect: false,
+            full_ring_included: true,
+            live_included: true,
+            boot_history_included: true,
+            requested_last: 3,
+            incident_count: 1,
+            incidents: vec![entry.clone()],
+            warnings: vec!["no_warnings_sample".to_string()],
+        };
+        let manifest_json = serde_json::to_string(&manifest).expect("serialize GrabManifestV1");
+        let manifest_back: GrabManifestV1 =
+            serde_json::from_str(&manifest_json).expect("deserialize GrabManifestV1");
+        assert_eq!(manifest_back, manifest);
+
+        let grab_res = GrabResultV1 {
+            ok: true,
+            hwbox_version: crate::PRODUCT_VERSION.to_string(),
+            output_path: "/tmp/hwbox-grab-20261206T120000Z.tar.gz".to_string(),
+            archive_root: "hwbox-grab-20261206T120000Z".to_string(),
+            size_bytes: 12345,
+            sha256: "a".repeat(64),
+            redacted: true,
+            incident_count: 1,
+            full_ring_included: true,
+            live_included: true,
+            latest_verdict: Some("P4 silent_hard_reset".to_string()),
+            latest_attribution: Some("hardware_oc_suspected".to_string()),
+            active_provider: Some("native".to_string()),
+            doctor_warn_count: 1,
+            doctor_fail_count: 0,
+            warnings: Vec::new(),
+        };
+        let grab_res_json = serde_json::to_string(&grab_res).expect("serialize GrabResultV1");
+        let grab_res_back: GrabResultV1 =
+            serde_json::from_str(&grab_res_json).expect("deserialize GrabResultV1");
+        assert_eq!(grab_res_back, grab_res);
+
+        let check = CheckReportV1 {
+            schema_version: CHECK_REPORT_SCHEMA_VERSION,
+            hwbox_version: crate::PRODUCT_VERSION.to_string(),
+            checked_at_utc: "2026-12-06T12:00:00Z".to_string(),
+            host: HostIdentity {
+                hostname: "node-sim-amd".to_string(),
+                kernel: "6.8.0-sim".to_string(),
+                arch: "x86_64".to_string(),
+                lockdown: "none".to_string(),
+                secure_boot: Some(false),
+            },
+            uptime_s: Some(7200),
+            strict_ok: true,
+            strict_reasons: Vec::new(),
+            ring_exists: true,
+            ring_valid_frames: 120,
+            last_frame_age_s: Some(1),
+            active_provider: Some("native".to_string()),
+            provider_state: Some("ok".to_string()),
+            blackbox_tail: None,
+            idle_poll_applied: true,
+            latest_incident: Some(entry),
+            doctor_ok_count: 9,
+            doctor_info_count: 3,
+            doctor_warn_count: 1,
+            doctor_fail_count: 0,
+            doctor_checks: vec![DoctorCheckSummary {
+                name: "blackbox_ring".to_string(),
+                status: "ok".to_string(),
+                detail: "ring file present".to_string(),
+                hint: None,
+            }],
+        };
+        let check_json = serde_json::to_string(&check).expect("serialize CheckReportV1");
+        let check_back: CheckReportV1 =
+            serde_json::from_str(&check_json).expect("deserialize CheckReportV1");
+        assert_eq!(check_back, check);
     }
 }
