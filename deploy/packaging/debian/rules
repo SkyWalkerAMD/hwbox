@@ -36,6 +36,7 @@ override_dh_auto_install:
 	install -D -m 0644 docs/BIOS-GUIDE.md debian/hwbox/usr/share/doc/hwbox/BIOS-GUIDE.md
 	install -D -m 0644 docs/PROVIDER-PROTOCOL.md debian/hwbox/usr/share/doc/hwbox/PROVIDER-PROTOCOL.md
 	install -D -m 0644 docs/API.md debian/hwbox/usr/share/doc/hwbox/API.md
+	install -D -m 0644 docs/INTEGRATION-CONTRACT-0.7.0.md debian/hwbox/usr/share/doc/hwbox/INTEGRATION-CONTRACT-0.7.0.md
 	install -d -m 0755 debian/hwbox/var/lib/hwbox
 	install -d -m 0750 debian/hwbox/var/lib/hwbox/receiver
 

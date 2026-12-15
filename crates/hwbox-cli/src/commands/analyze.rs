@@ -2053,6 +2053,10 @@ mod tests {
             kernel_cmdline_flags: None,
             stale_kdump_ignored: Vec::new(),
             userspace_crashes: None,
+            host_resources: None,
+            collectors: std::collections::BTreeMap::new(),
+            boot_history: Vec::new(),
+            fault_timeline: Vec::new(),
         };
 
         let text = render_report(&report);
@@ -2208,6 +2212,10 @@ mod tests {
             kernel_cmdline_flags: None,
             stale_kdump_ignored: Vec::new(),
             userspace_crashes: None,
+            host_resources: None,
+            collectors: std::collections::BTreeMap::new(),
+            boot_history: Vec::new(),
+            fault_timeline: Vec::new(),
         };
 
         let text = render_report(&report);
@@ -2413,6 +2421,10 @@ mod tests {
             }),
             stale_kdump_ignored: vec!["192.0.2.10-2026-12-01".to_string()],
             userspace_crashes: None,
+            host_resources: None,
+            collectors: std::collections::BTreeMap::new(),
+            boot_history: Vec::new(),
+            fault_timeline: Vec::new(),
         };
 
         let text = render_report(&report);
@@ -2727,6 +2739,10 @@ mod tests {
                 storm_reason: Some("multi_binary_crash_storm".to_string()),
                 samples: vec!["worker_a[10]: segfault".to_string()],
             }),
+            host_resources: None,
+            collectors: std::collections::BTreeMap::new(),
+            boot_history: Vec::new(),
+            fault_timeline: Vec::new(),
         };
 
         let storm_txt = render_report(&report);

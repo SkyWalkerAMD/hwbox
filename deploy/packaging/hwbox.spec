@@ -1,5 +1,5 @@
 Name:           hwbox
-Version:        0.6.0
+Version:        0.7.0
 Release:        1%{?dist}
 Summary:        Read-only Linux hardware fault blackbox and reboot root-cause analyzer
 
@@ -128,7 +128,7 @@ fi
 
 %files
 %license LICENSE
-%doc README.md README.zh-CN.md CHANGELOG.md docs/ARCHITECTURE.md docs/BIOS-GUIDE.md docs/PROVIDER-PROTOCOL.md docs/API.md
+%doc README.md README.zh-CN.md CHANGELOG.md docs/ARCHITECTURE.md docs/BIOS-GUIDE.md docs/PROVIDER-PROTOCOL.md docs/API.md docs/INTEGRATION-CONTRACT-0.7.0.md
 %{_bindir}/hwbox
 %{_unitdir}/hwbox-collect.service
 %{_unitdir}/hwbox-watch.service
@@ -149,6 +149,22 @@ fi
 %dir %attr(0750, root, root) %{_sharedstatedir}/hwbox/receiver
 
 %changelog
+* Tue Dec 15 2026 hwbox Maintainers <maintainers@example.invalid> - 0.7.0-1
+- Add pre-install historical fault forensics (`--history` / `--include-pre-install`,
+  `--since-boots`, `--since-days`, `--collector-timeout`, `--total-timeout`) and
+  `hwbox api diagnostics --api 1` (`diagnostics-v1`) with strict read-only
+  guarantees and non-failing exit code 0 partial degradation.
+- Add accurate host resource probing (`/proc/meminfo` with pre-3.14 fallback,
+  EL7-safe `libc::statvfs` for `/` and `state_dir`, `/proc/sys/kernel/tainted`),
+  17-collector 6-state health map (`ok|disabled|not_supported|permission_denied|
+  timeout|error`), pure-Rust read-only SQLite 3 + WAL `rasdaemon` reader (zero
+  `libsqlite3`), gzip-bomb-safe rotated `.gz` log scanner, `/var/lib/systemd/pstore`
+  and `kdump` head+tail readers, read-only `ipmitool`/`smartctl`/`nvme`/`nvidia-smi`
+  probes, and deterministic 6-category / 4-scope `fault_timeline` deduplication.
+- Align APEI/HEST Firmware-First EDAC status (`FirmwareFirst` / `disabled`),
+  package `docs/INTEGRATION-CONTRACT-0.7.0.md`, and extend 8-distro smoke tests
+  with `hwbox api diagnostics --api 1`.
+
 * Sun Dec 06 2026 hwbox Maintainers <maintainers@example.invalid> - 0.6.0-1
 - Add one-command unified support capture (`hwbox grab`) producing a flat
   single-layer `.tar.gz` archive (GRAB_SUMMARY.txt, manifest.json

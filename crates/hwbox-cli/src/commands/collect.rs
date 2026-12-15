@@ -52,6 +52,7 @@ use hwbox_os::chipset_reset::{
     detect_lockdown_mode, extract_amd_s5_from_log_lines, probe_chipset_reset_with_logs_and_source,
     ChipsetPlatform, ChipsetResetStatus,
 };
+use hwbox_os::cmd_exec::os_error_to_collector_health;
 use hwbox_os::ipmi_ioctl::{LinuxIpmiDevice, IPMI_SESSION_DEADLINE_MS};
 use hwbox_os::kmsg_reader::read_boot_kmsg_head;
 use hwbox_os::nvme_ioctl::LinuxNvmeDevice;
@@ -67,8 +68,14 @@ use hwbox_os::pstore_kdump::{
 use hwbox_os::sysfs::{
     count_sysfs_pcie_aer_devices, has_acpi_hest, read_pcie_parent_max_link_width, RealSysfs,
 };
-use hwbox_os::{Clock, IpmiTransport, NvmeTransport, ReadOnlyIpmiCmd, SysfsAccess, SystemClock};
+use hwbox_os::{
+    Clock, IpmiTransport, NvmeTransport, OsError, ReadOnlyIpmiCmd, SysfsAccess, SystemClock,
+};
 use hwbox_proto::api::sanitize_control_chars;
+use hwbox_proto::diagnostics::{
+    DiagnosticsOptions, MAX_COLLECTOR_TIMEOUT_MS, MAX_TOTAL_TIMEOUT_MS, MIN_COLLECTOR_TIMEOUT_MS,
+    MIN_TOTAL_TIMEOUT_MS,
+};
 use hwbox_proto::fault::{FaultEvent, Severity, Subsystem};
 use hwbox_proto::ingest::{
     boot_id_hash, IngestFrameV1, FRAME_TYPE_TELEMETRY, PRESENCE_PSU_INPUT, PRESENCE_THROTTLE,
@@ -82,6 +89,9 @@ use serde_json::json;
 
 use crate::blackbox::ring::RingBuffer;
 use crate::config::HwboxConfig;
+use crate::forensics::{
+    parse_since_boots, parse_since_days, parse_timeout_ms, run_diagnostics_with_clock,
+};
 use crate::history::scan_history_pattern;
 use crate::kdump_ownership::{lookup_kdump_owner, record_kdump_owners};
 use crate::oc_baseline::lookup_boot_oc_metadata;
@@ -116,13 +126,17 @@ pub fn run(args: &[String]) -> i32 {
     let mut state_dir: Option<PathBuf> = None;
     let mut force = false;
     let mut no_raw_snapshots = false;
+    let mut diag_opts = DiagnosticsOptions::default();
 
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
         if arg == "-h" || arg == "--help" {
             println!(
-                "Usage: hwbox collect [--config PATH] [--force] [--no-raw-snapshots] [--state-dir DIR]"
+                "Usage: hwbox collect [--config PATH] [--force] [--no-raw-snapshots]\n\
+                 \x20                    [--history|--include-pre-install] [--since-boots <1..50>]\n\
+                 \x20                    [--since-days <1..365>] [--collector-timeout <sec|Ns|Nms>]\n\
+                 \x20                    [--total-timeout <sec|Ns|Nms>] [--state-dir DIR]"
             );
             return 0;
         }
@@ -130,6 +144,112 @@ pub fn run(args: &[String]) -> i32 {
             force = true;
         } else if arg == "--no-raw-snapshots" {
             no_raw_snapshots = true;
+        } else if arg == "--history" || arg == "--include-pre-install" {
+            diag_opts.history_included = true;
+        } else if let Some(val) = arg.strip_prefix("--since-boots=") {
+            match parse_since_boots(val) {
+                Ok(v) => diag_opts.since_boots = v,
+                Err(msg) => {
+                    eprintln!("error: {msg}");
+                    return 1;
+                }
+            }
+        } else if arg == "--since-boots" {
+            i += 1;
+            let Some(val) = args.get(i) else {
+                eprintln!("error: --since-boots requires <1..50>");
+                return 1;
+            };
+            match parse_since_boots(val) {
+                Ok(v) => diag_opts.since_boots = v,
+                Err(msg) => {
+                    eprintln!("error: {msg}");
+                    return 1;
+                }
+            }
+        } else if let Some(val) = arg.strip_prefix("--since-days=") {
+            match parse_since_days(val) {
+                Ok(v) => diag_opts.since_days = v,
+                Err(msg) => {
+                    eprintln!("error: {msg}");
+                    return 1;
+                }
+            }
+        } else if arg == "--since-days" {
+            i += 1;
+            let Some(val) = args.get(i) else {
+                eprintln!("error: --since-days requires <1..365>");
+                return 1;
+            };
+            match parse_since_days(val) {
+                Ok(v) => diag_opts.since_days = v,
+                Err(msg) => {
+                    eprintln!("error: {msg}");
+                    return 1;
+                }
+            }
+        } else if let Some(val) = arg.strip_prefix("--collector-timeout=") {
+            match parse_timeout_ms(
+                val,
+                MIN_COLLECTOR_TIMEOUT_MS,
+                MAX_COLLECTOR_TIMEOUT_MS,
+                "--collector-timeout",
+            ) {
+                Ok(v) => diag_opts.collector_timeout_ms = v,
+                Err(msg) => {
+                    eprintln!("error: {msg}");
+                    return 1;
+                }
+            }
+        } else if arg == "--collector-timeout" {
+            i += 1;
+            let Some(val) = args.get(i) else {
+                eprintln!("error: --collector-timeout requires <sec|Ns|Nms>");
+                return 1;
+            };
+            match parse_timeout_ms(
+                val,
+                MIN_COLLECTOR_TIMEOUT_MS,
+                MAX_COLLECTOR_TIMEOUT_MS,
+                "--collector-timeout",
+            ) {
+                Ok(v) => diag_opts.collector_timeout_ms = v,
+                Err(msg) => {
+                    eprintln!("error: {msg}");
+                    return 1;
+                }
+            }
+        } else if let Some(val) = arg.strip_prefix("--total-timeout=") {
+            match parse_timeout_ms(
+                val,
+                MIN_TOTAL_TIMEOUT_MS,
+                MAX_TOTAL_TIMEOUT_MS,
+                "--total-timeout",
+            ) {
+                Ok(v) => diag_opts.total_timeout_ms = v,
+                Err(msg) => {
+                    eprintln!("error: {msg}");
+                    return 1;
+                }
+            }
+        } else if arg == "--total-timeout" {
+            i += 1;
+            let Some(val) = args.get(i) else {
+                eprintln!("error: --total-timeout requires <sec|Ns|Nms>");
+                return 1;
+            };
+            match parse_timeout_ms(
+                val,
+                MIN_TOTAL_TIMEOUT_MS,
+                MAX_TOTAL_TIMEOUT_MS,
+                "--total-timeout",
+            ) {
+                Ok(v) => diag_opts.total_timeout_ms = v,
+                Err(msg) => {
+                    eprintln!("error: {msg}");
+                    return 1;
+                }
+            }
         } else if let Some(val) = arg.strip_prefix("--config=") {
             config_path = Some(PathBuf::from(val));
         } else if arg == "--config" {
@@ -169,7 +289,7 @@ pub fn run(args: &[String]) -> i32 {
     let sysfs = RealSysfs::from_env();
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
 
-    match run_collect_with_options(&cfg, &sysfs, clock, force, no_raw_snapshots) {
+    match run_collect_with_diagnostics(&cfg, &sysfs, clock, force, no_raw_snapshots, &diag_opts) {
         Ok(CollectOutcome::SkippedAlreadyCollected { boot_id }) => {
             println!(
                 "hwbox collect: boot_id {boot_id} already collected; skipping (hint: run 'hwbox triage' to inspect or '--force' to re-collect)"
@@ -211,6 +331,25 @@ pub fn run_collect_with_options(
     clock: Arc<dyn Clock>,
     force: bool,
     no_raw_snapshots: bool,
+) -> Result<CollectOutcome, String> {
+    run_collect_with_diagnostics(
+        cfg,
+        sysfs,
+        clock,
+        force,
+        no_raw_snapshots,
+        &DiagnosticsOptions::default(),
+    )
+}
+
+/// Core testable collector with explicit raw snapshot and v0.7.0 diagnostic history/timeout options.
+pub fn run_collect_with_diagnostics(
+    cfg: &HwboxConfig,
+    sysfs: &RealSysfs,
+    clock: Arc<dyn Clock>,
+    force: bool,
+    no_raw_snapshots: bool,
+    diag_opts: &DiagnosticsOptions,
 ) -> Result<CollectOutcome, String> {
     let store = IncidentStore::new(cfg.state_dir.clone(), cfg.retention_max_incidents);
     let boot_id = read_boot_id(sysfs, clock.as_ref());
@@ -308,11 +447,12 @@ pub fn run_collect_with_options(
     collect_pcie_aer(sysfs, &mut events, &mut collectors_status);
 
     // 11. NVMe & block ioerr_cnt
-    collect_nvme_and_block(sysfs, &mut events, &mut raw_files, &mut collectors_status);
+    let nvme_ioctl_err =
+        collect_nvme_and_block(sysfs, &mut events, &mut raw_files, &mut collectors_status);
 
     // 12. IPMI (Linux ioctl or hermetic binary fixtures under custom root)
     let prev_sel_id = store.read_last_sel_record_id();
-    collect_ipmi(
+    let ipmi_ioctl_err = collect_ipmi(
         sysfs,
         clock.as_ref(),
         prev_sel_id,
@@ -610,6 +750,44 @@ pub fn run_collect_with_options(
 
     let incident_id = store.allocate_incident_id(created_at_s, &boot_id);
 
+    // 17. v0.7.0 unified host resources, structured collector health map, and optional history timeline.
+    let sysfs_root = sysfs.is_custom_root().then(|| sysfs.root());
+    let mut diag = run_diagnostics_with_clock(
+        sysfs,
+        sysfs_root,
+        Some(&cfg.state_dir),
+        clock.as_ref(),
+        diag_opts,
+    );
+    // Guarantee IPMI/NVMe ioctl errors observed during collect are never silently swallowed as Ok.
+    if let Some(ref err) = ipmi_ioctl_err {
+        if diag
+            .collectors
+            .get("bmc_sel")
+            .is_none_or(|c| !c.status.is_degraded())
+        {
+            diag.collectors
+                .insert("bmc_sel".to_string(), os_error_to_collector_health(err, 0));
+        }
+    }
+    if let Some(ref err) = nvme_ioctl_err {
+        if diag
+            .collectors
+            .get("storage_smart")
+            .is_none_or(|c| !c.status.is_degraded())
+        {
+            diag.collectors.insert(
+                "storage_smart".to_string(),
+                os_error_to_collector_health(err, 0),
+            );
+        }
+    }
+    let (boot_history, fault_timeline) = if diag_opts.history_included {
+        (diag.boot_history, diag.fault_timeline)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
     let mut report = IncidentReport {
         schema_version: REPORT_SCHEMA_VERSION,
         incident_id,
@@ -641,6 +819,10 @@ pub fn run_collect_with_options(
             .then_some(cmdline_flags),
         stale_kdump_ignored: kdump_out.stale_ignored,
         userspace_crashes,
+        host_resources: Some(diag.host_resources),
+        collectors: diag.collectors,
+        boot_history,
+        fault_timeline,
     };
 
     let history_pattern = Some(scan_history_pattern(&cfg.state_dir, &report));
@@ -1603,7 +1785,7 @@ pub(crate) fn collect_nvme_and_block(
     events: &mut Vec<FaultEvent>,
     raw_files: &mut Vec<(String, Vec<u8>)>,
     status: &mut Vec<CollectorStatus>,
-) {
+) -> Option<OsError> {
     // 1. Probe structured /sys/block/* metadata and build non-filtered NVMe ioerr_cnt map
     let block_samples = collect_block_samples(sysfs);
     let total_block_devs = block_samples.len();
@@ -1616,6 +1798,8 @@ pub(crate) fn collect_nvme_and_block(
 
     let mut covered_blocks: HashSet<String> = HashSet::new();
     let mut nvme_devs_checked = 0usize;
+    let mut nvme_ioctl_ok = 0usize;
+    let mut first_nvme_err: Option<OsError> = None;
 
     // 2. Hermetic binary fixtures under custom root
     if sysfs.is_custom_root() && sysfs.exists("hwbox_fixture/nvme") {
@@ -1672,21 +1856,43 @@ pub(crate) fn collect_nvme_and_block(
                     continue;
                 }
                 let dev_path = format!("/dev/{dev}");
-                let elpe = transport
-                    .identify_controller(&dev_path)
-                    .ok()
-                    .and_then(|b| parse_nvme_identify_elpe(&b).ok())
-                    .unwrap_or(0);
-                let smart = transport
-                    .get_log_page(&dev_path, 0x02, 512)
-                    .ok()
-                    .and_then(|b| parse_nvme_smart_log(&b).ok());
+                let elpe = match transport.identify_controller(&dev_path) {
+                    Ok(b) => parse_nvme_identify_elpe(&b).ok().unwrap_or(0),
+                    Err(e) => {
+                        if first_nvme_err.is_none()
+                            && !matches!(e, OsError::NotFound(_) | OsError::UnsupportedPlatform(_))
+                        {
+                            first_nvme_err = Some(e);
+                        }
+                        0
+                    }
+                };
+                let smart = match transport.get_log_page(&dev_path, 0x02, 512) {
+                    Ok(b) => {
+                        nvme_ioctl_ok += 1;
+                        parse_nvme_smart_log(&b).ok()
+                    }
+                    Err(e) => {
+                        if first_nvme_err.is_none()
+                            && !matches!(e, OsError::NotFound(_) | OsError::UnsupportedPlatform(_))
+                        {
+                            first_nvme_err = Some(e);
+                        }
+                        None
+                    }
+                };
                 let err_entries = (usize::from(elpe) + 1).min(64);
-                let errors = transport
-                    .get_log_page(&dev_path, 0x01, err_entries * 64)
-                    .ok()
-                    .and_then(|b| parse_nvme_error_log(&b).ok())
-                    .unwrap_or_default();
+                let errors = match transport.get_log_page(&dev_path, 0x01, err_entries * 64) {
+                    Ok(b) => parse_nvme_error_log(&b).ok().unwrap_or_default(),
+                    Err(e) => {
+                        if first_nvme_err.is_none()
+                            && !matches!(e, OsError::NotFound(_) | OsError::UnsupportedPlatform(_))
+                        {
+                            first_nvme_err = Some(e);
+                        }
+                        Vec::new()
+                    }
+                };
                 let bdf = read_trimmed(sysfs, &format!("sys/class/nvme/{dev}/address"));
                 let ioerr = find_nvme_ioerr(&dev, &block_ioerrs, &mut covered_blocks);
 
@@ -1713,18 +1919,30 @@ pub(crate) fn collect_nvme_and_block(
         evaluate_block_ioerr_snapshot(&remaining_samples);
     events.extend(blk_events);
 
-    let st = if nvme_devs_checked > 0 || total_block_devs > 0 {
+    let nvme_degraded = first_nvme_err.is_some() && nvme_ioctl_ok == 0;
+    let st = if nvme_degraded {
+        CollectorState::Degraded
+    } else if nvme_devs_checked > 0 || total_block_devs > 0 {
         CollectorState::Ok
     } else {
         CollectorState::Unavailable
     };
+    let mut detail = format!(
+        "{nvme_devs_checked} nvme controllers, {total_block_devs} block devices, skipped_removable_or_virtual={skipped_removable_or_virtual}"
+    );
+    if let Some(ref err) = first_nvme_err {
+        detail.push_str(&format!("; nvme_ioctl_err={err}"));
+    }
     status.push(CollectorStatus {
         name: "nvme".to_string(),
         status: st,
-        detail: Some(format!(
-            "{nvme_devs_checked} nvme controllers, {total_block_devs} block devices, skipped_removable_or_virtual={skipped_removable_or_virtual}"
-        )),
+        detail: Some(detail),
     });
+    if nvme_degraded {
+        first_nvme_err
+    } else {
+        None
+    }
 }
 
 fn find_nvme_ioerr(
@@ -1755,7 +1973,7 @@ fn collect_ipmi(
     events: &mut Vec<FaultEvent>,
     raw_files: &mut Vec<(String, Vec<u8>)>,
     status: &mut Vec<CollectorStatus>,
-) {
+) -> Option<OsError> {
     if sysfs.is_custom_root() {
         if !sysfs.exists("hwbox_fixture/ipmi") {
             status.push(CollectorStatus {
@@ -1763,7 +1981,7 @@ fn collect_ipmi(
                 status: CollectorState::Unavailable,
                 detail: Some("no fixture hwbox_fixture/ipmi".to_string()),
             });
-            return;
+            return None;
         }
 
         let mut any_fixture = false;
@@ -1850,19 +2068,24 @@ fn collect_ipmi(
             status: CollectorState::Ok,
             detail: Some(detail),
         });
-        return;
+        return None;
     }
 
     // Real Linux IPMI device with 15s deadline and 6-command read-only whitelist.
     let device = match LinuxIpmiDevice::open_default() {
         Ok(d) => d,
         Err(e) => {
+            let legacy_state = match e {
+                OsError::PermissionDenied(_) | OsError::Timeout(_) => CollectorState::Degraded,
+                _ => CollectorState::Unavailable,
+            };
             status.push(CollectorStatus {
                 name: "ipmi".to_string(),
-                status: CollectorState::Unavailable,
+                status: legacy_state,
                 detail: Some(e.to_string()),
             });
-            return;
+            return (!matches!(e, OsError::NotFound(_) | OsError::UnsupportedPlatform(_)))
+                .then_some(e);
         }
     };
 
@@ -1870,20 +2093,41 @@ fn collect_ipmi(
         .now_monotonic_ns()
         .saturating_add(IPMI_SESSION_DEADLINE_MS * 1_000_000);
 
-    let iana_mfg_id = device
-        .execute(ReadOnlyIpmiCmd::GetDeviceId, deadline)
-        .ok()
-        .and_then(|b| decode_device_id(&b).ok().map(|d| d.iana_mfg_id));
+    let mut first_ipmi_err: Option<OsError> = None;
 
-    let chassis = device
-        .execute(ReadOnlyIpmiCmd::GetChassisStatus, deadline)
-        .ok()
-        .and_then(|b| decode_chassis_status(&b).ok());
+    let iana_mfg_id = match device.execute(ReadOnlyIpmiCmd::GetDeviceId, deadline) {
+        Ok(b) => decode_device_id(&b).ok().map(|d| d.iana_mfg_id),
+        Err(e) => {
+            if matches!(e, OsError::Timeout(_) | OsError::PermissionDenied(_)) {
+                first_ipmi_err = Some(e);
+            }
+            None
+        }
+    };
 
-    let cause = device
-        .execute(ReadOnlyIpmiCmd::GetSystemRestartCause, deadline)
-        .ok()
-        .and_then(|b| decode_restart_cause(&b).ok());
+    let chassis = match device.execute(ReadOnlyIpmiCmd::GetChassisStatus, deadline) {
+        Ok(b) => decode_chassis_status(&b).ok(),
+        Err(e) => {
+            if first_ipmi_err.is_none()
+                && matches!(e, OsError::Timeout(_) | OsError::PermissionDenied(_))
+            {
+                first_ipmi_err = Some(e);
+            }
+            None
+        }
+    };
+
+    let cause = match device.execute(ReadOnlyIpmiCmd::GetSystemRestartCause, deadline) {
+        Ok(b) => decode_restart_cause(&b).ok(),
+        Err(e) => {
+            if first_ipmi_err.is_none()
+                && matches!(e, OsError::Timeout(_) | OsError::PermissionDenied(_))
+            {
+                first_ipmi_err = Some(e);
+            }
+            None
+        }
+    };
 
     let _sel_info = device
         .execute(ReadOnlyIpmiCmd::GetSelInfo, deadline)
@@ -1901,9 +2145,15 @@ fn collect_ipmi(
     let sel_records = walk_sel_chain(iana_mfg_id, |rec_id| {
         device
             .execute(ReadOnlyIpmiCmd::GetSelEntry { record_id: rec_id }, deadline)
-            .map_err(|e| DecodeError::InvalidFormat {
-                context: "ipmi_sel_fetch",
-                detail: e.to_string(),
+            .map_err(|e| {
+                let msg = e.to_string();
+                if first_ipmi_err.is_none() {
+                    first_ipmi_err = Some(e);
+                }
+                DecodeError::InvalidFormat {
+                    context: "ipmi_sel_fetch",
+                    detail: msg,
+                }
             })
     })
     .unwrap_or_default();
@@ -1922,11 +2172,21 @@ fn collect_ipmi(
     if bmc_clock.dual_clock_detected {
         detail.push_str("; bmc_sel_dual_clock_detected");
     }
+    if let Some(ref err) = first_ipmi_err {
+        detail.push_str(&format!("; ipmi_err={err}"));
+        status.push(CollectorStatus {
+            name: "ipmi".to_string(),
+            status: CollectorState::Degraded,
+            detail: Some(detail),
+        });
+        return first_ipmi_err;
+    }
     status.push(CollectorStatus {
         name: "ipmi".to_string(),
         status: CollectorState::Ok,
         detail: Some(detail),
     });
+    None
 }
 
 fn decode_sel_entries_fixture(bytes: &[u8], iana_mfg_id: Option<u32>) -> Vec<SelRecord> {

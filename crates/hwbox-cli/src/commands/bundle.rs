@@ -1574,6 +1574,10 @@ pub(crate) fn capture_live_bundle_data(
         blackbox_tail,
         warnings,
         summary_lines,
+        host_resources: None,
+        collectors: std::collections::BTreeMap::new(),
+        boot_history: Vec::new(),
+        fault_timeline: Vec::new(),
     };
 
     // Harvest serials from SMBIOS DIMMs and NVMe identify fixtures for `--redact` callers.
@@ -2636,6 +2640,10 @@ mod tests {
             kernel_cmdline_flags: None,
             stale_kdump_ignored: Vec::new(),
             userspace_crashes: None,
+            host_resources: None,
+            collectors: std::collections::BTreeMap::new(),
+            boot_history: Vec::new(),
+            fault_timeline: Vec::new(),
         };
 
         // Include raw text with invalid UTF-8 byte (0xFF), compressed .enc.z, and binary serial artifacts
@@ -3079,6 +3087,10 @@ mod tests {
             kernel_cmdline_flags: None,
             stale_kdump_ignored: Vec::new(),
             userspace_crashes: None,
+            host_resources: None,
+            collectors: std::collections::BTreeMap::new(),
+            boot_history: Vec::new(),
+            fault_timeline: Vec::new(),
         };
         store.save_incident(&report, &[]).expect("save v040 report");
 
@@ -3312,6 +3324,10 @@ mod tests {
                 "192.0.2.10-2026-11-29".to_string(),
             ],
             userspace_crashes: None,
+            host_resources: None,
+            collectors: std::collections::BTreeMap::new(),
+            boot_history: Vec::new(),
+            fault_timeline: Vec::new(),
         };
         store.save_incident(&report, &[]).expect("save v041 report");
 
@@ -3512,6 +3528,10 @@ mod tests {
             kernel_cmdline_flags: None,
             stale_kdump_ignored: Vec::new(),
             userspace_crashes: None,
+            host_resources: None,
+            collectors: std::collections::BTreeMap::new(),
+            boot_history: Vec::new(),
+            fault_timeline: Vec::new(),
         }
     }
 

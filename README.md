@@ -5,9 +5,9 @@
 English | [简体中文](README.zh-CN.md)
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Version: 0.6.0](https://img.shields.io/badge/Version-0.6.0-brightgreen.svg)](CHANGELOG.md)
+[![Version: 0.7.0](https://img.shields.io/badge/Version-0.7.0-brightgreen.svg)](CHANGELOG.md)
 
-`hwbox` is a single static Rust binary for Linux servers and workstations. It runs continuously with minimal overhead to record pre-crash power, thermal, clock, voltage, and throttle telemetry into a fixed-size local ring buffer (and optional remote authenticated UDP mirrors), automatically harvests multi-source firmware and kernel evidence on the next boot, classifies why a machine rebooted across a deterministic **P0–P4** hierarchy, and gives operators two one-command entry points: **`hwbox check`** (instant read-only health dashboard) and **`hwbox grab`** (unified single-layer redacted support bundle).
+`hwbox` is a single static Rust binary for Linux servers and workstations. It runs continuously with minimal overhead to record pre-crash power, thermal, clock, voltage, and throttle telemetry into a fixed-size local ring buffer (and optional remote authenticated UDP mirrors), automatically harvests multi-source firmware and kernel evidence on the next boot, classifies why a machine rebooted across a deterministic **P0–P4** hierarchy, provides **`hwbox api diagnostics --api 1`** for non-failing pre-install historical fault forensics (`--history`), and gives operators two one-command entry points: **`hwbox check`** (instant read-only health dashboard) and **`hwbox grab`** (unified single-layer redacted support bundle).
 
 ---
 
@@ -31,7 +31,8 @@ When a Linux server suddenly resets under load, critical clues are scattered acr
 
 - **Pre-crash flight recorder (`hwbox watch`)**: Writes fixed-size 256-byte IEEE 802.3 CRC-32 (`0xEDB88320`) verified frames (`IngestFrameV1`) into a pre-allocated ring file (`/var/lib/hwbox/blackbox.ring`, default `8 MiB` = 32,768 frames, ~9.1 hours at 1 Hz) with zero unbounded log growth, plus optional HMAC-SHA256 authenticated remote UDP mirroring (`364 B` `HwboxUdpPacketV1`) that survives instantaneous PSU/VRM trips.
 - **Early-boot forensic collector (`hwbox collect`)**: Runs once per boot (`hwbox-collect.service`), correlates firmware/kernel/BMC evidence against the previous boot's blackbox tail, and stores an immutable JSON incident report (`report.json`) plus bounded raw evidence snapshots (`<= 512 KiB` total per incident) under `/var/lib/hwbox/incidents/`.
-- **One-command health check & unified capture (`hwbox check` & `hwbox grab`, `v0.6.0+`)**: Verify host readiness, active watch ring telemetry, and latest incident status in one strictly read-only, zero-subprocess command (`hwbox check [--strict --json]`), or capture a flat single-layer redacted support bundle (`hwbox grab`) containing live diagnostics, recent incidents, full blackbox ring, and pure-Rust `wtmp` boot history with zero nested `.tar.gz` archives.
+- **Pre-install historical fault forensics & unified diagnostics (`hwbox api diagnostics`, `v0.7.0+`)**: Single strictly read-only, non-failing (exit code `0` even on partial collector degradation) JSON API reporting accurate host memory/disk resources (`/proc/meminfo` + `libc::statvfs`), a 17-collector 6-state capability/health map (`ok|disabled|not_supported|permission_denied|timeout|error`), and opt-in `--history` (`--include-pre-install`) multi-boot forensics across persistent `journald`, rotated `.gz`/plain `/var/log/*`, pure Safe Rust read-only SQLite 3 + WAL `rasdaemon` DB, `/var/log/mcelog`, `/var/lib/systemd/pstore`, bounded `kdump` head+tail, ACPI BERT, BMC SEL, NVMe/SATA/SAS SMART, NVIDIA GPU health/Xid, and boot history — deduplicated into a 6-category / 4-scope `fault_timeline` (see [docs/INTEGRATION-CONTRACT-0.7.0.md](docs/INTEGRATION-CONTRACT-0.7.0.md)).
+- **One-command health check & unified capture (`hwbox check` & `hwbox grab`, `v0.6.0+`)**: Verify host readiness, active watch ring telemetry, and latest incident status in one strictly read-only, zero-subprocess command (`hwbox check [--history] [--strict --json]`), or capture a flat single-layer redacted support bundle (`hwbox grab`) containing live diagnostics, recent incidents, full blackbox ring, and pure-Rust `wtmp` boot history with zero nested `.tar.gz` archives.
 - **Deep post-crash workflow (`hwbox triage` & `hwbox bundle`)**: Immediately summarizes the verdict, boot continuity, hardware reset status, pre-death blackbox metrics, and previous-boot kernel/journal tail, and exports targeted single-incident, multi-incident (`--last`), or live-only (`--live`) `.tar.gz` archives.
 
 ### Permanent Safety & Operational Guarantees
@@ -41,7 +42,7 @@ When a Linux server suddenly resets under load, critical clues are scattered acr
 | **Strict Read-Only Hardware Access** | Zero `/dev/mem` and zero `/dev/port` access anywhere in the codebase. Compatible with Kernel Lockdown (`[integrity]` and `[confidentiality]`) and Secure Boot. |
 | **Safe IPMI & NVMe Probing** | `/dev/ipmi0` disables unsolicited event queuing (`IPMICTL_SET_GETS_EVENTS_CMD(0)`) and sends only 6 read-only commands (`2 s` per command, `15 s` total session deadline). NVMe opens `/dev/nvme*` with `O_RDONLY \| O_CLOEXEC` and sets `RAE=1` (bit 15 of CDW10) so SMART/Error Log alerts are never cleared. |
 | **Memory-Safety Boundary** | `#![forbid(unsafe_code)]` enforced on `hwbox-proto`, `hwbox-decode`, `hwbox-cli`, and `examples/`. Only `hwbox-os` contains audited OS/ioctl `unsafe` wrappers (`0` `transmute`, `0` inline `asm!`). |
-| **Zero Heavy Runtime Dependencies** | Single statically linked `x86_64-unknown-linux-musl` ELF64 binary (`lto = "fat"`, `panic = "abort"`). No async runtime (`tokio`/`async-std`), no SQLite, no shared library (`glibc`) dependencies. |
+| **Zero Heavy Runtime Dependencies** | Single statically linked `x86_64-unknown-linux-musl` ELF64 binary (`lto = "fat"`, `panic = "abort"`). No async runtime (`tokio`/`async-std`), no `libsqlite3`/`rusqlite` C SQLite dependency (uses a pure Safe Rust read-only SQLite 3 + WAL reader), and no shared library (`glibc`) dependencies. |
 | **Bounded Resource Footprint** | Base units (`hwbox-{watch,collect,receiver}.service`) use strictly universal `systemd 219–256` directives (`ProtectSystem=full`, `ProtectHome=true`, `PrivateTmp=true`, `NoNewPrivileges=true`, `CPUQuota=5%`, `RuntimeDirectory=hwbox`; receiver adds `PrivateDevices=true`, `CapabilityBoundingSet=`, `RestrictAddressFamilies=AF_INET AF_INET6`). Post-install automatically deploys version-conditional `10-hwbox-hardening.conf` drop-ins from `/usr/share/hwbox/systemd/`: full hardening (`MemoryMax=64M/128M`, `ProtectSystem=strict`, `StateDirectory`, `ReadWritePaths`, `LockPersonality=true`, `AmbientCapabilities=`) on `systemd >= 235`, and EL7-clean `MemoryLimit=64M/128M` on `systemd < 235` (zero CentOS 7.9 unit parse warnings). |
 | **Cross-Distro Compatibility** | Verified in CI across **8 distributions** (`tests/distro_smoke.sh`): CentOS 7.9, Rocky Linux 8, Rocky Linux 9, Rocky Linux 10 (RPM with `w2.xzdio` payload and `AutoReqProv: no`), Debian 12, Ubuntu 22.04, Ubuntu 24.04, and Ubuntu 26.04 (DEB with `-Zxz`). |
 
@@ -150,9 +151,9 @@ For deeper internals, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs
 ## 3. Installation
 
 Pre-built release assets are published for `x86_64` Linux along with `SHA256SUMS`:
-- RPM: `hwbox-0.6.0-1.x86_64.rpm` (CentOS 7.9, Rocky Linux 8/9/10, RHEL 7–10, AlmaLinux)
-- DEB: `hwbox_0.6.0-1_amd64.deb` (Debian 12+, Ubuntu 22.04 / 24.04 / 26.04)
-- Static tarball: `hwbox-0.6.0-x86_64-unknown-linux-musl.tar.gz` (any Linux `x86_64` kernel, zero glibc dependency)
+- RPM: `hwbox-0.7.0-1.x86_64.rpm` (CentOS 7.9, Rocky Linux 8/9/10, RHEL 7–10, AlmaLinux)
+- DEB: `hwbox_0.7.0-1_amd64.deb` (Debian 12+, Ubuntu 22.04 / 24.04 / 26.04)
+- Static tarball: `hwbox-0.7.0-x86_64-unknown-linux-musl.tar.gz` (any Linux `x86_64` kernel, zero glibc dependency)
 
 Always verify checksums first:
 
@@ -164,25 +165,25 @@ sha256sum -c SHA256SUMS --ignore-missing
 
 ```bash
 # Rocky Linux 8/9/10 or RHEL 8+
-sudo dnf install ./hwbox-0.6.0-1.x86_64.rpm
+sudo dnf install ./hwbox-0.7.0-1.x86_64.rpm
 
 # CentOS 7.9
-sudo yum localinstall ./hwbox-0.6.0-1.x86_64.rpm
+sudo yum localinstall ./hwbox-0.7.0-1.x86_64.rpm
 ```
 
 ### Option B: DEB Package (Debian 12 / Ubuntu 22.04–26.04)
 
 ```bash
-sudo apt install ./hwbox_0.6.0-1_amd64.deb
+sudo apt install ./hwbox_0.7.0-1_amd64.deb
 # Or with dpkg directly (zero external runtime dependencies):
-sudo dpkg -i ./hwbox_0.6.0-1_amd64.deb
+sudo dpkg -i ./hwbox_0.7.0-1_amd64.deb
 ```
 
 ### Option C: Static musl Tarball (`install.sh` / `uninstall.sh`)
 
 ```bash
-tar -xzf hwbox-0.6.0-x86_64-unknown-linux-musl.tar.gz
-cd hwbox-0.6.0-x86_64-unknown-linux-musl
+tar -xzf hwbox-0.7.0-x86_64-unknown-linux-musl.tar.gz
+cd hwbox-0.7.0-x86_64-unknown-linux-musl
 
 # Install /usr/bin/hwbox, /etc/hwbox examples, state dirs, systemd units,
 # version-conditional hardening drop-ins, and 85-hwbox.preset.
@@ -284,8 +285,9 @@ sudo hwbox triage
 # Offline multi-boot ring replay
 sudo hwbox analyze --ring /var/lib/hwbox/blackbox.ring --list-boots
 
-# Machine-readable automation API envelope (hwbox-api-v1)
+# Machine-readable automation API envelopes (hwbox-api-v1)
 sudo hwbox api status --api 1
+sudo hwbox api diagnostics --api 1 --history --since-boots 5 --since-days 30
 ```
 
 ---
@@ -297,13 +299,16 @@ All subcommands accept `-h` / `--help`. Top-level `hwbox --help` showcases **`QU
 ### 5.1 `hwbox check` — One-Command Read-Only Health Dashboard (`v0.6.0+`)
 
 ```bash
-sudo hwbox check [-n|--frames <0..20>] [--test-providers] [-v|--verbose] [--strict] [--json] [--config PATH] [--state-dir DIR]
+sudo hwbox check [-n|--frames <0..20>] [--history|--include-pre-install] [--since-boots <1..50>] [--since-days <1..365>] [--collector-timeout <DUR>] [--total-timeout <DUR>] [--test-providers] [-v|--verbose] [--strict] [--json] [--config PATH] [--state-dir DIR]
 ```
 
 | Option | Description |
 | :--- | :--- |
 | `-n`, `--frames <0..20>` | Number of newest frames from the active boot in `blackbox.ring` to display in the tail table (default `5`; `0` hides the table; values `> 20` are rejected). |
-| `--test-providers` | Opt-in live execution of enabled drop-in `providers.d/*.toml` probes (default `false`: **strictly 0 subprocesses**). |
+| `--history`, `--include-pre-install` | *(v0.7.0+)* Opt-in pre-install historical fault forensics (`journald`, rotated `.gz` logs, pure-Rust `rasdaemon` SQLite+WAL, `mcelog`, `pstore`, `kdump` head+tail, BERT, BMC SEL, SMART, NVIDIA GPU, boot history), populating `boot_history` and `fault_timeline`. Without `--history`, `check` still attaches zero-subprocess `host_resources` and the 17-key `collectors` capability map. |
+| `--since-boots <1..50>`, `--since-days <1..365>` | *(v0.7.0+)* Historical lookback window for `--history` (defaults: `5` boots, `30` days). |
+| `--collector-timeout <DUR>`, `--total-timeout <DUR>` | *(v0.7.0+)* Per-collector (`500ms..=60s`, default `5` s) and total (`1s..=300s`, default `20` s) deadline budgets (bare integers are seconds; `Ns`/`Nms` suffixes supported). |
+| `--test-providers` | Opt-in live execution of enabled drop-in `providers.d/*.toml` probes (default `false`: **strictly 0 subprocesses** when `--history` is also omitted). |
 | `-v`, `--verbose` | Expand all `[OK]` and `[INFO]` Doctor checks (default shows summary counts plus `[WARN]` and `[FAIL]` items with hints). |
 | `--strict` | Automation readiness gate: still prints the full human dashboard or JSON payload, returning exit code **`0`** when `strict_ok == true` and **`2`** when any strict gate fails. |
 | `--json` | Emit a single-line compact `CheckReportV1` JSON object to `stdout` ([schemas/check-report-v1.schema.json](schemas/check-report-v1.schema.json)) with **0 bytes to `stderr`** on completion. |
@@ -320,7 +325,7 @@ sudo hwbox check [-n|--frames <0..20>] [--test-providers] [-v|--verbose] [--stri
   - **`0`**: Healthy (`strict_ok == true`, `strict_reasons == []`), or `--strict` was not passed and the check completed normally.
   - **`2`**: `--strict` failed (`strict_ok == false`). Triggers on: any failing Doctor check (`doctor_fail_count > 0`), `systemd_units` in `warn`/`fail` state (`systemd_units_not_enabled`), missing/empty/no-wall-timestamp `blackbox.ring`, or stale ring (`last_frame_age_s > 30`).
   - **`1`**: Invalid CLI option (e.g. `--frames 21`) or unrecoverable runtime error.
-- **Zero-Write / Zero-Subprocess / Zero-PSK Contract**: Never writes to `state_dir`, spawns **0 subprocesses** unless `--test-providers` is passed, and **never** opens or reads `remote_udp.psk_file` (metadata-only check).
+- **Zero-Write / Zero-Subprocess / Zero-PSK Contract**: Never writes to `state_dir`, spawns **0 subprocesses** unless `--history` or `--test-providers` is passed, and **never** opens or reads `remote_udp.psk_file` (metadata-only check).
 
 ---
 
@@ -342,6 +347,7 @@ sudo hwbox grab [-o PATH] [--last <0..10>] [--no-full-ring] [--no-collect] [--re
 | `--json` | Emit a single-line compact `GrabResultV1` JSON summary (`ok`, `output_path`, `archive_root`, `size_bytes`, `sha256`, `incident_count`, `latest_verdict`, `active_provider`, `warnings`, etc.) to `stdout` with 0-byte stderr on success. |
 | `--config <PATH>` | Override `/etc/hwbox/hwbox.toml`. |
 | `--state-dir <DIR>` | Override `/var/lib/hwbox`. |
+| `--history`, `--include-pre-install`, `--since-boots`, `--since-days`, `--collector-timeout`, `--total-timeout` | *(v0.7.0+)* Optional pre-install historical forensics and timeout controls embedded into `live/live_report.json` (see [docs/INTEGRATION-CONTRACT-0.7.0.md](docs/INTEGRATION-CONTRACT-0.7.0.md)). |
 
 #### `[bundle]` Configuration Defaults (`/etc/hwbox/hwbox.toml`)
 
@@ -400,6 +406,7 @@ sudo hwbox triage [OPTIONS]
 | `--bundle [PATH]` | Also generate a redacted support bundle in the same run (optional explicit output `.tar.gz` path). |
 | `--config <PATH>` | Override `/etc/hwbox/hwbox.toml`. |
 | `--state-dir <DIR>` | Override `/var/lib/hwbox`. |
+| `--history`, `--include-pre-install`, `--since-boots`, `--since-days`, `--collector-timeout`, `--total-timeout` | *(v0.7.0+)* Optional pre-install historical forensics and timeout controls forwarded to triage/auto-collect (see [docs/INTEGRATION-CONTRACT-0.7.0.md](docs/INTEGRATION-CONTRACT-0.7.0.md)). |
 
 **Behavior & Output Blocks**:
 - If the current boot has not been collected yet (and neither `--incident` nor `--refresh` is passed), `triage` automatically runs one idempotent `collect` pass. On subsequent calls during the same boot, `triage` is **zero-write read-only**.
@@ -515,6 +522,7 @@ sudo hwbox collect [--config PATH] [--force] [--no-raw-snapshots] [--state-dir D
 | `--no-raw-snapshots` | Skip saving the 6 bounded raw snapshot files under `incidents/<id>/raw/` (still writes `report.json`). |
 | `--config <PATH>` | Override `/etc/hwbox/hwbox.toml`. |
 | `--state-dir <DIR>` | Override `/var/lib/hwbox`. |
+| `--history`, `--include-pre-install`, `--since-boots`, `--since-days`, `--collector-timeout`, `--total-timeout` | *(v0.7.0+)* Optional pre-install historical forensics and timeout controls embedded into `report.json` (see [docs/INTEGRATION-CONTRACT-0.7.0.md](docs/INTEGRATION-CONTRACT-0.7.0.md)). |
 
 **What `collect` Captures**:
 - Host identity (hostname, kernel release, arch, Kernel Lockdown mode, Secure Boot state), SMBIOS DMI, ACPI BERT + `data/BERT` (UEFI 2.10 CPER), `pstore` (`erst-*`, `dmesg-*`, `console-*`, `*.enc.z`), `kdump` (`/var/crash`), `wtmp`, `journald -b -1` and `-b 0 -k`, `watchdog/bootstatus`, EDAC, PCIe AER, NVMe SMART & Error Log + block `ioerr_cnt`, BMC IPMI Device ID / Chassis Status / Restart Cause / SEL (with 7 OEM PEN dictionaries and dual-clock 2-state alignment), chipset reset registers (AMD FCH / Intel PCH), previous-boot blackbox ring tail, and optional drop-in `baseline_command` snapshot.
@@ -569,24 +577,31 @@ sudo hwbox events --subsystem memory_edac --severity error --limit 20
 ### 5.9 `hwbox api` — Stable Single-Line JSON Automation API
 
 ```bash
-sudo hwbox api <version|status|latest|list|report> --api <V> [OPTIONS]
+sudo hwbox api <version|status|diagnostics|latest|list|report> --api <V> [OPTIONS]
 ```
 
-Designed for monitoring agents, orchestration tools, and fleet dashboards (full contract in [docs/API.md](docs/API.md) and [schemas/hwbox-api-v1.schema.json](schemas/hwbox-api-v1.schema.json)):
+Designed for monitoring agents, orchestration tools, and fleet dashboards (full contract in [docs/API.md](docs/API.md), [docs/INTEGRATION-CONTRACT-0.7.0.md](docs/INTEGRATION-CONTRACT-0.7.0.md), [schemas/hwbox-api-v1.schema.json](schemas/hwbox-api-v1.schema.json), and [schemas/diagnostics-v1.schema.json](schemas/diagnostics-v1.schema.json)):
 - **Strictly 0 stderr** on every code path (including invalid flags, bad arguments, missing incidents, or unsupported API versions).
-- **Single-line JSON envelope** on stdout with `"ok"`, `"api_version"`, `"request_id"`, `"data"` / `"error"`.
+- **Single-line JSON envelope** on stdout with `"ok"`, `"api"`, `"action"`, `"request_id"`, `"data"` / `"error"`.
 
 | Action | Required / Optional Flags | Returns |
 | :--- | :--- | :--- |
 | `version` | `--api <V>` (accepts any positive int) | Supported API versions (`{"api_versions":[1]}`). |
 | `status` | `--api 1` | `state_dir`, `incident_count`, `latest_incident_id`, `ring_exists`, `ring_valid_frames`, `last_seq`, `last_frame_age_s`, `active_provider_kind`, `provider_state` (`v0.4.1+`: skips trailing marker frames when resolving provider), plus optional `latest_attribution` (`v0.4.0+`, omitted when unset). |
+| `diagnostics` *(v0.7.0+)* | `--api 1 [--history\|--include-pre-install] [--since-boots <1..50>] [--since-days <1..365>] [--collector-timeout <DUR>] [--total-timeout <DUR>]` | Read-only `DiagnosticsSummaryV1` (`diagnostics-v1`): accurate `host_resources` (`/proc/meminfo` + `statvfs`), 17-collector 6-state health map, `boot_history`, and deduplicated 6-category / 4-scope `fault_timeline`. Always exits **`0`** (`ok: true`) even when individual collectors degrade (`partial_degraded: true`). |
 | `latest` | `--api 1` | Summary/verdict of the most recent incident. |
 | `list` | `--api 1 [--limit N]` | Chronological list (newest first) of stored incident IDs. |
 | `report` | `--api 1 --incident <ID\|latest>` | Full stored `IncidentReport` JSON payload. |
 
-Common optional flags: `--request-id <ID>`, `--state-dir <DIR>`, `--config <PATH>`.
+Common optional flags: `--request-id <ID>`, `--state-dir <DIR>`, `--config <PATH>` (`--history`/`--since-boots`/`--since-days`/`--collector-timeout`/`--total-timeout` are also accepted on `check`, `collect`, `triage`, and `grab`).
 
 ```bash
+# Recommended fast zero-subprocess baseline probe (exit 0)
+sudo hwbox api diagnostics --api 1 --collector-timeout 5 --total-timeout 15
+
+# Full pre-install historical fault forensics (exit 0 even on partial degradation)
+sudo hwbox api diagnostics --api 1 --history --since-boots 5 --since-days 30 --collector-timeout 5 --total-timeout 20
+
 sudo hwbox api status --api 1 --request-id req-001
 sudo hwbox api latest --api 1
 sudo hwbox api list --api 1 --limit 10
@@ -863,11 +878,11 @@ sudo hwbox analyze --ring /var/lib/hwbox/receiver/node-01/blackbox.ring --tail-s
 - Under heavy CPU or BMC load, probe execution time can double. Increase `timeout_ms` in `/etc/hwbox/providers.d/<name>.toml` to at least the `recommended_timeout_ms` suggested by `doctor` (default is `4000 ms`; `6000`–`8000 ms` is typical for slow IPMI-backed scripts).
 - If your probe consistently takes `> 1400 ms`, consider switching to a faster subset of flags or using Channel B (`/run/hwbox/ingest.sock`) to push pre-sampled frames asynchronously.
 
-### `APEI/HEST firmware-first` Note on `pcie_aer`
+### `APEI/HEST firmware-first` Note on `pcie_aer` & `edac_sysfs`
 
-**Symptom**: `hwbox doctor` reports `pcie_aer` with status `info` mentioning APEI/HEST Firmware-First handling instead of `ok`.
+**Symptom**: `hwbox doctor` reports `pcie_aer` with status `info` mentioning APEI/HEST Firmware-First handling, or `hwbox api diagnostics` reports `edac_sysfs` / `pcie_aer_sysfs` as `disabled` (`HardwareHealthSummary.ecc = firmware_first`).
 
-**Cause & Fix**: This is **normal and expected** on enterprise server platforms where BIOS/UEFI owns PCIe AER via ACPI HEST Firmware-First mode (`pcie_ports=native` is not set). In Firmware-First mode, the Linux kernel does not populate sysfs `aer_dev_*` counters because firmware routes fatal/non-fatal PCIe errors into ACPI BERT/GHES CPER tables and BMC SEL—both of which `hwbox` already decodes deeply. No action is required unless you intentionally prefer OS-native AER handling (see [docs/BIOS-GUIDE.md](docs/BIOS-GUIDE.md)).
+**Cause & Fix**: This is **normal and expected** on enterprise server platforms where BIOS/UEFI owns PCIe AER and memory ECC reporting via ACPI HEST Firmware-First mode. In Firmware-First mode, the Linux kernel does not populate sysfs `aer_dev_*` or `edac/mc*` counters because firmware routes hardware errors into ACPI BERT/GHES CPER tables, `rasdaemon`, and BMC SEL—all of which `hwbox` decodes natively (`disabled` never marks a host `partial_degraded`). No action is required unless you intentionally prefer OS-native handling (see [docs/BIOS-GUIDE.md](docs/BIOS-GUIDE.md)).
 
 ### `bmc_sel_dual_clock_detected` in Incident Reports or Triage Output
 
@@ -920,11 +935,12 @@ python3 tests/validate_schemas.py
 
 ### Documentation & Schema Reference
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Internal crate layout, ring format, correlation rules, and P0–P4 classifier design
-- [docs/BIOS-GUIDE.md](docs/BIOS-GUIDE.md) — Recommended server BIOS/UEFI RAS, WHEA/APEI BERT, pstore, watchdog, and BMC SEL settings
+- [docs/INTEGRATION-CONTRACT-0.7.0.md](docs/INTEGRATION-CONTRACT-0.7.0.md) — Downstream node integration contract for `hwbox v0.7.0` (`api diagnostics`, `--history`, timeout/degradation semantics, 17-collector example, EL7 notes)
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Internal crate layout, ring format, pure-Rust SQLite 3 + WAL reader, correlation rules, and P0–P4 classifier design
+- [docs/BIOS-GUIDE.md](docs/BIOS-GUIDE.md) — Recommended server BIOS/UEFI RAS, WHEA/APEI BERT, pstore, watchdog, BMC SEL, and optional `--history` host readiness settings
 - [docs/API.md](docs/API.md) — Automation CLI API v1 specification and error codes
 - [docs/PROVIDER-PROTOCOL.md](docs/PROVIDER-PROTOCOL.md) — Channel A (`exec-json`) & Channel B (`hwbox-ingest-v1` Unix datagram) protocol reference
-- [schemas/report-v1.schema.json](schemas/report-v1.schema.json), [schemas/event-v1.schema.json](schemas/event-v1.schema.json), [schemas/hwbox-api-v1.schema.json](schemas/hwbox-api-v1.schema.json), [schemas/grab-manifest-v1.schema.json](schemas/grab-manifest-v1.schema.json), [schemas/check-report-v1.schema.json](schemas/check-report-v1.schema.json) — Draft-07 JSON Schemas
+- [schemas/diagnostics-v1.schema.json](schemas/diagnostics-v1.schema.json), [schemas/report-v1.schema.json](schemas/report-v1.schema.json), [schemas/event-v1.schema.json](schemas/event-v1.schema.json), [schemas/hwbox-api-v1.schema.json](schemas/hwbox-api-v1.schema.json), [schemas/grab-manifest-v1.schema.json](schemas/grab-manifest-v1.schema.json), [schemas/check-report-v1.schema.json](schemas/check-report-v1.schema.json) — Draft-07 JSON Schemas
 - [schemas/ingest-v1.h](schemas/ingest-v1.h), [schemas/udp-v1.h](schemas/udp-v1.h) — C ABI wire headers
 - [CHANGELOG.md](CHANGELOG.md) — Full release history
 

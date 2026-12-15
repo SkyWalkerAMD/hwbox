@@ -14312,7 +14312,7 @@ fn e2e_72_check_json_strict_exit_codes_and_test_providers() {
 
         let rep: CheckReportV1 = serde_json::from_str(line).expect("parse CheckReportV1");
         assert_eq!(rep.schema_version, CHECK_REPORT_SCHEMA_VERSION);
-        assert_eq!(rep.hwbox_version, "0.6.0");
+        assert_eq!(rep.hwbox_version, hwbox_proto::PRODUCT_VERSION);
         assert!(!rep.checked_at_utc.is_empty());
         assert_eq!(rep.host.hostname, "node-sim-amd");
         assert!(
@@ -14631,7 +14631,7 @@ fn e2e_73_cli_help_quick_commands_and_backward_compat() {
     );
     let api_val: Value = serde_json::from_slice(&api_out.stdout).expect("parse api status JSON");
     assert_eq!(api_val["ok"], true);
-    assert_eq!(api_val["product_version"], "0.6.0");
+    assert_eq!(api_val["product_version"], hwbox_proto::PRODUCT_VERSION);
     assert_eq!(api_val["data"]["incident_count"], 2);
     assert_eq!(api_val["data"]["ring_exists"], true);
 }
@@ -14740,7 +14740,7 @@ fn e2e_74_v060_schemas_and_backward_compat_v033_to_v050() {
         let parsed_manifest: GrabManifestV1 =
             serde_json::from_str(&manifest_raw).expect("deserialize GrabManifestV1");
         assert_eq!(parsed_manifest.schema_version, GRAB_MANIFEST_SCHEMA_VERSION);
-        assert_eq!(parsed_manifest.hwbox_version, "0.6.0");
+        assert_eq!(parsed_manifest.hwbox_version, hwbox_proto::PRODUCT_VERSION);
         assert_eq!(parsed_manifest.mode, "unified_grab");
         assert_eq!(parsed_manifest.incident_count, 2);
         let reser_manifest =
@@ -14766,7 +14766,7 @@ fn e2e_74_v060_schemas_and_backward_compat_v033_to_v050() {
         let parsed_check: CheckReportV1 =
             serde_json::from_str(check_line).expect("deserialize CheckReportV1");
         assert_eq!(parsed_check.schema_version, CHECK_REPORT_SCHEMA_VERSION);
-        assert_eq!(parsed_check.hwbox_version, "0.6.0");
+        assert_eq!(parsed_check.hwbox_version, hwbox_proto::PRODUCT_VERSION);
         assert!(parsed_check.idle_poll_applied);
         assert!(parsed_check.latest_incident.is_some());
         let reser_check = serde_json::to_string(&parsed_check).expect("reserialize CheckReportV1");

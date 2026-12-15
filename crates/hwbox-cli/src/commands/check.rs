@@ -17,6 +17,10 @@ use hwbox_decode::classifier::compute_blackbox_tail_summary_with_idle_poll;
 use hwbox_os::pstore_kdump::probe_kernel_cmdline;
 use hwbox_os::sysfs::RealSysfs;
 use hwbox_os::{read_regular_file_bounded, Clock, SysfsAccess, SystemClock};
+use hwbox_proto::diagnostics::{
+    DiagnosticsOptions, MAX_COLLECTOR_TIMEOUT_MS, MAX_TOTAL_TIMEOUT_MS, MIN_COLLECTOR_TIMEOUT_MS,
+    MIN_TOTAL_TIMEOUT_MS,
+};
 use hwbox_proto::ingest::{
     provider_kind_name, provider_state_name, IngestFrameV1, FRAME_TYPE_TELEMETRY,
 };
@@ -36,6 +40,9 @@ use crate::commands::doctor::{
     DoctorReport,
 };
 use crate::config::HwboxConfig;
+use crate::forensics::{
+    parse_since_boots, parse_since_days, parse_timeout_ms, run_diagnostics_with_clock,
+};
 use crate::store::{format_utc_iso8601, IncidentStore};
 
 /// Default number of trailing blackbox frames shown in human dashboard mode.
@@ -54,6 +61,7 @@ pub struct CheckOptions {
     pub verbose: bool,
     pub strict: bool,
     pub json: bool,
+    pub diagnostics: DiagnosticsOptions,
 }
 
 impl Default for CheckOptions {
@@ -64,6 +72,7 @@ impl Default for CheckOptions {
             verbose: false,
             strict: false,
             json: false,
+            diagnostics: DiagnosticsOptions::default(),
         }
     }
 }
@@ -118,7 +127,10 @@ fn parse_check_args(args: &[String]) -> Result<Option<ParsedCheckArgs>, String> 
             if let Err(e) = writeln!(
                 stdout,
                 "Usage: hwbox check [-n|--frames <0..20>] [--test-providers] [-v|--verbose]\n\
-                 \x20                  [--strict] [--json] [--config PATH] [--state-dir DIR]"
+                 \x20                  [--strict] [--json] [--history|--include-pre-install]\n\
+                 \x20                  [--since-boots <1..50>] [--since-days <1..365>]\n\
+                 \x20                  [--collector-timeout <sec|Ns|Nms>] [--total-timeout <sec|Ns|Nms>]\n\
+                 \x20                  [--config PATH] [--state-dir DIR]"
             ) {
                 if e.kind() != ErrorKind::BrokenPipe {
                     return Err(format!("failed to write help output: {e}"));
@@ -134,6 +146,60 @@ fn parse_check_args(args: &[String]) -> Result<Option<ParsedCheckArgs>, String> 
             opts.strict = true;
         } else if arg == "--json" {
             opts.json = true;
+        } else if arg == "--history" || arg == "--include-pre-install" {
+            opts.diagnostics.history_included = true;
+        } else if let Some(val) = arg.strip_prefix("--since-boots=") {
+            opts.diagnostics.since_boots = parse_since_boots(val)?;
+        } else if arg == "--since-boots" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| "--since-boots requires <1..50>".to_string())?;
+            opts.diagnostics.since_boots = parse_since_boots(val)?;
+        } else if let Some(val) = arg.strip_prefix("--since-days=") {
+            opts.diagnostics.since_days = parse_since_days(val)?;
+        } else if arg == "--since-days" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| "--since-days requires <1..365>".to_string())?;
+            opts.diagnostics.since_days = parse_since_days(val)?;
+        } else if let Some(val) = arg.strip_prefix("--collector-timeout=") {
+            opts.diagnostics.collector_timeout_ms = parse_timeout_ms(
+                val,
+                MIN_COLLECTOR_TIMEOUT_MS,
+                MAX_COLLECTOR_TIMEOUT_MS,
+                "--collector-timeout",
+            )?;
+        } else if arg == "--collector-timeout" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| "--collector-timeout requires <sec|Ns|Nms>".to_string())?;
+            opts.diagnostics.collector_timeout_ms = parse_timeout_ms(
+                val,
+                MIN_COLLECTOR_TIMEOUT_MS,
+                MAX_COLLECTOR_TIMEOUT_MS,
+                "--collector-timeout",
+            )?;
+        } else if let Some(val) = arg.strip_prefix("--total-timeout=") {
+            opts.diagnostics.total_timeout_ms = parse_timeout_ms(
+                val,
+                MIN_TOTAL_TIMEOUT_MS,
+                MAX_TOTAL_TIMEOUT_MS,
+                "--total-timeout",
+            )?;
+        } else if arg == "--total-timeout" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| "--total-timeout requires <sec|Ns|Nms>".to_string())?;
+            opts.diagnostics.total_timeout_ms = parse_timeout_ms(
+                val,
+                MIN_TOTAL_TIMEOUT_MS,
+                MAX_TOTAL_TIMEOUT_MS,
+                "--total-timeout",
+            )?;
         } else if let Some(val) = arg
             .strip_prefix("--frames=")
             .or_else(|| arg.strip_prefix("-n="))
@@ -343,6 +409,15 @@ pub fn execute_check_with(
     let strict_ok = strict_reasons.is_empty();
     let exit_code = if opts.strict && !strict_ok { 2 } else { 0 };
 
+    let sysfs_root = sysfs.is_custom_root().then(|| sysfs.root());
+    let diag = run_diagnostics_with_clock(
+        sysfs,
+        sysfs_root,
+        Some(&cfg.state_dir),
+        clock,
+        &opts.diagnostics,
+    );
+
     let report = CheckReportV1 {
         schema_version: CHECK_REPORT_SCHEMA_VERSION,
         hwbox_version: PRODUCT_VERSION.to_string(),
@@ -364,6 +439,10 @@ pub fn execute_check_with(
         doctor_warn_count,
         doctor_fail_count,
         doctor_checks,
+        host_resources: Some(diag.host_resources),
+        collectors: diag.collectors,
+        boot_history: diag.boot_history,
+        fault_timeline: diag.fault_timeline,
     };
 
     CheckExecution {
@@ -1700,6 +1779,10 @@ mod tests {
             kernel_cmdline_flags: None,
             stale_kdump_ignored: Vec::new(),
             userspace_crashes: None,
+            host_resources: None,
+            collectors: BTreeMap::new(),
+            boot_history: Vec::new(),
+            fault_timeline: Vec::new(),
         };
         store.save_incident(&inc, &[]).expect("save incident");
 
@@ -1806,6 +1889,86 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("refused symlink"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn check_parses_history_flags_and_attaches_diagnostics_with_zero_exit_on_degraded() {
+        let parsed = parse_check_args(&[
+            "--json".to_string(),
+            "--history".to_string(),
+            "--since-boots".to_string(),
+            "8".to_string(),
+            "--since-days=21".to_string(),
+            "--collector-timeout".to_string(),
+            "3".to_string(),
+            "--total-timeout=15000ms".to_string(),
+        ])
+        .expect("parse args")
+        .expect("not help");
+        assert!(parsed.opts.json);
+        assert!(parsed.opts.diagnostics.history_included);
+        assert_eq!(parsed.opts.diagnostics.since_boots, 8);
+        assert_eq!(parsed.opts.diagnostics.since_days, 21);
+        assert_eq!(parsed.opts.diagnostics.collector_timeout_ms, 3_000);
+        assert_eq!(parsed.opts.diagnostics.total_timeout_ms, 15_000);
+
+        let base = temp_dir("v070-history");
+        let sysroot = base.join("sysroot");
+        fs::create_dir_all(sysroot.join("proc")).unwrap();
+        fs::create_dir_all(sysroot.join("hwbox_fixture/cmd")).unwrap();
+        fs::write(
+            sysroot.join("proc/meminfo"),
+            "MemTotal: 33554432 kB\nMemAvailable: 25165824 kB\n",
+        )
+        .unwrap();
+        fs::write(
+            sysroot.join("hwbox_fixture/statvfs.json"),
+            r#"{"root":{"path":"/","total_mib":200000,"avail_mib":150000}}"#,
+        )
+        .unwrap();
+        fs::write(
+            sysroot.join("hwbox_fixture/cmd/journalctl_list_boots.json"),
+            r#"{"status":"permission_denied","detail":"EACCES journald"}"#,
+        )
+        .unwrap();
+
+        let cfg = HwboxConfig {
+            state_dir: base.join("state"),
+            run_dir: base.join("run"),
+            providers_dirs: Vec::new(),
+            enable_turbostat: false,
+            enable_sensors: false,
+            ..HwboxConfig::default()
+        };
+        let sysfs = RealSysfs::with_root(&sysroot);
+        let clock = MockClock::from_secs(1_797_307_200, 0);
+        let opts = CheckOptions {
+            json: true,
+            diagnostics: DiagnosticsOptions {
+                history_included: true,
+                ..DiagnosticsOptions::default()
+            },
+            ..CheckOptions::default()
+        };
+        let exec = execute_check_with(&cfg, &sysfs, &clock, &opts);
+        assert_eq!(
+            exec.exit_code, 0,
+            "degraded collector must not fail check exit code"
+        );
+        let hr = exec.report.host_resources.as_ref().expect("host_resources");
+        assert_eq!(hr.avail_mem_mib, 24_576);
+        assert_eq!(hr.avail_disk_mib, 150_000);
+        assert_eq!(exec.report.collectors.len(), 17);
+        assert_eq!(
+            exec.report.collectors["journald_history"].status,
+            hwbox_proto::diagnostics::CollectorHealthStatus::PermissionDenied
+        );
+        assert!(
+            !cfg.state_dir.exists(),
+            "check must remain strictly read-only"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

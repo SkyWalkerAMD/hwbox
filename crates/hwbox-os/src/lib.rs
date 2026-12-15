@@ -1,10 +1,14 @@
 //! Isolated OS, sysfs, and Linux `ioctl` access layer (the ONLY crate permitted to use `unsafe`).
 
 pub mod chipset_reset;
+pub mod cmd_exec;
 pub mod fs_atomic;
+pub mod hist_logs;
+pub mod host_resources;
 pub mod ipmi_ioctl;
 pub mod kmsg_reader;
 pub mod nvme_ioctl;
+pub mod oob_probes;
 pub mod pstore_kdump;
 pub mod sysfs;
 pub mod traits;

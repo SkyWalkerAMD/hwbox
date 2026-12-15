@@ -63,13 +63,21 @@ USAGE:
     {PRODUCT_NAME} <COMMAND> [OPTIONS]
 
 QUICK COMMANDS (Recommended):
-    grab     [-o PATH] [--last <0..10>] [--no-full-ring] [--no-collect] [--redact|--raw-id] [-q|--quiet] [--json] [--config PATH] [--state-dir DIR]
+    grab     [-o PATH] [--last <0..10>] [--no-full-ring] [--no-collect] [--redact|--raw-id]
+             [--history] [--since-boots <1..50>] [--since-days <1..365>]
+             [--collector-timeout <sec|Ns|Nms>] [--total-timeout <sec|Ns|Nms>]
+             [-q|--quiet] [--json] [--config PATH] [--state-dir DIR]
              One-command support capture (live snapshot + recent incidents + full ring + boot history + terminal card)
-    check    [-n|--frames <0..20>] [--test-providers] [-v|--verbose] [--strict] [--json] [--config PATH] [--state-dir DIR]
+    check    [-n|--frames <0..20>] [--test-providers] [-v|--verbose] [--strict] [--json]
+             [--history] [--since-boots <1..50>] [--since-days <1..365>]
+             [--collector-timeout <sec|Ns|Nms>] [--total-timeout <sec|Ns|Nms>]
+             [--config PATH] [--state-dir DIR]
              One-command read-only health dashboard (watch ring, live tail frames, latest incident, doctor warnings)
 
 CORE & ADVANCED COMMANDS:
-    triage   [--refresh|--force] [--incident ID] [--frames [N]] [--json] [--bundle [PATH]] [--state-dir DIR]
+    triage   [--refresh|--force] [--incident ID] [--frames [N]] [--json] [--bundle [PATH]]
+             [--history] [--since-boots <1..50>] [--since-days <1..365>]
+             [--collector-timeout <sec|Ns|Nms>] [--total-timeout <sec|Ns|Nms>] [--state-dir DIR]
              One-click post-crash diagnostics (verdict, continuity, hardware reset, blackbox, folded logs, doctor)
     bundle   [latest|<incident_id>|--incident ID|--last <1..10>|--live] [--full-ring]
              [-o <out.tar.gz>] [--redact|--raw-id] [--no-collect] [--state-dir DIR]
@@ -81,15 +89,19 @@ CORE & ADVANCED COMMANDS:
              Check hardware telemetry & forensic readiness with remediation hints
     events   [--subsystem NAME] [--severity LEVEL] [--limit N] [--state-dir DIR]
              Filter hardware fault events across stored incidents
-    collect  [--config PATH] [--force] [--no-raw-snapshots] [--state-dir DIR]
+    collect  [--config PATH] [--force] [--no-raw-snapshots] [--history] [--since-boots <1..50>]
+             [--since-days <1..365>] [--collector-timeout <sec|Ns|Nms>] [--total-timeout <sec|Ns|Nms>]
+             [--state-dir DIR]
              Early-boot oneshot forensic collector and P0-P4 root-cause classifier
     watch    [--config PATH] [--once] [--state-dir DIR]
              Continuous blackbox ring recorder and runtime fault detector
     receiver [--bind <ip:port>] [--data-dir <dir>] [--psk-file <path>] [--require-auth]
              [--ring-size-mib <N>] [--max-hosts <N>] [--rate-limit-pps <N>] [--max-packets <N>]
              Receive authenticated remote UDP blackbox packets into per-host ring files
-    api      <action> --api <V> [--request-id ID] [--incident ID] [--limit N] [--state-dir DIR]
-             Zero-stderr machine-readable JSON interface (version|status|latest|list|report)
+    api      <action> --api <V> [--request-id ID] [--incident ID] [--limit N] [--history]
+             [--since-boots <1..50>] [--since-days <1..365>] [--collector-timeout <sec|Ns|Nms>]
+             [--total-timeout <sec|Ns|Nms>] [--state-dir DIR]
+             Zero-stderr machine-readable JSON interface (version|status|latest|list|report|diagnostics)
     version  Print {PRODUCT_NAME} version information
 
 OPTIONS:

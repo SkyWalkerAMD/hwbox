@@ -501,6 +501,10 @@ impl WatchSession {
                 kernel_cmdline_flags: None,
                 stale_kdump_ignored: Vec::new(),
                 userspace_crashes: None,
+                host_resources: None,
+                collectors: BTreeMap::new(),
+                boot_history: Vec::new(),
+                fault_timeline: Vec::new(),
             };
 
             if let Err(e) = self.store.save_incident(&report, &[]) {

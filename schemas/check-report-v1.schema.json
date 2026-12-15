@@ -107,6 +107,27 @@
       "items": {
         "$ref": "#/definitions/DoctorCheckSummary"
       }
+    },
+    "host_resources": {
+      "oneOf": [
+        { "type": "null" },
+        { "$ref": "#/definitions/HostResourcesV1" }
+      ]
+    },
+    "collectors": {
+      "$ref": "#/definitions/CollectorsMap"
+    },
+    "boot_history": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/BootHistoryEntry"
+      }
+    },
+    "fault_timeline": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/DiagnosticFault"
+      }
     }
   },
   "definitions": {
@@ -338,6 +359,247 @@
         },
         "hint": {
           "type": ["string", "null"]
+        }
+      }
+    },
+    "CollectorHealthStatus": {
+      "type": "string",
+      "enum": [
+        "ok",
+        "disabled",
+        "not_supported",
+        "permission_denied",
+        "timeout",
+        "error"
+      ]
+    },
+    "CollectorHealth": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "detail"
+      ],
+      "properties": {
+        "status": {
+          "$ref": "#/definitions/CollectorHealthStatus"
+        },
+        "detail": {
+          "type": "string"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "records_found": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "CollectorsMap": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/definitions/CollectorHealth"
+      }
+    },
+    "HostResourcesV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "total_mem_mib",
+        "avail_mem_mib",
+        "mem_source",
+        "disk_path",
+        "total_disk_mib",
+        "avail_disk_mib"
+      ],
+      "properties": {
+        "total_mem_mib": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "avail_mem_mib": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "mem_source": {
+          "type": "string",
+          "minLength": 1
+        },
+        "disk_path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "total_disk_mib": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "avail_disk_mib": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "state_disk_path": {
+          "type": ["string", "null"]
+        },
+        "state_avail_disk_mib": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "integer", "minimum": 0 }
+          ]
+        },
+        "uptime_s": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "integer", "minimum": 0 }
+          ]
+        },
+        "boot_id": {
+          "type": ["string", "null"]
+        },
+        "kernel_tainted": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "integer", "minimum": 0 }
+          ]
+        },
+        "kernel_taint_flags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "BootHistoryEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "boot_offset",
+        "source"
+      ],
+      "properties": {
+        "boot_offset": {
+          "type": "integer",
+          "minimum": -2147483648,
+          "maximum": 2147483647
+        },
+        "boot_id": {
+          "type": ["string", "null"]
+        },
+        "start_utc": {
+          "type": ["string", "null"]
+        },
+        "end_utc": {
+          "type": ["string", "null"]
+        },
+        "clean_shutdown": {
+          "type": ["boolean", "null"]
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "DiagnosticCategory": {
+      "type": "string",
+      "enum": [
+        "hardware_error",
+        "thermal_throttle",
+        "power_limit",
+        "resource_exhaustion",
+        "stability_fault",
+        "timeout_or_comm"
+      ]
+    },
+    "DiagnosticSeverity": {
+      "type": "string",
+      "enum": [
+        "info",
+        "warning",
+        "critical"
+      ]
+    },
+    "DiagnosticScope": {
+      "type": "string",
+      "enum": [
+        "current_boot",
+        "previous_boot",
+        "pre_install_history",
+        "firmware_persistent"
+      ]
+    },
+    "DiagnosticFault": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "category",
+        "severity",
+        "scope",
+        "source",
+        "count",
+        "summary",
+        "raw_excerpt",
+        "probable_cause",
+        "suggested_action"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "category": {
+          "$ref": "#/definitions/DiagnosticCategory"
+        },
+        "severity": {
+          "$ref": "#/definitions/DiagnosticSeverity"
+        },
+        "scope": {
+          "$ref": "#/definitions/DiagnosticScope"
+        },
+        "boot_id": {
+          "type": ["string", "null"]
+        },
+        "boot_offset": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "integer", "minimum": -2147483648, "maximum": 2147483647 }
+          ]
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1
+        },
+        "corroborating_sources": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "first_seen_at": {
+          "type": ["string", "null"]
+        },
+        "last_seen_at": {
+          "type": ["string", "null"]
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "summary": {
+          "type": "string"
+        },
+        "raw_excerpt": {
+          "type": "string"
+        },
+        "probable_cause": {
+          "type": "string"
+        },
+        "suggested_action": {
+          "type": "string"
         }
       }
     }

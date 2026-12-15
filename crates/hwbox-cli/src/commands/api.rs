@@ -7,18 +7,24 @@
 //! - Control characters (`0x00..=0x1F`, `0x7F`) are sanitized to U+FFFD.
 
 use std::io::{self, ErrorKind, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use hwbox_os::sysfs::RealSysfs;
 use hwbox_os::{Clock, SystemClock};
 use hwbox_proto::api::{
     is_valid_request_id, parse_api_version, ApiEnvelope, ApiErrorCode, ApiMode,
     SUPPORTED_API_VERSION,
+};
+use hwbox_proto::diagnostics::{
+    DiagnosticsOptions, MAX_COLLECTOR_TIMEOUT_MS, MAX_TOTAL_TIMEOUT_MS, MIN_COLLECTOR_TIMEOUT_MS,
+    MIN_TOTAL_TIMEOUT_MS,
 };
 use hwbox_proto::ingest::{provider_kind_name, provider_state_name, FRAME_TYPE_TELEMETRY};
 use serde_json::json;
 
 use crate::blackbox::ring::RingBuffer;
 use crate::config::HwboxConfig;
+use crate::forensics::{parse_since_boots, parse_since_days, parse_timeout_ms, run_diagnostics};
 use crate::store::{validate_incident_id, IncidentStore};
 
 /// Run `hwbox api ...` writing ONLY a single-line JSON envelope to stdout (0 stderr).
@@ -142,8 +148,8 @@ pub fn execute_api(args: &[String]) -> (ApiEnvelope, i32) {
                 ApiMode::Ro,
                 ApiErrorCode::Usage,
                 Some("missing_action".to_string()),
-                "missing api action (expected: version, status, latest, list, report)",
-                json!({ "actions": ["version", "status", "latest", "list", "report"] }),
+                "missing api action (expected: version, status, latest, list, report, diagnostics)",
+                json!({ "actions": ["version", "status", "latest", "list", "report", "diagnostics"] }),
             ),
             1,
         );
@@ -151,7 +157,7 @@ pub fn execute_api(args: &[String]) -> (ApiEnvelope, i32) {
 
     if !matches!(
         action.as_str(),
-        "version" | "status" | "latest" | "list" | "report"
+        "version" | "status" | "latest" | "list" | "report" | "diagnostics"
     ) {
         let reported_action = non_empty_action(&action);
         return (
@@ -162,7 +168,7 @@ pub fn execute_api(args: &[String]) -> (ApiEnvelope, i32) {
                 ApiErrorCode::Usage,
                 Some("unknown_action".to_string()),
                 format!("unknown api action '{action}'"),
-                json!({ "actions": ["version", "status", "latest", "list", "report"] }),
+                json!({ "actions": ["version", "status", "latest", "list", "report", "diagnostics"] }),
             ),
             1,
         );
@@ -255,13 +261,17 @@ pub fn execute_api(args: &[String]) -> (ApiEnvelope, i32) {
     };
 
     let state_dir = parsed.state_dir.unwrap_or(cfg.state_dir);
-    let store = IncidentStore::new(state_dir, cfg.retention_max_incidents);
+    let store = IncidentStore::new(state_dir.clone(), cfg.retention_max_incidents);
 
     match action.as_str() {
         "status" => handle_status(&store, valid_request_id),
         "latest" => handle_latest(&store, valid_request_id),
         "list" => handle_list(&store, parsed.limit, valid_request_id),
         "report" => handle_report(&store, parsed.incident_id, valid_request_id),
+        "diagnostics" => {
+            let sysfs = RealSysfs::from_env();
+            handle_diagnostics(&sysfs, &state_dir, &parsed.diagnostics, valid_request_id)
+        }
         _ => unreachable!(),
     }
 }
@@ -525,6 +535,64 @@ fn handle_report(
     }
 }
 
+fn handle_diagnostics(
+    sysfs: &RealSysfs,
+    state_dir: &Path,
+    diag_opts: &DiagnosticsOptions,
+    request_id: Option<String>,
+) -> (ApiEnvelope, i32) {
+    let sysfs_root = sysfs.is_custom_root().then(|| sysfs.root());
+    let summary = run_diagnostics(sysfs, sysfs_root, Some(state_dir), diag_opts);
+    serialize_diagnostics_envelope(summary, request_id)
+}
+
+/// Strictly read-only `diagnostics` handler returning `DiagnosticsSummaryV1` inside `ApiEnvelope`.
+///
+/// Always exits `0` even when `partial_degraded == true` (e.g. collector timeouts, EACCES, missing
+/// tools), and never writes to stderr or mutates `state_dir`.
+#[cfg(test)]
+pub(crate) fn handle_diagnostics_with(
+    sysfs: &RealSysfs,
+    state_dir: &Path,
+    clock: &dyn Clock,
+    diag_opts: &DiagnosticsOptions,
+    request_id: Option<String>,
+) -> (ApiEnvelope, i32) {
+    let sysfs_root = sysfs.is_custom_root().then(|| sysfs.root());
+    let summary = crate::forensics::run_diagnostics_with_clock(
+        sysfs,
+        sysfs_root,
+        Some(state_dir),
+        clock,
+        diag_opts,
+    );
+    serialize_diagnostics_envelope(summary, request_id)
+}
+
+fn serialize_diagnostics_envelope(
+    summary: hwbox_proto::diagnostics::DiagnosticsSummaryV1,
+    request_id: Option<String>,
+) -> (ApiEnvelope, i32) {
+    match serde_json::to_value(&summary) {
+        Ok(val) => (
+            ApiEnvelope::ok("diagnostics", request_id, ApiMode::Ro, val),
+            0,
+        ),
+        Err(e) => (
+            ApiEnvelope::err(
+                "diagnostics",
+                request_id,
+                ApiMode::Ro,
+                ApiErrorCode::Internal,
+                Some("serialize_failed".to_string()),
+                format!("failed to serialize diagnostics summary: {e}"),
+                json!({}),
+            ),
+            1,
+        ),
+    }
+}
+
 struct ParsedApiArgs {
     action: Option<String>,
     api_version: Option<String>,
@@ -532,6 +600,7 @@ struct ParsedApiArgs {
     limit: Option<usize>,
     state_dir: Option<PathBuf>,
     config_path: Option<PathBuf>,
+    diagnostics: DiagnosticsOptions,
 }
 
 fn prescan_request_id(args: &[String]) -> (Option<String>, bool) {
@@ -574,7 +643,16 @@ fn detect_candidate_action(tail: &[String]) -> Option<String> {
         let a = tail[i].as_str();
         if matches!(
             a,
-            "--api" | "--request-id" | "--incident" | "--limit" | "--state-dir" | "--config"
+            "--api"
+                | "--request-id"
+                | "--incident"
+                | "--limit"
+                | "--state-dir"
+                | "--config"
+                | "--since-boots"
+                | "--since-days"
+                | "--collector-timeout"
+                | "--total-timeout"
         ) {
             i += 2;
             continue;
@@ -598,6 +676,7 @@ fn parse_api_tail(
         limit: None,
         state_dir: None,
         config_path: None,
+        diagnostics: DiagnosticsOptions::default(),
     };
 
     let mut i = 0;
@@ -688,6 +767,108 @@ fn parse_api_tail(
                 )
             })?;
             out.config_path = Some(PathBuf::from(val));
+        } else if arg == "--history" || arg == "--include-pre-install" {
+            out.diagnostics.history_included = true;
+        } else if let Some(val) = arg.strip_prefix("--since-boots=") {
+            out.diagnostics.since_boots = parse_since_boots(val)
+                .map_err(|msg| ("invalid_since_boots", msg, json!({ "since_boots": val })))?;
+        } else if arg == "--since-boots" {
+            i += 1;
+            let val = tail.get(i).ok_or_else(|| {
+                (
+                    "missing_flag_value",
+                    "--since-boots requires <1..50>".to_string(),
+                    json!({ "flag": "--since-boots" }),
+                )
+            })?;
+            out.diagnostics.since_boots = parse_since_boots(val)
+                .map_err(|msg| ("invalid_since_boots", msg, json!({ "since_boots": val })))?;
+        } else if let Some(val) = arg.strip_prefix("--since-days=") {
+            out.diagnostics.since_days = parse_since_days(val)
+                .map_err(|msg| ("invalid_since_days", msg, json!({ "since_days": val })))?;
+        } else if arg == "--since-days" {
+            i += 1;
+            let val = tail.get(i).ok_or_else(|| {
+                (
+                    "missing_flag_value",
+                    "--since-days requires <1..365>".to_string(),
+                    json!({ "flag": "--since-days" }),
+                )
+            })?;
+            out.diagnostics.since_days = parse_since_days(val)
+                .map_err(|msg| ("invalid_since_days", msg, json!({ "since_days": val })))?;
+        } else if let Some(val) = arg.strip_prefix("--collector-timeout=") {
+            out.diagnostics.collector_timeout_ms = parse_timeout_ms(
+                val,
+                MIN_COLLECTOR_TIMEOUT_MS,
+                MAX_COLLECTOR_TIMEOUT_MS,
+                "--collector-timeout",
+            )
+            .map_err(|msg| {
+                (
+                    "invalid_collector_timeout",
+                    msg,
+                    json!({ "collector_timeout": val }),
+                )
+            })?;
+        } else if arg == "--collector-timeout" {
+            i += 1;
+            let val = tail.get(i).ok_or_else(|| {
+                (
+                    "missing_flag_value",
+                    "--collector-timeout requires <sec|Ns|Nms>".to_string(),
+                    json!({ "flag": "--collector-timeout" }),
+                )
+            })?;
+            out.diagnostics.collector_timeout_ms = parse_timeout_ms(
+                val,
+                MIN_COLLECTOR_TIMEOUT_MS,
+                MAX_COLLECTOR_TIMEOUT_MS,
+                "--collector-timeout",
+            )
+            .map_err(|msg| {
+                (
+                    "invalid_collector_timeout",
+                    msg,
+                    json!({ "collector_timeout": val }),
+                )
+            })?;
+        } else if let Some(val) = arg.strip_prefix("--total-timeout=") {
+            out.diagnostics.total_timeout_ms = parse_timeout_ms(
+                val,
+                MIN_TOTAL_TIMEOUT_MS,
+                MAX_TOTAL_TIMEOUT_MS,
+                "--total-timeout",
+            )
+            .map_err(|msg| {
+                (
+                    "invalid_total_timeout",
+                    msg,
+                    json!({ "total_timeout": val }),
+                )
+            })?;
+        } else if arg == "--total-timeout" {
+            i += 1;
+            let val = tail.get(i).ok_or_else(|| {
+                (
+                    "missing_flag_value",
+                    "--total-timeout requires <sec|Ns|Nms>".to_string(),
+                    json!({ "flag": "--total-timeout" }),
+                )
+            })?;
+            out.diagnostics.total_timeout_ms = parse_timeout_ms(
+                val,
+                MIN_TOTAL_TIMEOUT_MS,
+                MAX_TOTAL_TIMEOUT_MS,
+                "--total-timeout",
+            )
+            .map_err(|msg| {
+                (
+                    "invalid_total_timeout",
+                    msg,
+                    json!({ "total_timeout": val }),
+                )
+            })?;
         } else if arg.starts_with('-') {
             return Err((
                 "unknown_option",
@@ -886,6 +1067,10 @@ mod tests {
             kernel_cmdline_flags: None,
             stale_kdump_ignored: Vec::new(),
             userspace_crashes: None,
+            host_resources: None,
+            collectors: std::collections::BTreeMap::new(),
+            boot_history: Vec::new(),
+            fault_timeline: Vec::new(),
         };
         store.save_incident(&report, &[]).expect("save report");
 
@@ -1148,6 +1333,10 @@ mod tests {
             kernel_cmdline_flags: None,
             stale_kdump_ignored: Vec::new(),
             userspace_crashes: None,
+            host_resources: None,
+            collectors: std::collections::BTreeMap::new(),
+            boot_history: Vec::new(),
+            fault_timeline: Vec::new(),
         };
         store.save_incident(&report_old, &[]).expect("save old");
 
@@ -1372,6 +1561,97 @@ mod tests {
             assert_eq!(env_sym.data.as_ref().unwrap()["ring_exists"], false);
             assert_eq!(env_sym.data.as_ref().unwrap()["ring_valid_frames"], 0);
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn api_diagnostics_parses_v070_flags_and_exits_zero_even_when_partially_degraded() {
+        let dir = temp_dir("diag-action");
+        let sysroot = dir.join("sysroot");
+        let state_dir = dir.join("state");
+        fs::create_dir_all(sysroot.join("proc")).unwrap();
+        fs::create_dir_all(sysroot.join("hwbox_fixture/cmd")).unwrap();
+        fs::write(
+            sysroot.join("proc/meminfo"),
+            "MemTotal: 67108864 kB\nMemAvailable: 52428800 kB\n",
+        )
+        .unwrap();
+        fs::write(
+            sysroot.join("hwbox_fixture/statvfs.json"),
+            r#"{"root":{"path":"/","total_mib":256000,"avail_mib":128000}}"#,
+        )
+        .unwrap();
+        fs::write(
+            sysroot.join("hwbox_fixture/cmd/ipmitool_sel_elist.json"),
+            r#"{"status":"timeout"}"#,
+        )
+        .unwrap();
+
+        let sysfs = RealSysfs::with_root(&sysroot);
+        let clock = hwbox_os::MockClock::from_secs(1_797_307_200, 0);
+        let opts = DiagnosticsOptions {
+            history_included: true,
+            since_boots: 7,
+            since_days: 14,
+            collector_timeout_ms: 3_000,
+            total_timeout_ms: 15_000,
+        };
+        let (env, code) = handle_diagnostics_with(
+            &sysfs,
+            &state_dir,
+            &clock,
+            &opts,
+            Some("req-diag-1".to_string()),
+        );
+        assert_eq!(code, 0);
+        assert!(env.ok);
+        assert_eq!(env.action, "diagnostics");
+        assert_eq!(env.request_id.as_deref(), Some("req-diag-1"));
+        assert!(!state_dir.exists(), "api diagnostics must stay read-only");
+        let line = env.to_single_line_json();
+        assert!(!line.contains('\n'));
+        let data = env.data.as_ref().unwrap();
+        assert_eq!(data["schema_version"], "diagnostics-v1");
+        assert_eq!(data["partial_degraded"], true);
+        assert_eq!(data["host_resources"]["avail_mem_mib"], 51_200);
+        assert_eq!(data["host_resources"]["avail_disk_mib"], 128_000);
+        assert_eq!(data["collectors"]["bmc_sel"]["status"], "timeout");
+
+        // CLI flag parser validation via parse_api_tail
+        let parsed = parse_api_tail(&argv(&[
+            "diagnostics",
+            "--api",
+            "1",
+            "--include-pre-install",
+            "--since-boots",
+            "12",
+            "--since-days=45",
+            "--collector-timeout",
+            "4",
+            "--total-timeout=25s",
+        ]))
+        .expect("parse diagnostics flags");
+        assert_eq!(parsed.action.as_deref(), Some("diagnostics"));
+        assert!(parsed.diagnostics.history_included);
+        assert_eq!(parsed.diagnostics.since_boots, 12);
+        assert_eq!(parsed.diagnostics.since_days, 45);
+        assert_eq!(parsed.diagnostics.collector_timeout_ms, 4_000);
+        assert_eq!(parsed.diagnostics.total_timeout_ms, 25_000);
+
+        // Reject invalid timeout / bounds with Usage error
+        let (bad_env, bad_code) = execute_api(&argv(&[
+            "hwbox",
+            "api",
+            "diagnostics",
+            "--api",
+            "1",
+            "--collector-timeout",
+            "0",
+        ]));
+        assert_eq!(bad_code, 1);
+        assert!(!bad_env.ok);
+        assert_eq!(bad_env.error.as_ref().unwrap().code, ApiErrorCode::Usage);
 
         let _ = fs::remove_dir_all(&dir);
     }

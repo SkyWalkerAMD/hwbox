@@ -114,6 +114,7 @@ For servers and overclocked DDR4/DDR5 ECC workstations, EDAC exposes per-DIMM Co
 ls /sys/devices/system/edac/mc/
 ```
 Verify the platform EDAC driver is loaded (`skx_edac`, `i10nm_edac`, `amd64_edac`, `sb_edac`, etc.).
+- Note: On Firmware-First servers where `/sys/firmware/acpi/tables/HEST` is present and BIOS owns memory error handling, `/sys/devices/system/edac/mc/` may intentionally remain absent; `hwbox v0.7.0+` classifies this cleanly as `edac_sysfs = disabled` (`HardwareHealthSummary.ecc = firmware_first`) rather than a missing-driver failure, and continues decoding errors from ACPI BERT/GHES, `rasdaemon`, and BMC SEL.
 
 ---
 
@@ -150,12 +151,29 @@ udp_mirror = "192.0.2.10:9420"
 
 ---
 
-## 8. Verifying Readiness
+## 8. Optional Host Readiness for Pre-Install Historical Forensics (`v0.7.0+`)
+
+When running `hwbox api diagnostics --api 1 --history` or `hwbox check --history` (or `--include-pre-install`), `hwbox` enriches its unified `fault_timeline` from additional optional OS daemons, persistent log stores, and userland hardware tools. None of these are required — missing components gracefully report `not_supported` or `disabled` without failing — but enabling them significantly improves pre-install and multi-boot visibility:
+
+| Component | Recommended Package / Path | Benefit to `hwbox --history` |
+| :--- | :--- | :--- |
+| **`rasdaemon`** | `rasdaemon` package + `systemctl enable --now rasdaemon.service` (`/var/lib/rasdaemon/ras-mc_event.db`) | Persists historical MCE, EDAC, PCIe AER, ExtLog, memory failure, and disk error records across reboots. `hwbox` reads the SQLite 3 DB + WAL strictly read-only in pure Rust (zero `libsqlite3`, zero `-wal`/`-shm` creation). |
+| **Persistent `journald`** | `/var/log/journal` with `Storage=persistent` (see Section 4) | Enables cross-boot kernel and service fault scanning across `--since-boots N` (default `5`), including CentOS 7.9 `systemd 219`. |
+| **`systemd-pstore`** | `/var/lib/systemd/pstore` alongside `/sys/fs/pstore` | Preserves historical oops/panic/ERST records archived out of EFI NVRAM across earlier reboots; `hwbox` salvages both locations strictly read-only without deleting files. |
+| **`ipmitool`** | `ipmitool` package | Provides a read-only `ipmitool sel elist` fallback when direct `/dev/ipmi0` ioctl is unavailable. Never runs `sel clear`. |
+| **`smartctl` & `nvme`** | `smartmontools` and `nvme-cli` packages | Surfaces firmware-persistent NVMe/SATA/SAS SMART media errors, critical warnings, unsafe shutdowns, reallocated/pending sectors, and SAS grown defects (EL7 text output supported natively without requiring `smartctl -j`). |
+| **`nvidia-smi`** | NVIDIA data-center / workstation driver | Only invoked when an NVIDIA GPU is detected via sysfs/procfs; captures aggregate uncorrected ECC, retired DBE pages, remapped row failures, and correlates `NVRM: Xid` PCI BDFs. |
+
+---
+
+## 9. Verifying Readiness
 
 After applying BIOS and OS settings, run:
 
 ```bash
+sudo hwbox check
 sudo hwbox doctor
+sudo hwbox api diagnostics --api 1 --history --since-boots 5 --since-days 30
 ```
 
-Address any `degraded` or `unavailable` collector hints reported by `doctor` before starting burn-in or production workloads.
+Address any `degraded`, `permission_denied`, or `unavailable` collector hints reported before starting burn-in or production workloads.

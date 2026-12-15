@@ -12,6 +12,10 @@ use hwbox_os::fs_atomic::write_file_atomic_mode;
 use hwbox_os::pstore_kdump::read_wtmp_bytes;
 use hwbox_os::sysfs::RealSysfs;
 use hwbox_os::{Clock, SysfsAccess, SystemClock};
+use hwbox_proto::diagnostics::{
+    DiagnosticsOptions, MAX_COLLECTOR_TIMEOUT_MS, MAX_TOTAL_TIMEOUT_MS, MIN_COLLECTOR_TIMEOUT_MS,
+    MIN_TOTAL_TIMEOUT_MS,
+};
 use hwbox_proto::hash::sha256_hex;
 use hwbox_proto::report::{
     BundleIndexEntry, GrabManifestV1, GrabResultV1, HistoryPattern, GRAB_MANIFEST_SCHEMA_VERSION,
@@ -32,9 +36,12 @@ use crate::commands::bundle::{
     sanitize_single_line, LiveCaptureBundleData, LoadedIncidentBundleInput, RedactionContext,
     MAX_LAST_N,
 };
-use crate::commands::collect::{read_boot_id, run_collect_with, CollectOutcome};
+use crate::commands::collect::{read_boot_id, run_collect_with_diagnostics, CollectOutcome};
 use crate::commands::doctor::DoctorCheck;
 use crate::config::HwboxConfig;
+use crate::forensics::{
+    parse_since_boots, parse_since_days, parse_timeout_ms, run_diagnostics_with_clock,
+};
 use crate::store::{format_utc_iso8601, format_utc_timestamp, IncidentStore};
 
 const MAX_WTMP_BOOT_HISTORY_RECORDS: usize = 15;
@@ -57,6 +64,7 @@ pub struct GrabOptions {
     pub redact: Option<bool>,
     pub quiet: bool,
     pub json: bool,
+    pub diagnostics: DiagnosticsOptions,
 }
 
 /// Complete structured result returned by `execute_grab_with`.
@@ -77,8 +85,10 @@ struct ParsedGrabArgs {
 
 const GRAB_USAGE: &str =
     "Usage: hwbox grab [-o <out.tar.gz>] [--last <0..10>] [--no-full-ring] [--no-collect]\n\
-                          \x20                 [--redact | --raw-id] [-q | --quiet] [--json]\n\
-                          \x20                 [--config PATH] [--state-dir DIR]\n";
+                          \x20                 [--redact | --raw-id] [--history | --include-pre-install]\n\
+                          \x20                 [--since-boots <1..50>] [--since-days <1..365>]\n\
+                          \x20                 [--collector-timeout <sec|Ns|Nms>] [--total-timeout <sec|Ns|Nms>]\n\
+                          \x20                 [-q | --quiet] [--json] [--config PATH] [--state-dir DIR]\n";
 
 fn parse_grab_last_n(raw: &str) -> Result<usize, String> {
     let n = raw
@@ -104,6 +114,7 @@ fn parse_grab_args(args: &[String]) -> Result<Option<ParsedGrabArgs>, String> {
     let mut json = false;
     let mut config_path: Option<PathBuf> = None;
     let mut state_dir: Option<PathBuf> = None;
+    let mut diagnostics = DiagnosticsOptions::default();
 
     let mut i = 0;
     while i < args.len() {
@@ -123,6 +134,60 @@ fn parse_grab_args(args: &[String]) -> Result<Option<ParsedGrabArgs>, String> {
             quiet = true;
         } else if arg == "--json" {
             json = true;
+        } else if arg == "--history" || arg == "--include-pre-install" {
+            diagnostics.history_included = true;
+        } else if let Some(val) = arg.strip_prefix("--since-boots=") {
+            diagnostics.since_boots = parse_since_boots(val)?;
+        } else if arg == "--since-boots" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| "--since-boots requires <1..50>".to_string())?;
+            diagnostics.since_boots = parse_since_boots(val)?;
+        } else if let Some(val) = arg.strip_prefix("--since-days=") {
+            diagnostics.since_days = parse_since_days(val)?;
+        } else if arg == "--since-days" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| "--since-days requires <1..365>".to_string())?;
+            diagnostics.since_days = parse_since_days(val)?;
+        } else if let Some(val) = arg.strip_prefix("--collector-timeout=") {
+            diagnostics.collector_timeout_ms = parse_timeout_ms(
+                val,
+                MIN_COLLECTOR_TIMEOUT_MS,
+                MAX_COLLECTOR_TIMEOUT_MS,
+                "--collector-timeout",
+            )?;
+        } else if arg == "--collector-timeout" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| "--collector-timeout requires <sec|Ns|Nms>".to_string())?;
+            diagnostics.collector_timeout_ms = parse_timeout_ms(
+                val,
+                MIN_COLLECTOR_TIMEOUT_MS,
+                MAX_COLLECTOR_TIMEOUT_MS,
+                "--collector-timeout",
+            )?;
+        } else if let Some(val) = arg.strip_prefix("--total-timeout=") {
+            diagnostics.total_timeout_ms = parse_timeout_ms(
+                val,
+                MIN_TOTAL_TIMEOUT_MS,
+                MAX_TOTAL_TIMEOUT_MS,
+                "--total-timeout",
+            )?;
+        } else if arg == "--total-timeout" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| "--total-timeout requires <sec|Ns|Nms>".to_string())?;
+            diagnostics.total_timeout_ms = parse_timeout_ms(
+                val,
+                MIN_TOTAL_TIMEOUT_MS,
+                MAX_TOTAL_TIMEOUT_MS,
+                "--total-timeout",
+            )?;
         } else if let Some(val) = arg.strip_prefix("--output=") {
             if val.trim().is_empty() {
                 return Err("--output requires a non-empty <PATH>".to_string());
@@ -202,6 +267,7 @@ fn parse_grab_args(args: &[String]) -> Result<Option<ParsedGrabArgs>, String> {
             redact,
             quiet,
             json,
+            diagnostics,
         },
         config_path,
         state_dir,
@@ -920,7 +986,14 @@ pub fn execute_grab_with(
         if has_prior_state_or_crash_evidence(cfg, &store, sysfs, last_boot.as_deref())
             && last_boot.as_deref() != Some(curr_boot.as_str())
         {
-            match run_collect_with(cfg, sysfs, clock.clone(), false) {
+            match run_collect_with_diagnostics(
+                cfg,
+                sysfs,
+                clock.clone(),
+                false,
+                false,
+                &opts.diagnostics,
+            ) {
                 Ok(
                     CollectOutcome::Saved { .. } | CollectOutcome::SkippedAlreadyCollected { .. },
                 ) => {}
@@ -942,8 +1015,27 @@ pub fn execute_grab_with(
     let ts_compact = format_utc_timestamp(now_s);
     let archive_root = format!("hwbox-grab-{ts_compact}");
 
-    // Strictly read-only live capture (zero subprocesses, zero psk_file open/read).
-    let live = capture_live_bundle_data(cfg, sysfs, clock.as_ref(), now_s, full_ring.as_ref());
+    // Strictly read-only live capture (zero subprocesses when --history is off, zero psk_file open/read).
+    let mut live = capture_live_bundle_data(cfg, sysfs, clock.as_ref(), now_s, full_ring.as_ref());
+    let sysfs_root = sysfs.is_custom_root().then(|| sysfs.root());
+    let mut diag = run_diagnostics_with_clock(
+        sysfs,
+        sysfs_root,
+        Some(&cfg.state_dir),
+        clock.as_ref(),
+        &opts.diagnostics,
+    );
+    // Normalize per-collector wall-clock duration_ms inside deterministic archives so identical
+    // clock/fixture inputs always yield byte-for-byte identical `.tar.gz` SHA-256 digests.
+    for health in diag.collectors.values_mut() {
+        health.duration_ms = 0;
+    }
+    live.snapshot.host_resources = Some(diag.host_resources);
+    live.snapshot.collectors = diag.collectors;
+    if opts.diagnostics.history_included {
+        live.snapshot.boot_history = diag.boot_history;
+        live.snapshot.fault_timeline = diag.fault_timeline;
+    }
 
     // Load up to `requested_last` valid incidents newest-first; tolerate missing/empty incidents/.
     let mut loaded: Vec<LoadedIncidentBundleInput> = Vec::new();
@@ -1477,6 +1569,10 @@ mod tests {
             kernel_cmdline_flags: None,
             stale_kdump_ignored: Vec::new(),
             userspace_crashes: None,
+            host_resources: None,
+            collectors: std::collections::BTreeMap::new(),
+            boot_history: Vec::new(),
+            fault_timeline: Vec::new(),
         }
     }
 
@@ -2624,5 +2720,27 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grab_parses_history_and_timeout_flags() {
+        let parsed = parse_grab_args(&[
+            "--no-collect".to_string(),
+            "--history".to_string(),
+            "--since-boots=6".to_string(),
+            "--since-days".to_string(),
+            "15".to_string(),
+            "--collector-timeout".to_string(),
+            "7".to_string(),
+            "--total-timeout=40s".to_string(),
+        ])
+        .expect("parse grab flags")
+        .expect("not help");
+        assert!(parsed.opts.no_collect);
+        assert!(parsed.opts.diagnostics.history_included);
+        assert_eq!(parsed.opts.diagnostics.since_boots, 6);
+        assert_eq!(parsed.opts.diagnostics.since_days, 15);
+        assert_eq!(parsed.opts.diagnostics.collector_timeout_ms, 7_000);
+        assert_eq!(parsed.opts.diagnostics.total_timeout_ms, 40_000);
     }
 }

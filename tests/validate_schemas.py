@@ -689,6 +689,243 @@ def make_valid_check_report_minimal_fresh() -> dict[str, Any]:
     }
 
 
+def make_valid_host_resources_v1() -> dict[str, Any]:
+    return {
+        "total_mem_mib": 131072,
+        "avail_mem_mib": 118400,
+        "mem_source": "proc_meminfo_mem_available",
+        "disk_path": "/",
+        "total_disk_mib": 512000,
+        "avail_disk_mib": 310200,
+        "state_disk_path": "/var/lib/hwbox",
+        "state_avail_disk_mib": 310200,
+        "uptime_s": 7200,
+        "boot_id": "11111111-2222-3333-4444-555555555555",
+        "kernel_tainted": 16,
+        "kernel_taint_flags": ["M:machine_check"],
+    }
+
+
+def make_valid_collectors_map_v1() -> dict[str, Any]:
+    return {
+        "acpi_bert": {
+            "status": "not_supported",
+            "detail": "/sys/firmware/acpi/tables/BERT not present",
+            "duration_ms": 1,
+            "records_found": 0,
+        },
+        "bmc_sel": {
+            "status": "ok",
+            "detail": "ipmitool sel elist parsed 2 fault record(s)",
+            "duration_ms": 180,
+            "records_found": 2,
+        },
+        "boot_history": {
+            "status": "ok",
+            "detail": "merged 2 boot record(s)",
+            "duration_ms": 22,
+            "records_found": 2,
+        },
+        "edac_sysfs": {
+            "status": "disabled",
+            "detail": "ACPI HEST firmware-first active; no EDAC mc* sysfs nodes",
+            "duration_ms": 1,
+            "records_found": 0,
+        },
+        "host_disk": {
+            "status": "ok",
+            "detail": "statvfs / avail=310200 MiB total=512000 MiB",
+            "duration_ms": 1,
+            "records_found": 2,
+        },
+        "host_memory": {
+            "status": "ok",
+            "detail": "proc_meminfo_mem_available avail=118400 MiB",
+            "duration_ms": 1,
+            "records_found": 1,
+        },
+        "journald_history": {
+            "status": "ok",
+            "detail": "scanned 2 persistent boot(s)",
+            "duration_ms": 95,
+            "records_found": 2,
+        },
+        "kdump": {
+            "status": "ok",
+            "detail": "no crash dumps found",
+            "duration_ms": 2,
+            "records_found": 0,
+        },
+        "kernel_taint": {
+            "status": "ok",
+            "detail": "kernel tainted mask=16 (M:machine_check)",
+            "duration_ms": 1,
+            "records_found": 1,
+        },
+        "mcelog": {
+            "status": "not_supported",
+            "detail": "/var/log/mcelog not present",
+            "duration_ms": 1,
+            "records_found": 0,
+        },
+        "nvidia_gpu": {
+            "status": "not_supported",
+            "detail": "no NVIDIA GPU detected",
+            "duration_ms": 1,
+            "records_found": 0,
+        },
+        "pcie_aer_sysfs": {
+            "status": "disabled",
+            "detail": "ACPI HEST firmware-first active",
+            "duration_ms": 1,
+            "records_found": 0,
+        },
+        "pstore": {
+            "status": "ok",
+            "detail": "no pstore crash files present",
+            "duration_ms": 1,
+            "records_found": 0,
+        },
+        "rasdaemon_db": {
+            "status": "ok",
+            "detail": "read-only SQLite3+WAL scan across 7 table(s)",
+            "duration_ms": 14,
+            "records_found": 1,
+        },
+        "storage_smart": {
+            "status": "permission_denied",
+            "detail": "EACCES opening /dev/nvme0",
+            "duration_ms": 3,
+            "records_found": 0,
+        },
+        "syslog_rotated": {
+            "status": "ok",
+            "detail": "scanned 3 rotated log file(s) including .gz",
+            "duration_ms": 12,
+            "records_found": 1,
+        },
+        "thermal_sysfs": {
+            "status": "ok",
+            "detail": "scanned 64 CPU thermal_throttle directories",
+            "duration_ms": 1,
+            "records_found": 1,
+        },
+    }
+
+
+def make_valid_boot_history_v1() -> list[dict[str, Any]]:
+    return [
+        {
+            "boot_offset": 0,
+            "boot_id": "11111111-2222-3333-4444-555555555555",
+            "start_utc": "2026-12-15T02:30:00Z",
+            "end_utc": None,
+            "clean_shutdown": None,
+            "source": "journald",
+        },
+        {
+            "boot_offset": -1,
+            "boot_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "start_utc": "2026-12-14T10:00:00Z",
+            "end_utc": "2026-12-15T02:28:11Z",
+            "clean_shutdown": False,
+            "source": "journald",
+        },
+    ]
+
+
+def make_valid_fault_timeline_v1() -> list[dict[str, Any]]:
+    return [
+        {
+            "id": "flt_1a2b3c4d5e6f7081",
+            "category": "hardware_error",
+            "severity": "critical",
+            "scope": "firmware_persistent",
+            "boot_id": None,
+            "boot_offset": None,
+            "source": "bmc_sel",
+            "corroborating_sources": ["rasdaemon_db", "syslog_rotated"],
+            "first_seen_at": "2026-12-14T22:11:00Z",
+            "last_seen_at": "2026-12-14T22:11:00Z",
+            "count": 2,
+            "summary": "Uncorrectable ECC memory error on DIMM_A1",
+            "raw_excerpt": "SEL #0012 Memory Uncorrectable ECC DIMM_A1",
+            "probable_cause": "Faulty DIMM or unstable memory timing/voltage",
+            "suggested_action": "Reseat or replace DIMM_A1 and run memory stress verification",
+        },
+        {
+            "id": "flt_2b3c4d5e6f708192",
+            "category": "thermal_throttle",
+            "severity": "warning",
+            "scope": "current_boot",
+            "boot_id": "11111111-2222-3333-4444-555555555555",
+            "boot_offset": 0,
+            "source": "thermal_sysfs",
+            "first_seen_at": "2026-12-15T04:10:00Z",
+            "last_seen_at": "2026-12-15T04:29:00Z",
+            "count": 3,
+            "summary": "CPU package thermal throttle count incremented",
+            "raw_excerpt": "cpu0/thermal_throttle/package_throttle_count=3",
+            "probable_cause": "Cooling headroom saturated under sustained load",
+            "suggested_action": "Inspect heatsink mounting, fan curve, and chassis airflow",
+        },
+    ]
+
+
+def make_valid_diagnostics_v1() -> dict[str, Any]:
+    return {
+        "schema_version": "diagnostics-v1",
+        "hwbox_version": "0.7.0",
+        "generated_at": "2026-12-15T04:30:00Z",
+        "history_included": True,
+        "since_boots": 5,
+        "since_days": 30,
+        "collector_timeout_ms": 5000,
+        "total_timeout_ms": 20000,
+        "total_duration_ms": 339,
+        "partial_degraded": True,
+        "host_resources": make_valid_host_resources_v1(),
+        "collectors": make_valid_collectors_map_v1(),
+        "boot_history": make_valid_boot_history_v1(),
+        "fault_timeline": make_valid_fault_timeline_v1(),
+    }
+
+
+def make_valid_v070_report() -> dict[str, Any]:
+    report = make_valid_v050_report()
+    report["incident_id"] = "20261215T043000Z-11111111"
+    report["created_at_s"] = 1797309000
+    report["host_resources"] = make_valid_host_resources_v1()
+    report["collectors"] = make_valid_collectors_map_v1()
+    report["boot_history"] = make_valid_boot_history_v1()
+    report["fault_timeline"] = make_valid_fault_timeline_v1()
+    return report
+
+
+def make_valid_check_report_v070() -> dict[str, Any]:
+    report = make_valid_check_report_active()
+    report["hwbox_version"] = "0.7.0"
+    report["checked_at_utc"] = "2026-12-15T04:30:00Z"
+    report["host_resources"] = make_valid_host_resources_v1()
+    report["collectors"] = make_valid_collectors_map_v1()
+    report["boot_history"] = make_valid_boot_history_v1()
+    report["fault_timeline"] = make_valid_fault_timeline_v1()
+    return report
+
+
+def make_valid_api_diagnostics() -> dict[str, Any]:
+    return {
+        "api": 1,
+        "action": "diagnostics",
+        "ok": True,
+        "product": "hwbox",
+        "product_version": "0.7.0",
+        "request_id": "diag-req-01",
+        "mode": "ro",
+        "data": make_valid_diagnostics_v1(),
+    }
+
+
 def run_self_tests() -> int:
     failures: list[str] = []
 
@@ -697,6 +934,7 @@ def run_self_tests() -> int:
     api_validator = load_validator(SCHEMAS_DIR / "hwbox-api-v1.schema.json")
     grab_manifest_validator = load_validator(SCHEMAS_DIR / "grab-manifest-v1.schema.json")
     check_report_validator = load_validator(SCHEMAS_DIR / "check-report-v1.schema.json")
+    diagnostics_validator = load_validator(SCHEMAS_DIR / "diagnostics-v1.schema.json")
 
     def expect_valid(name: str, validator: Draft7Validator, doc: Any) -> None:
         errs = format_errors(validator, doc)
@@ -1328,12 +1566,191 @@ def run_self_tests() -> int:
     bad_check_host_extra["host"]["extra"] = "nope"
     expect_invalid("check-report-v1 HostSummary extra property rejected", check_report_validator, bad_check_host_extra)
 
+    # --- v0.7.0 check-report-v1 positive & negative fixtures ---
+    valid_check_v070 = make_valid_check_report_v070()
+    expect_valid("check-report-v1 v0.7.0 with host_resources/collectors/boot_history/fault_timeline", check_report_validator, valid_check_v070)
+
+    valid_check_v070_null = copy.deepcopy(valid_check_v070)
+    valid_check_v070_null["host_resources"] = None
+    valid_check_v070_null["collectors"] = {}
+    valid_check_v070_null["boot_history"] = []
+    valid_check_v070_null["fault_timeline"] = []
+    expect_valid("check-report-v1 v0.7.0 null/empty optionals", check_report_validator, valid_check_v070_null)
+
+    bad_check_v070_col = copy.deepcopy(valid_check_v070)
+    bad_check_v070_col["collectors"]["bmc_sel"]["status"] = "failed"
+    expect_invalid("check-report-v1 v0.7.0 invalid collector status rejected", check_report_validator, bad_check_v070_col)
+
+    bad_check_v070_cat = copy.deepcopy(valid_check_v070)
+    bad_check_v070_cat["fault_timeline"][0]["category"] = "cosmic_fault"
+    expect_invalid("check-report-v1 v0.7.0 invalid fault_timeline category rejected", check_report_validator, bad_check_v070_cat)
+
+    bad_check_v070_res_extra = copy.deepcopy(valid_check_v070)
+    bad_check_v070_res_extra["host_resources"]["swap_mib"] = 0
+    expect_invalid("check-report-v1 v0.7.0 HostResourcesV1 extra property rejected", check_report_validator, bad_check_v070_res_extra)
+
+    # --- v0.7.0 report-v1 positive & negative fixtures ---
+    v070_rep = make_valid_v070_report()
+    expect_valid("report-v1 v0.7.0 with host_resources/collectors/boot_history/fault_timeline", report_validator, v070_rep)
+
+    v070_rep_null = copy.deepcopy(v070_rep)
+    v070_rep_null["host_resources"] = None
+    v070_rep_null["collectors"] = {}
+    v070_rep_null["boot_history"] = []
+    v070_rep_null["fault_timeline"] = []
+    expect_valid("report-v1 v0.7.0 null/empty optionals", report_validator, v070_rep_null)
+
+    bad_v070_rep_col = copy.deepcopy(v070_rep)
+    bad_v070_rep_col["collectors"]["rasdaemon_db"]["status"] = "crashed"
+    expect_invalid("report-v1 v0.7.0 invalid collector status rejected", report_validator, bad_v070_rep_col)
+
+    bad_v070_rep_scope = copy.deepcopy(v070_rep)
+    bad_v070_rep_scope["fault_timeline"][0]["scope"] = "next_boot"
+    expect_invalid("report-v1 v0.7.0 invalid fault_timeline scope rejected", report_validator, bad_v070_rep_scope)
+
+    bad_v070_rep_fault_extra = copy.deepcopy(v070_rep)
+    bad_v070_rep_fault_extra["fault_timeline"][0]["extra_key"] = True
+    expect_invalid("report-v1 v0.7.0 DiagnosticFault extra property rejected", report_validator, bad_v070_rep_fault_extra)
+
+    # --- diagnostics-v1 positive & negative fixtures ---
+    valid_diag = make_valid_diagnostics_v1()
+    expect_valid("diagnostics-v1 full payload with firmware_persistent null boot fields", diagnostics_validator, valid_diag)
+
+    minimal_diag = {
+        "schema_version": "diagnostics-v1",
+        "hwbox_version": "0.7.0",
+        "generated_at": "2026-12-15T04:31:00Z",
+        "history_included": False,
+        "since_boots": 5,
+        "since_days": 30,
+        "collector_timeout_ms": 5000,
+        "total_timeout_ms": 15000,
+        "total_duration_ms": 4,
+        "partial_degraded": False,
+        "host_resources": {
+            "total_mem_mib": 65536,
+            "avail_mem_mib": 60000,
+            "mem_source": "proc_meminfo_fallback",
+            "disk_path": "/",
+            "total_disk_mib": 256000,
+            "avail_disk_mib": 200000,
+        },
+        "collectors": {},
+        "boot_history": [],
+        "fault_timeline": [],
+    }
+    expect_valid("diagnostics-v1 minimal payload", diagnostics_validator, minimal_diag)
+
+    for col_status in ["ok", "disabled", "not_supported", "permission_denied", "timeout", "error"]:
+        doc = copy.deepcopy(valid_diag)
+        doc["collectors"]["bmc_sel"]["status"] = col_status
+        expect_valid(f"diagnostics-v1 collector status={col_status}", diagnostics_validator, doc)
+
+    for diag_cat in [
+        "hardware_error",
+        "thermal_throttle",
+        "power_limit",
+        "resource_exhaustion",
+        "stability_fault",
+        "timeout_or_comm",
+    ]:
+        doc = copy.deepcopy(valid_diag)
+        doc["fault_timeline"][0]["category"] = diag_cat
+        expect_valid(f"diagnostics-v1 fault category={diag_cat}", diagnostics_validator, doc)
+
+    for diag_sev in ["info", "warning", "critical"]:
+        doc = copy.deepcopy(valid_diag)
+        doc["fault_timeline"][0]["severity"] = diag_sev
+        expect_valid(f"diagnostics-v1 fault severity={diag_sev}", diagnostics_validator, doc)
+
+    for diag_scope in ["current_boot", "previous_boot", "pre_install_history", "firmware_persistent"]:
+        doc = copy.deepcopy(valid_diag)
+        doc["fault_timeline"][0]["scope"] = diag_scope
+        expect_valid(f"diagnostics-v1 fault scope={diag_scope}", diagnostics_validator, doc)
+
+    bad_diag_ver = copy.deepcopy(valid_diag)
+    bad_diag_ver["schema_version"] = "diagnostics-v2"
+    expect_invalid("diagnostics-v1 wrong schema_version rejected", diagnostics_validator, bad_diag_ver)
+
+    bad_diag_missing_res = copy.deepcopy(valid_diag)
+    del bad_diag_missing_res["host_resources"]
+    expect_invalid("diagnostics-v1 missing required host_resources rejected", diagnostics_validator, bad_diag_missing_res)
+
+    bad_diag_extra = copy.deepcopy(valid_diag)
+    bad_diag_extra["unexpected_field"] = True
+    expect_invalid("diagnostics-v1 extra root property rejected", diagnostics_validator, bad_diag_extra)
+
+    bad_diag_cat = copy.deepcopy(valid_diag)
+    bad_diag_cat["fault_timeline"][0]["category"] = "unknown_category"
+    expect_invalid("diagnostics-v1 invalid category rejected", diagnostics_validator, bad_diag_cat)
+
+    bad_diag_sev = copy.deepcopy(valid_diag)
+    bad_diag_sev["fault_timeline"][0]["severity"] = "fatal"
+    expect_invalid("diagnostics-v1 invalid severity rejected", diagnostics_validator, bad_diag_sev)
+
+    bad_diag_scope = copy.deepcopy(valid_diag)
+    bad_diag_scope["fault_timeline"][0]["scope"] = "future_boot"
+    expect_invalid("diagnostics-v1 invalid scope rejected", diagnostics_validator, bad_diag_scope)
+
+    bad_diag_col_status = copy.deepcopy(valid_diag)
+    bad_diag_col_status["collectors"]["host_memory"]["status"] = "degraded"
+    expect_invalid("diagnostics-v1 invalid collector status rejected", diagnostics_validator, bad_diag_col_status)
+
+    bad_diag_col_extra = copy.deepcopy(valid_diag)
+    bad_diag_col_extra["collectors"]["host_memory"]["extra"] = 1
+    expect_invalid("diagnostics-v1 CollectorHealth extra property rejected", diagnostics_validator, bad_diag_col_extra)
+
+    bad_diag_count = copy.deepcopy(valid_diag)
+    bad_diag_count["fault_timeline"][0]["count"] = 0
+    expect_invalid("diagnostics-v1 fault count=0 rejected", diagnostics_validator, bad_diag_count)
+
+    bad_diag_neg_mem = copy.deepcopy(valid_diag)
+    bad_diag_neg_mem["host_resources"]["avail_mem_mib"] = -1
+    expect_invalid("diagnostics-v1 negative avail_mem_mib rejected", diagnostics_validator, bad_diag_neg_mem)
+
+    bad_diag_boot_extra = copy.deepcopy(valid_diag)
+    bad_diag_boot_extra["boot_history"][0]["extra"] = "nope"
+    expect_invalid("diagnostics-v1 BootHistoryEntry extra property rejected", diagnostics_validator, bad_diag_boot_extra)
+
+    bad_diag_fault_extra = copy.deepcopy(valid_diag)
+    bad_diag_fault_extra["fault_timeline"][0]["extra"] = "nope"
+    expect_invalid("diagnostics-v1 DiagnosticFault extra property rejected", diagnostics_validator, bad_diag_fault_extra)
+
+    # --- hwbox-api-v1 action="diagnostics" positive & negative fixtures ---
+    valid_api_diag = make_valid_api_diagnostics()
+    expect_valid("hwbox-api-v1 action=diagnostics valid envelope", api_validator, valid_api_diag)
+
+    valid_api_diag_err = copy.deepcopy(valid_err)
+    valid_api_diag_err["action"] = "diagnostics"
+    valid_api_diag_err["error"]["code"] = "usage"
+    expect_valid("hwbox-api-v1 action=diagnostics error envelope unaffected by DiagnosticsSummaryV1", api_validator, valid_api_diag_err)
+
+    bad_api_diag_ver = copy.deepcopy(valid_api_diag)
+    bad_api_diag_ver["data"]["schema_version"] = "diagnostics-v9"
+    expect_invalid("hwbox-api-v1 action=diagnostics invalid data.schema_version rejected", api_validator, bad_api_diag_ver)
+
+    bad_api_diag_col = copy.deepcopy(valid_api_diag)
+    bad_api_diag_col["data"]["collectors"]["kdump"]["status"] = "skipped"
+    expect_invalid("hwbox-api-v1 action=diagnostics invalid collector status rejected", api_validator, bad_api_diag_col)
+
+    bad_api_diag_cat = copy.deepcopy(valid_api_diag)
+    bad_api_diag_cat["data"]["fault_timeline"][0]["category"] = "invalid_cat"
+    expect_invalid("hwbox-api-v1 action=diagnostics invalid fault category rejected", api_validator, bad_api_diag_cat)
+
+    bad_api_diag_missing = copy.deepcopy(valid_api_diag)
+    del bad_api_diag_missing["data"]["host_resources"]
+    expect_invalid("hwbox-api-v1 action=diagnostics missing host_resources rejected", api_validator, bad_api_diag_missing)
+
+    bad_api_diag_extra = copy.deepcopy(valid_api_diag)
+    bad_api_diag_extra["data"]["unexpected_field"] = 123
+    expect_invalid("hwbox-api-v1 action=diagnostics extra data property rejected", api_validator, bad_api_diag_extra)
+
     if failures:
         for item in failures:
             sys.stderr.write(f"FAIL: {item}\n")
         return 1
 
-    print("validate_schemas: OK (5 Draft-07 schemas verified + all positive/negative fixtures passed)")
+    print("validate_schemas: OK (6 Draft-07 schemas verified + all positive/negative fixtures passed)")
     return 0
 
 

@@ -5,9 +5,9 @@
 [English](README.md) | 简体中文
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Version: 0.6.0](https://img.shields.io/badge/Version-0.6.0-brightgreen.svg)](CHANGELOG.md)
+[![Version: 0.7.0](https://img.shields.io/badge/Version-0.7.0-brightgreen.svg)](CHANGELOG.md)
 
-`hwbox` 是面向 Linux 服务器与工作站的单文件静态 Rust 二进制工具。它以极低开销常驻运行，将宕机前的功耗、温度、频率、电压与降频告警遥测持续写入固定大小的本地环形缓冲区（并支持加密认证的远程 UDP 实时镜像）；在机器异常重启后的下次启动早期自动汇聚固件、内核与 BMC 多源证据，按确定性的 **P0–P4** 优先级体系裁决重启根因，并为运维提供两大一键入口：**`hwbox check`**（装后一键只读健康总览）与 **`hwbox grab`**（一键统一平铺脱敏诊断包）。
+`hwbox` 是面向 Linux 服务器与工作站的单文件静态 Rust 二进制工具。它以极低开销常驻运行，将宕机前的功耗、温度、频率、电压与降频告警遥测持续写入固定大小的本地环形缓冲区（并支持加密认证的远程 UDP 实时镜像）；在机器异常重启后的下次启动早期自动汇聚固件、内核与 BMC 多源证据，按确定性的 **P0–P4** 优先级体系裁决重启根因，提供 **`hwbox api diagnostics --api 1`** 用于不因局部降级而失败的装前历史故障取证（`--history`），并为运维提供两大一键入口：**`hwbox check`**（装后一键只读健康总览）与 **`hwbox grab`**（一键统一平铺脱敏诊断包）。
 
 ---
 
@@ -31,7 +31,8 @@
 
 - **宕机前飞行记录仪（`hwbox watch`）**：将固定 `256` 字节、带 IEEE 802.3 CRC-32（`0xEDB88320`）校验的遥测帧（`IngestFrameV1`）写入预分配环形文件（`/var/lib/hwbox/blackbox.ring`，默认 `8 MiB` = 32,768 帧，1 Hz 采样可覆盖约 9.1 小时），彻底杜绝日志无限膨胀；可选开启 HMAC-SHA256 认证的远程 UDP 镜像（`364` 字节 `HwboxUdpPacketV1`），在瞬间断电或 VRM 保护跳闸时仍能完整保留临终帧。
 - **启动早期取证采集器（`hwbox collect`）**：每次开机自动运行一次（`hwbox-collect.service`），将固件、内核与 BMC 证据同上一次启动的黑匣子尾部遥测做时间关联，在 `/var/lib/hwbox/incidents/` 下落盘不可变 JSON 事件报告（`report.json`）及有界原始证据快照（单事件总预算 `<= 512 KiB`）。
-- **装后一键体检与统一打包（`hwbox check` & `hwbox grab`，`v0.6.0+`）**：一条严格只读、零子进程的命令即可一屏查看宿主机就绪度、黑匣子实时帧与最新事件（`hwbox check [--strict --json]`）；一条命令即可生成单层平铺脱敏诊断包（`hwbox grab`，零嵌套 `.tar.gz`），一次性打包在线快照、最近历史事件、完整黑匣子环形文件与纯 Rust `wtmp` 启动历史。
+- **装前历史故障取证与统一诊断接口（`hwbox api diagnostics`，`v0.7.0+`）**：严格只读、局部采集器降级仍保证退出码 `0` 的单行 JSON 接口，输出精确的宿主机内存/磁盘资源（`/proc/meminfo` + `libc::statvfs`）、17 个标准采集器的 6 态能力/健康映射（`ok|disabled|not_supported|permission_denied|timeout|error`），以及按需开启的 `--history`（`--include-pre-install`）跨启动历史取证——覆盖持久化 `journald`、轮转 `.gz`/纯文本 `/var/log/*`、纯安全 Rust 只读 SQLite 3 + WAL `rasdaemon` 数据库、`/var/log/mcelog`、`/var/lib/systemd/pstore`、有界 `kdump` 首尾片段、ACPI BERT、BMC SEL、NVMe/SATA/SAS SMART、NVIDIA GPU 持久健康/Xid 关联与开关机历史，并去重归并为 6 大故障类别 / 4 大时间作用域的统一 `fault_timeline`（详见 [docs/INTEGRATION-CONTRACT-0.7.0.md](docs/INTEGRATION-CONTRACT-0.7.0.md)）。
+- **装后一键体检与统一打包（`hwbox check` & `hwbox grab`，`v0.6.0+`）**：一条严格只读、零子进程的命令即可一屏查看宿主机就绪度、黑匣子实时帧与最新事件（`hwbox check [--history] [--strict --json]`）；一条命令即可生成单层平铺脱敏诊断包（`hwbox grab`，零嵌套 `.tar.gz`），一次性打包在线快照、最近历史事件、完整黑匣子环形文件与纯 Rust `wtmp` 启动历史。
 - **深度诊断与定向打包（`hwbox triage` & `hwbox bundle`）**：宕机重启后直接输出裁决结论、启动连续性、硬件复位与 BMC 摘要、临终前 10 秒黑匣子指标和上次启动遗言日志，并支持按需导出单事件、多事件（`--last`）或仅在线（`--live`）的 `.tar.gz` 诊断包。
 
 ### 永久安全与工程红线保证
@@ -41,7 +42,7 @@
 | **严格只读硬件访问** | 全代码库零 `/dev/mem`、零 `/dev/port` 访问；完全兼容 Kernel Lockdown（`[integrity]` 与 `[confidentiality]`）及 Secure Boot。 |
 | **安全的 IPMI 与 NVMe 探测** | `/dev/ipmi0` 禁用主动事件队列（`IPMICTL_SET_GETS_EVENTS_CMD(0)`），仅白名单允许 6 条只读命令（单条超时 `2 s`，单次会话总上限 `15 s`）。NVMe 以 `O_RDONLY \| O_CLOEXEC` 打开 `/dev/nvme*` 并强制置位 `RAE=1`（CDW10 bit 15），绝不清除 SMART/Error Log 异步事件。 |
 | **内存安全边界** | `hwbox-proto`、`hwbox-decode`、`hwbox-cli` 及 `examples/` 强制启用 `#![forbid(unsafe_code)]`；仅 `hwbox-os` 保留经审计的底层 OS/ioctl `unsafe` 封装（零 `transmute`，零内联 `asm!`）。 |
-| **零重型运行时依赖** | 单文件静态链接 `x86_64-unknown-linux-musl` ELF64 二进制（`lto = "fat"`、`panic = "abort"`）；无异步运行时（无 `tokio`/`async-std`）、无 SQLite、零 `glibc` 动态库依赖。 |
+| **零重型运行时依赖** | 单文件静态链接 `x86_64-unknown-linux-musl` ELF64 二进制（`lto = "fat"`、`panic = "abort"`）；无异步运行时（无 `tokio`/`async-std`）、无 `libsqlite3`/`rusqlite` C SQLite 依赖（内置纯安全 Rust 只读 SQLite 3 + WAL 解析器）、零 `glibc` 动态库依赖。 |
 | **受控资源占用与沙箱** | 主单元文件（`hwbox-{watch,collect,receiver}.service`）严格仅保留全版本 `systemd 219–256` 通用指令（`ProtectSystem=full`、`ProtectHome=true`、`PrivateTmp=true`、`NoNewPrivileges=true`、`CPUQuota=5%`、`RuntimeDirectory=hwbox`；接收端额外施加 `PrivateDevices=true`、`CapabilityBoundingSet=`、`RestrictAddressFamilies=AF_INET AF_INET6`）。安装脚本按本机 systemd 版本自动从 `/usr/share/hwbox/systemd/` 部署 `10-hwbox-hardening.conf` drop-in：`systemd >= 235` 启用完整强化（`MemoryMax=64M/128M`、`ProtectSystem=strict`、`StateDirectory`、`ReadWritePaths`、`LockPersonality=true`、`AmbientCapabilities=`），EL7 `systemd < 235` 自动部署 `MemoryLimit=64M/128M`（CentOS 7.9 零解析告警）。 |
 | **跨发行版 8 系统矩阵兼容** | CI 端到端容器验证覆盖 **8 个主流发行版**（`tests/distro_smoke.sh`）：CentOS 7.9、Rocky Linux 8、Rocky Linux 9、Rocky Linux 10（RPM 采用 `w2.xzdio` 压缩与 `AutoReqProv: no`）、Debian 12、Ubuntu 22.04、Ubuntu 24.04、Ubuntu 26.04（DEB 采用 `-Zxz`）。 |
 
@@ -150,9 +151,9 @@
 ## 3. 安装部署
 
 每个发布版本均提供 `x86_64` Linux 预编译包及 `SHA256SUMS` 校验清单：
-- RPM 包：`hwbox-0.6.0-1.x86_64.rpm`（CentOS 7.9、Rocky Linux 8/9/10、RHEL 7–10、AlmaLinux）
-- DEB 包：`hwbox_0.6.0-1_amd64.deb`（Debian 12+、Ubuntu 22.04 / 24.04 / 26.04）
-- 静态二进制压缩包：`hwbox-0.6.0-x86_64-unknown-linux-musl.tar.gz`（任意 Linux `x86_64` 内核，零 `glibc` 依赖）
+- RPM 包：`hwbox-0.7.0-1.x86_64.rpm`（CentOS 7.9、Rocky Linux 8/9/10、RHEL 7–10、AlmaLinux）
+- DEB 包：`hwbox_0.7.0-1_amd64.deb`（Debian 12+、Ubuntu 22.04 / 24.04 / 26.04）
+- 静态二进制压缩包：`hwbox-0.7.0-x86_64-unknown-linux-musl.tar.gz`（任意 Linux `x86_64` 内核，零 `glibc` 依赖）
 
 安装前建议先校验 SHA-256：
 
@@ -164,25 +165,25 @@ sha256sum -c SHA256SUMS --ignore-missing
 
 ```bash
 # Rocky Linux 8/9/10 或 RHEL 8+
-sudo dnf install ./hwbox-0.6.0-1.x86_64.rpm
+sudo dnf install ./hwbox-0.7.0-1.x86_64.rpm
 
 # CentOS 7.9
-sudo yum localinstall ./hwbox-0.6.0-1.x86_64.rpm
+sudo yum localinstall ./hwbox-0.7.0-1.x86_64.rpm
 ```
 
 ### 方式 B：DEB 安装（Debian 12 / Ubuntu 22.04–26.04）
 
 ```bash
-sudo apt install ./hwbox_0.6.0-1_amd64.deb
+sudo apt install ./hwbox_0.7.0-1_amd64.deb
 # 或直接使用 dpkg（零外部运行时依赖）：
-sudo dpkg -i ./hwbox_0.6.0-1_amd64.deb
+sudo dpkg -i ./hwbox_0.7.0-1_amd64.deb
 ```
 
 ### 方式 C：静态 musl 压缩包（`install.sh` / `uninstall.sh`）
 
 ```bash
-tar -xzf hwbox-0.6.0-x86_64-unknown-linux-musl.tar.gz
-cd hwbox-0.6.0-x86_64-unknown-linux-musl
+tar -xzf hwbox-0.7.0-x86_64-unknown-linux-musl.tar.gz
+cd hwbox-0.7.0-x86_64-unknown-linux-musl
 
 # 安装 /usr/bin/hwbox、/etc/hwbox 示例配置、状态目录、systemd 单元、
 # 按版本自适应的加固 drop-in 及 85-hwbox.preset 预设。
@@ -286,6 +287,7 @@ sudo hwbox analyze --ring /var/lib/hwbox/blackbox.ring --list-boots
 
 # 自动化单行 JSON 接口（hwbox-api-v1）
 sudo hwbox api status --api 1
+sudo hwbox api diagnostics --api 1 --history --since-boots 5 --since-days 30
 ```
 
 ---
@@ -297,13 +299,16 @@ sudo hwbox api status --api 1
 ### 5.1 `hwbox check` — 一键只读健康总览（`v0.6.0+`）
 
 ```bash
-sudo hwbox check [-n|--frames <0..20>] [--test-providers] [-v|--verbose] [--strict] [--json] [--config PATH] [--state-dir DIR]
+sudo hwbox check [-n|--frames <0..20>] [--history|--include-pre-install] [--since-boots <1..50>] [--since-days <1..365>] [--collector-timeout <DUR>] [--total-timeout <DUR>] [--test-providers] [-v|--verbose] [--strict] [--json] [--config PATH] [--state-dir DIR]
 ```
 
 | 选项 | 说明 |
 | :--- | :--- |
 | `-n`、`--frames <0..20>` | 显示当前最新启动周期内黑匣子尾部帧的数量（默认 `5`；`0` 隐藏明细表；`> 20` 报错拒绝）。 |
-| `--test-providers` | 按需主动实测已启用的 `providers.d/*.toml` 外部探针（默认 `false`：**严格零子进程**）。 |
+| `--history`、`--include-pre-install` | *（v0.7.0+）* 按需开启装前历史故障取证（跨启动 `journald`、轮转 `.gz` 日志、纯 Rust `rasdaemon` SQLite+WAL、`mcelog`、`pstore`、`kdump` 首尾、BERT、BMC SEL、SMART、NVIDIA GPU、开关机历史），填充 `boot_history` 与 `fault_timeline`。未传 `--history` 时仍零子进程附带 `host_resources` 与 17 项 `collectors` 能力映射。 |
+| `--since-boots <1..50>`、`--since-days <1..365>` | *（v0.7.0+）* `--history` 历史回溯范围（默认最近 `5` 次启动、`30` 天）。 |
+| `--collector-timeout <DUR>`、`--total-timeout <DUR>` | *（v0.7.0+）* 单采集器（`500ms..=60s`，默认 `5` 秒）与总时长（`1s..=300s`，默认 `20` 秒）超时预算（纯整数按秒解析，亦支持 `Ns`/`Nms` 后缀）。 |
+| `--test-providers` | 按需主动实测已启用的 `providers.d/*.toml` 外部探针（默认 `false`：未传 `--history` 时**严格零子进程**）。 |
 | `-v`、`--verbose` | 展开显示所有 `[OK]` 与 `[INFO]` 项（默认仅显示计数汇总以及 `[WARN]`/`[FAIL]` 项与修复提示）。 |
 | `--strict` | 自动化健康门禁：仍完整输出文本或 JSON 报告，当 `strict_ok == true` 时返回退出码 **`0`**，任一严格条件不满足时返回退出码 **`2`**。 |
 | `--json` | 向 `stdout` 输出单行紧凑 `CheckReportV1` JSON（[schemas/check-report-v1.schema.json](schemas/check-report-v1.schema.json)），完成时 **`stderr` 严格为 0 字节**。 |
@@ -320,7 +325,7 @@ sudo hwbox check [-n|--frames <0..20>] [--test-providers] [-v|--verbose] [--stri
   - **`0`**：健康通过（`strict_ok == true`、`strict_reasons == []`），或未指定 `--strict` 且正常执行完毕。
   - **`2`**：`--strict` 门禁未通过（`strict_ok == false`）。触发条件包括：存在 `doctor_fail_count > 0`、`systemd_units` 为 `warn`/`fail`（`systemd_units_not_enabled`）、`blackbox.ring` 缺失/为空/无有效挂钟时间戳，或最新帧过期（`last_frame_age_s > 30`）。
   - **`1`**：CLI 参数非法（如 `--frames 21`）或不可恢复的运行错误。
-- **零写入 / 零子进程 / 零 PSK 读取保证**：绝不向 `state_dir` 写入任何文件；未传 `--test-providers` 时**零子进程**；对 `remote_udp.psk_file` 严格仅做元数据检查（零 `open()`/`read()`）。
+- **零写入 / 零子进程 / 零 PSK 读取保证**：绝不向 `state_dir` 写入任何文件；未传 `--history` 与 `--test-providers` 时**零子进程**；对 `remote_udp.psk_file` 严格仅做元数据检查（零 `open()`/`read()`）。
 
 ---
 
@@ -342,6 +347,7 @@ sudo hwbox grab [-o PATH] [--last <0..10>] [--no-full-ring] [--no-collect] [--re
 | `--json` | 向 `stdout` 输出单行紧凑 `GrabResultV1` JSON（含 `ok`、`output_path`、`archive_root`、`size_bytes`、`sha256`、`incident_count`、`latest_verdict`、`active_provider`、`warnings` 等），成功时 stderr 为 0 字节。 |
 | `--config <PATH>` | 指定配置文件路径（覆盖 `/etc/hwbox/hwbox.toml`）。 |
 | `--state-dir <DIR>` | 指定状态目录（覆盖 `/var/lib/hwbox`）。 |
+| `--history`、`--include-pre-install`、`--since-boots`、`--since-days`、`--collector-timeout`、`--total-timeout` | *（v0.7.0+）* 可选的装前历史故障取证与超时预算选项，同步写入 `live/live_report.json`（详见 [docs/INTEGRATION-CONTRACT-0.7.0.md](docs/INTEGRATION-CONTRACT-0.7.0.md)）。 |
 
 #### `[bundle]` 默认配置项（`/etc/hwbox/hwbox.toml`）
 
@@ -400,6 +406,7 @@ sudo hwbox triage [OPTIONS]
 | `--bundle [PATH]` | 在同一次执行中顺带生成默认脱敏的支持诊断包（可选指定输出 `.tar.gz` 路径）。 |
 | `--config <PATH>` | 指定配置文件路径（覆盖 `/etc/hwbox/hwbox.toml`）。 |
 | `--state-dir <DIR>` | 指定状态目录（覆盖 `/var/lib/hwbox`）。 |
+| `--history`、`--include-pre-install`、`--since-boots`、`--since-days`、`--collector-timeout`、`--total-timeout` | *（v0.7.0+）* 可选的装前历史故障取证与超时预算选项，透传至 `triage`/自动采集流程（详见 [docs/INTEGRATION-CONTRACT-0.7.0.md](docs/INTEGRATION-CONTRACT-0.7.0.md)）。 |
 
 **运行行为与 6 大输出模块**：
 - 当本机当前启动尚未采集过事件（且未指定 `--incident` 或 `--refresh`）时，`triage` 自动执行一次幂等 `collect`；同一开机周期内的后续调用均为**零写入纯只读**。
@@ -515,6 +522,7 @@ sudo hwbox collect [--config PATH] [--force] [--no-raw-snapshots] [--state-dir D
 | `--no-raw-snapshots` | 跳过保存 `incidents/<id>/raw/` 下的 6 份有界原始快照（仍正常写入 `report.json`）。 |
 | `--config <PATH>` | 指定配置文件路径（覆盖 `/etc/hwbox/hwbox.toml`）。 |
 | `--state-dir <DIR>` | 指定状态目录（覆盖 `/var/lib/hwbox`）。 |
+| `--history`、`--include-pre-install`、`--since-boots`、`--since-days`、`--collector-timeout`、`--total-timeout` | *（v0.7.0+）* 可选的装前历史故障取证与超时预算选项，同步写入 `report.json`（详见 [docs/INTEGRATION-CONTRACT-0.7.0.md](docs/INTEGRATION-CONTRACT-0.7.0.md)）。 |
 
 **采集范围**：
 - 宿主机信息（主机名、内核版本、架构、Kernel Lockdown 模式、Secure Boot 状态）、SMBIOS DMI、ACPI BERT 与 `data/BERT`（UEFI 2.10 深度 CPER 解码）、`pstore`（`erst-*`、`dmesg-*`、`console-*`、`*.enc.z`）、`kdump`（`/var/crash`）、`wtmp`、`journald -b -1` 与 `-b 0 -k`、`watchdog/bootstatus`、EDAC、PCIe AER、NVMe SMART 与 Error Log + 块设备 `ioerr_cnt`、BMC IPMI Device ID / Chassis Status / Restart Cause / SEL（内置 7 大服务器厂商 OEM PEN 字典与双时钟两态对齐）、芯片组复位状态（AMD FCH / Intel PCH）、上一次启动黑匣子尾部帧，以及 drop-in `baseline_command` 基线快照。
@@ -569,24 +577,31 @@ sudo hwbox events --subsystem memory_edac --severity error --limit 20
 ### 5.9 `hwbox api` — 稳定单行 JSON 自动化接口
 
 ```bash
-sudo hwbox api <version|status|latest|list|report> --api <V> [OPTIONS]
+sudo hwbox api <version|status|diagnostics|latest|list|report> --api <V> [OPTIONS]
 ```
 
-专为监控 Agent、编排脚本与集群巡检平台设计（完整契约见 [docs/API.md](docs/API.md) 与 [schemas/hwbox-api-v1.schema.json](schemas/hwbox-api-v1.schema.json)）：
+专为监控 Agent、编排脚本与集群巡检平台设计（完整契约见 [docs/API.md](docs/API.md)、[docs/INTEGRATION-CONTRACT-0.7.0.md](docs/INTEGRATION-CONTRACT-0.7.0.md)、[schemas/hwbox-api-v1.schema.json](schemas/hwbox-api-v1.schema.json) 与 [schemas/diagnostics-v1.schema.json](schemas/diagnostics-v1.schema.json)）：
 - **全路径零 stderr**：包括非法参数、错误标志、未知事件 ID 或不支持的 API 版本在内，绝不向标准错误输出任何字节。
-- **单行 JSON 信封**：标准输出恒为单行 JSON，包含 `"ok"`、`"api_version"`、`"request_id"`、`"data"` / `"error"`。
+- **单行 JSON 信封**：标准输出恒为单行 JSON，包含 `"ok"`、`"api"`、`"action"`、`"request_id"`、`"data"` / `"error"`。
 
 | Action | 必需/可选参数 | 返回内容 |
 | :--- | :--- | :--- |
 | `version` | `--api <V>`（接受任意正整数） | 支持的 API 版本列表（`{"api_versions":[1]}`）。 |
 | `status` | `--api 1` | `state_dir`、`incident_count`、`latest_incident_id`、`ring_exists`、`ring_valid_frames`、`last_seq`、`last_frame_age_s`、`active_provider_kind`、`provider_state`（`v0.4.1+`：解析数据源时自动跳过末尾标记帧），以及可选 `latest_attribution`（`v0.4.0+`，无值时省略）。 |
+| `diagnostics` *（v0.7.0+）* | `--api 1 [--history\|--include-pre-install] [--since-boots <1..50>] [--since-days <1..365>] [--collector-timeout <DUR>] [--total-timeout <DUR>]` | 只读 `DiagnosticsSummaryV1`（`diagnostics-v1`）：精确 `host_resources`（`/proc/meminfo` + `statvfs`）、17 项采集器 6 态健康映射、`boot_history` 与去重 6 类 / 4 域 `fault_timeline`。即便个别采集器降级（`partial_degraded: true`），仍恒定返回退出码 **`0`**（`ok: true`）。 |
 | `latest` | `--api 1` | 最新一条事件的摘要与根因裁决。 |
 | `list` | `--api 1 [--limit N]` | 按时间倒序（最新在前）的事件 ID 列表。 |
 | `report` | `--api 1 --incident <ID\|latest>` | 完整的已落盘 `IncidentReport` JSON。 |
 
-通用可选参数：`--request-id <ID>`、`--state-dir <DIR>`、`--config <PATH>`。
+通用可选参数：`--request-id <ID>`、`--state-dir <DIR>`、`--config <PATH>`（`--history`/`--since-boots`/`--since-days`/`--collector-timeout`/`--total-timeout` 同样适用于 `check`、`collect`、`triage` 与 `grab`）。
 
 ```bash
+# 推荐的快速零子进程基线探测（退出码 0）
+sudo hwbox api diagnostics --api 1 --collector-timeout 5 --total-timeout 15
+
+# 全量装前历史故障取证（局部降级仍保证退出码 0）
+sudo hwbox api diagnostics --api 1 --history --since-boots 5 --since-days 30 --collector-timeout 5 --total-timeout 20
+
 sudo hwbox api status --api 1 --request-id req-001
 sudo hwbox api latest --api 1
 sudo hwbox api list --api 1 --limit 10
@@ -863,11 +878,11 @@ sudo hwbox analyze --ring /var/lib/hwbox/receiver/node-01/blackbox.ring --tail-s
 - 在满载 CPU 或繁忙 BMC 压力下，探针执行耗时可能翻倍。请将 `/etc/hwbox/providers.d/<name>.toml` 中的 `timeout_ms` 调高至不低于 `doctor` 给出的 `recommended_timeout_ms`（默认 `4000 ms`，较慢的 IPMI 探针通常建议设 `6000`–`8000 ms`）。
 - 若探针常态耗时持续 `> 1400 ms`，可精简探针采集参数，或改用通道 B（`/run/hwbox/ingest.sock`）由常驻守护进程异步推送。
 
-### `pcie_aer` 检查显示 `APEI/HEST firmware-first`（状态 `info`）
+### `pcie_aer` 与 `edac_sysfs` 显示 `APEI/HEST firmware-first`
 
-**现象**：`hwbox doctor` 将 `pcie_aer` 报告为 `info` 而非 `ok`，并提及 APEI/HEST Firmware-First。
+**现象**：`hwbox doctor` 将 `pcie_aer` 报告为 `info` 并提及 APEI/HEST Firmware-First，或 `hwbox api diagnostics` 将 `edac_sysfs` / `pcie_aer_sysfs` 报告为 `disabled`（`HardwareHealthSummary.ecc = firmware_first`）。
 
-**原因与处理**：这是企业级服务器上的**完全正常现象**。当 BIOS/UEFI 以 ACPI HEST Firmware-First 模式接管 PCIe AER（未设置 `pcie_ports=native`）时，内核不会填充 sysfs `aer_dev_*` 计数器，而是由固件将 PCIe 致命/非致命错误写入 ACPI BERT/GHES CPER 表与 BMC SEL——这两类数据源均已被 `hwbox` 深度解码。除非你明确希望切换为 OS 原生 AER 接管（参见 [docs/BIOS-GUIDE.md](docs/BIOS-GUIDE.md)），否则无需任何修改。
+**原因与处理**：这是企业级服务器上的**完全正常现象**。当 BIOS/UEFI 以 ACPI HEST Firmware-First 模式接管 PCIe AER 与内存 ECC 上报时，内核不会填充 sysfs `aer_dev_*` 或 `edac/mc*` 计数器，而是由固件将硬件错误写入 ACPI BERT/GHES CPER 表、`rasdaemon` 与 BMC SEL——这些数据源均已被 `hwbox` 原生解码（`disabled` 绝不会把健康节点标记为 `partial_degraded`）。除非你明确希望切换为 OS 原生接管（参见 [docs/BIOS-GUIDE.md](docs/BIOS-GUIDE.md)），否则无需任何修改。
 
 ### 报告或 `triage` 中出现 `bmc_sel_dual_clock_detected`
 
@@ -920,11 +935,12 @@ python3 tests/validate_schemas.py
 
 ### 技术文档与 Schema 参考
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 内部 Crate 架构、环形缓冲格式、关联规则与 P0–P4 分类器设计
-- [docs/BIOS-GUIDE.md](docs/BIOS-GUIDE.md) — 服务器 BIOS/UEFI RAS、WHEA/APEI BERT、pstore、watchdog 与 BMC SEL 推荐配置指南
+- [docs/INTEGRATION-CONTRACT-0.7.0.md](docs/INTEGRATION-CONTRACT-0.7.0.md) — `hwbox v0.7.0` 下游节点集成契约（`api diagnostics`、`--history`、超时与降级语义、17 采集器完整示例与 EL7 说明）
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 内部 Crate 架构、环形缓冲格式、纯 Rust SQLite 3 + WAL 解析器、关联规则与 P0–P4 分类器设计
+- [docs/BIOS-GUIDE.md](docs/BIOS-GUIDE.md) — 服务器 BIOS/UEFI RAS、WHEA/APEI BERT、pstore、watchdog、BMC SEL 与可选 `--history` 宿主机就绪配置指南
 - [docs/API.md](docs/API.md) — 自动化 CLI API v1 协议规范与错误码定义
 - [docs/PROVIDER-PROTOCOL.md](docs/PROVIDER-PROTOCOL.md) — 通道 A（`exec-json`）与通道 B（`hwbox-ingest-v1` Unix 数据报）协议参考
-- [schemas/report-v1.schema.json](schemas/report-v1.schema.json)、[schemas/event-v1.schema.json](schemas/event-v1.schema.json)、[schemas/hwbox-api-v1.schema.json](schemas/hwbox-api-v1.schema.json)、[schemas/grab-manifest-v1.schema.json](schemas/grab-manifest-v1.schema.json)、[schemas/check-report-v1.schema.json](schemas/check-report-v1.schema.json) — Draft-07 JSON Schema 定义
+- [schemas/diagnostics-v1.schema.json](schemas/diagnostics-v1.schema.json)、[schemas/report-v1.schema.json](schemas/report-v1.schema.json)、[schemas/event-v1.schema.json](schemas/event-v1.schema.json)、[schemas/hwbox-api-v1.schema.json](schemas/hwbox-api-v1.schema.json)、[schemas/grab-manifest-v1.schema.json](schemas/grab-manifest-v1.schema.json)、[schemas/check-report-v1.schema.json](schemas/check-report-v1.schema.json) — Draft-07 JSON Schema 定义
 - [schemas/ingest-v1.h](schemas/ingest-v1.h)、[schemas/udp-v1.h](schemas/udp-v1.h) — C ABI 线协议头文件
 - [CHANGELOG.md](CHANGELOG.md) — 完整版本变更日志
 

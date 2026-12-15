@@ -1,3 +1,25 @@
+hwbox (0.7.0-1) unstable; urgency=medium
+
+  * Release v0.7.0:
+    - Add pre-install historical fault forensics (`--history` /
+      `--include-pre-install`, `--since-boots`, `--since-days`,
+      `--collector-timeout`, `--total-timeout`) and
+      `hwbox api diagnostics --api 1` (`diagnostics-v1`) with strictly read-only
+      guarantees and non-failing exit code 0 partial degradation.
+    - Add accurate host resource probing (`/proc/meminfo` with pre-3.14
+      fallback, EL7-safe `libc::statvfs` for `/` and `state_dir`, kernel taint
+      bitmask decoding), 17-collector 6-state capability/health map, pure-Rust
+      read-only SQLite 3 + WAL `rasdaemon` reader (zero `libsqlite3`),
+      gzip-bomb-safe rotated `.gz` log scanner, `/var/lib/systemd/pstore` &
+      `kdump` head+tail readers, read-only `ipmitool`/`smartctl`/`nvme`/
+      `nvidia-smi` probes, and unified 6-category / 4-scope `fault_timeline`
+      deduplication.
+    - Align APEI/HEST Firmware-First EDAC health reporting, publish and package
+      `docs/INTEGRATION-CONTRACT-0.7.0.md`, and extend 8-distro container smoke
+      tests with `hwbox api diagnostics --api 1`.
+
+ -- hwbox Maintainers <maintainers@example.invalid>  Tue, 15 Dec 2026 13:30:00 +0900
+
 hwbox (0.6.0-1) unstable; urgency=medium
 
   * Release v0.6.0:

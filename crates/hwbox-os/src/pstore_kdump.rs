@@ -2,19 +2,17 @@
 //! rasdaemon read-only probes.
 
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "linux", test))]
-use std::io::ErrorKind;
-use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::process::Command;
 #[cfg(any(target_os = "linux", test))]
-use std::process::{Command, ExitStatus, Stdio};
-#[cfg(any(target_os = "linux", test))]
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::fs_atomic::write_file_atomic;
-use crate::sysfs::RealSysfs;
+use crate::sysfs::{RealSysfs, ENV_SYSFS_ROOT};
 use crate::traits::{OsError, SysfsAccess};
 
 /// Hard wall-clock timeout (5 seconds) for `journalctl -b -1` execution.
@@ -494,32 +492,9 @@ fn is_host_shutting_down_with_override(
     false
 }
 
-#[cfg(any(target_os = "linux", test))]
-struct BoundedCommandOutput {
-    status: ExitStatus,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn read_bounded_stream<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        match reader.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                let remaining = max_bytes.saturating_sub(out.len());
-                if remaining > 0 {
-                    let take = n.min(remaining);
-                    out.extend_from_slice(&chunk[..take]);
-                }
-            }
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-    out
+#[cfg(test)]
+fn read_bounded_stream<R: Read>(reader: R, max_bytes: usize) -> Vec<u8> {
+    crate::cmd_exec::read_bounded_stream(reader, max_bytes).0
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -529,62 +504,8 @@ fn run_command_bounded(
     timeout: Duration,
     max_stdout: usize,
     max_stderr: usize,
-) -> Result<BoundedCommandOutput, OsError> {
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| match e.kind() {
-            ErrorKind::NotFound => OsError::NotFound(op_name.to_string()),
-            ErrorKind::PermissionDenied => OsError::PermissionDenied(op_name.to_string()),
-            _ => OsError::Io(format!("{op_name} execution failed: {e}")),
-        })?;
-
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-
-    let stdout_handle = std::thread::spawn(move || {
-        stdout_pipe
-            .map(|pipe| read_bounded_stream(pipe, max_stdout))
-            .unwrap_or_default()
-    });
-    let stderr_handle = std::thread::spawn(move || {
-        stderr_pipe
-            .map(|pipe| read_bounded_stream(pipe, max_stderr))
-            .unwrap_or_default()
-    });
-
-    let start = Instant::now();
-    let poll_interval = Duration::from_millis(25);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(OsError::Timeout(op_name));
-                }
-                let remaining = timeout.saturating_sub(start.elapsed());
-                std::thread::sleep(poll_interval.min(remaining));
-            }
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(OsError::Io(format!("{op_name} wait failed: {err}")));
-            }
-        }
-    };
-
-    let stdout = stdout_handle.join().unwrap_or_default();
-    let stderr = stderr_handle.join().unwrap_or_default();
-
-    Ok(BoundedCommandOutput {
-        status,
-        stdout,
-        stderr,
-    })
+) -> Result<crate::cmd_exec::CommandOutput, OsError> {
+    crate::cmd_exec::run_prepared_command_bounded(cmd, op_name, timeout, max_stdout, max_stderr)
 }
 
 #[cfg(target_os = "linux")]
@@ -617,7 +538,7 @@ fn run_journalctl_bounded(
         MAX_JOURNALCTL_STDERR_BYTES,
     )?;
 
-    if output.status.success() {
+    if output.success() {
         let text = String::from_utf8_lossy(&output.stdout);
         return Ok(truncate_utf8_bytes(&text, max_bytes));
     }
@@ -633,8 +554,8 @@ fn run_journalctl_bounded(
     }
 
     Err(OsError::Io(format!(
-        "journalctl exited with {}: {stderr}",
-        output.status
+        "journalctl exited with {:?}: {stderr}",
+        output.exit_code
     )))
 }
 
@@ -1027,6 +948,575 @@ pub fn probe_host_power_freq_baseline(sysfs: &dyn SysfsAccess) -> HostPowerFreqB
     }
 }
 
+/// Maximum recursion depth below `/var/lib/systemd/pstore`.
+pub const MAX_SYSTEMD_PSTORE_DEPTH: usize = 3;
+
+/// Maximum number of archived pstore files salvaged from `/var/lib/systemd/pstore`.
+pub const MAX_SYSTEMD_PSTORE_FILES: usize = 64;
+
+/// Maximum per-file byte budget (1 MiB) for `/var/lib/systemd/pstore` salvage.
+pub const MAX_SYSTEMD_PSTORE_FILE_BYTES: usize = 1024 * 1024;
+
+/// Maximum total byte budget (8 MiB) across all `/var/lib/systemd/pstore` artifacts.
+pub const MAX_SYSTEMD_PSTORE_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum byte size (32 MiB) accepted when reading an optional read-only rasdaemon `-wal` sidecar.
+pub const MAX_RASDAEMON_WAL_BYTES: u64 = 32 * 1024 * 1024;
+
+/// A read-only pstore artifact salvaged from `/var/lib/systemd/pstore` across reboots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PstoreArtifact {
+    pub rel_path: String,
+    pub filename: String,
+    pub sha256: String,
+    pub bytes: Vec<u8>,
+}
+
+fn is_salvageable_systemd_pstore_name(name: &str) -> bool {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return false;
+    }
+    name.starts_with("erst-")
+        || name.starts_with("dmesg-")
+        || name.starts_with("console-")
+        || name.starts_with("mce-")
+        || name == "dmesg.txt"
+        || name == "console.txt"
+}
+
+fn walk_systemd_pstore(
+    sysfs: &dyn SysfsAccess,
+    rel_dir: &str,
+    rel_prefix: &str,
+    depth: usize,
+    seen_hashes: &mut HashSet<String>,
+    total_bytes: &mut usize,
+    out: &mut Vec<PstoreArtifact>,
+) {
+    if depth > MAX_SYSTEMD_PSTORE_DEPTH
+        || out.len() >= MAX_SYSTEMD_PSTORE_FILES
+        || *total_bytes >= MAX_SYSTEMD_PSTORE_TOTAL_BYTES
+    {
+        return;
+    }
+
+    let Ok(entries) = sysfs.list_dir(rel_dir) else {
+        return;
+    };
+
+    for entry in entries {
+        if out.len() >= MAX_SYSTEMD_PSTORE_FILES || *total_bytes >= MAX_SYSTEMD_PSTORE_TOTAL_BYTES {
+            break;
+        }
+        if !is_safe_kdump_entry_name(&entry) {
+            continue;
+        }
+
+        let child_sysfs_path = format!("{rel_dir}/{entry}");
+        // Strictly skip symlinks (both directory and file symlinks).
+        if sysfs.read_link(&child_sysfs_path).is_ok() {
+            continue;
+        }
+
+        let child_rel = if rel_prefix.is_empty() {
+            entry.clone()
+        } else {
+            format!("{rel_prefix}/{entry}")
+        };
+
+        // If child is a subdirectory, recurse only while depth < MAX_SYSTEMD_PSTORE_DEPTH.
+        if sysfs.list_dir(&child_sysfs_path).is_ok() {
+            if depth < MAX_SYSTEMD_PSTORE_DEPTH {
+                walk_systemd_pstore(
+                    sysfs,
+                    &child_sysfs_path,
+                    &child_rel,
+                    depth + 1,
+                    seen_hashes,
+                    total_bytes,
+                    out,
+                );
+            }
+            continue;
+        }
+
+        if !is_salvageable_systemd_pstore_name(&entry) {
+            continue;
+        }
+
+        let remaining_total = MAX_SYSTEMD_PSTORE_TOTAL_BYTES.saturating_sub(*total_bytes);
+        if remaining_total == 0 {
+            break;
+        }
+        let per_file_cap = MAX_SYSTEMD_PSTORE_FILE_BYTES.min(remaining_total);
+
+        let Ok(bytes) = sysfs.read_bytes_bounded(&child_sysfs_path, per_file_cap) else {
+            continue;
+        };
+        if bytes.is_empty() {
+            continue;
+        }
+
+        let sha256 = hwbox_proto::hash::sha256_hex(&bytes);
+        if seen_hashes.insert(sha256.clone()) {
+            *total_bytes = total_bytes.saturating_add(bytes.len());
+            out.push(PstoreArtifact {
+                rel_path: child_rel,
+                filename: entry,
+                sha256,
+                bytes,
+            });
+        }
+    }
+}
+
+/// Recursively salvage archived pstore files under `/var/lib/systemd/pstore` strictly read-only.
+///
+/// Enforces bounded recursion depth (`<= 3`), bounded file count (`<= 64`), bounded bytes,
+/// SHA-256 deduplication, and symlink rejection.
+pub fn salvage_systemd_pstore(sysfs: &dyn SysfsAccess) -> Vec<PstoreArtifact> {
+    const ROOT_REL: &str = "var/lib/systemd/pstore";
+    if sysfs.read_link(ROOT_REL).is_ok() {
+        return Vec::new();
+    }
+    let mut seen_hashes = HashSet::new();
+    let mut total_bytes = 0usize;
+    let mut out = Vec::new();
+    walk_systemd_pstore(
+        sysfs,
+        ROOT_REL,
+        "",
+        0,
+        &mut seen_hashes,
+        &mut total_bytes,
+        &mut out,
+    );
+    out
+}
+
+/// Bounded head+tail excerpt of a kdump `vmcore-dmesg.txt` (or `dmesg.txt`) text file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KdumpVmcoreExcerpt {
+    pub crash_dir: String,
+    pub mtime_utc: Option<String>,
+    pub head: String,
+    pub tail: String,
+    pub total_bytes: u64,
+    pub truncated: bool,
+}
+
+fn resolve_under_root(sysfs_root: Option<&Path>, rel: &str) -> Option<PathBuf> {
+    if let Some(root) = sysfs_root {
+        return Some(root.join(rel));
+    }
+    if let Some(env_root) = std::env::var_os(ENV_SYSFS_ROOT).filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(env_root).join(rel));
+    }
+    #[cfg(unix)]
+    {
+        Some(PathBuf::from("/").join(rel))
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+fn open_regular_readonly(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(false).create(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    opts.open(path)
+}
+
+/// Scan `/var/crash/*/vmcore-dmesg.txt` (and fallback `/var/crash/*/dmesg.txt`), reading ONLY the
+/// first `head_bytes` and last `tail_bytes` via `Seek` so multi-hundred-MiB dmesg dumps stay fast
+/// and bounded.
+///
+/// Strictly read-only; NEVER opens, stats, or reads binary `vmcore` dump files, and rejects
+/// symlinks.
+pub fn read_kdump_vmcore_dmesg_head_tail(
+    sysfs_root: Option<&Path>,
+    max_dirs: usize,
+    head_bytes: usize,
+    tail_bytes: usize,
+) -> Result<Vec<KdumpVmcoreExcerpt>, OsError> {
+    if max_dirs == 0 {
+        return Ok(Vec::new());
+    }
+
+    let Some(crash_root) = resolve_under_root(sysfs_root, "var/crash") else {
+        return Err(OsError::NotFound("/var/crash".to_string()));
+    };
+
+    let root_meta = fs::symlink_metadata(&crash_root).map_err(|e| match e.kind() {
+        ErrorKind::NotFound => OsError::NotFound("/var/crash".to_string()),
+        ErrorKind::PermissionDenied => OsError::PermissionDenied("/var/crash".to_string()),
+        _ => OsError::Io(format!("/var/crash metadata failed: {e}")),
+    })?;
+    if root_meta.file_type().is_symlink() {
+        return Err(OsError::SecurityViolation(
+            "refused to follow symlink /var/crash".to_string(),
+        ));
+    }
+    if !root_meta.file_type().is_dir() {
+        return Err(OsError::NotFound("/var/crash".to_string()));
+    }
+
+    let read_dir = fs::read_dir(&crash_root).map_err(|e| match e.kind() {
+        ErrorKind::NotFound => OsError::NotFound("/var/crash".to_string()),
+        ErrorKind::PermissionDenied => OsError::PermissionDenied("/var/crash".to_string()),
+        _ => OsError::Io(format!("/var/crash read_dir failed: {e}")),
+    })?;
+
+    struct CrashCandidate {
+        dir_name: String,
+        dmesg_path: PathBuf,
+        mtime: SystemTime,
+    }
+
+    let mut candidates = Vec::new();
+
+    for entry_res in read_dir {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let dir_name = entry.file_name().to_string_lossy().into_owned();
+        if !is_safe_kdump_entry_name(&dir_name) {
+            continue;
+        }
+        let dir_path = crash_root.join(&dir_name);
+        let Ok(dir_meta) = fs::symlink_metadata(&dir_path) else {
+            continue;
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+            continue;
+        }
+
+        // Only inspect text dmesg filenames; never touch binary `vmcore`.
+        let mut selected: Option<(PathBuf, SystemTime)> = None;
+        for fname in ["vmcore-dmesg.txt", "dmesg.txt"] {
+            let candidate_path = dir_path.join(fname);
+            if let Ok(meta) = fs::symlink_metadata(&candidate_path) {
+                if !meta.file_type().is_symlink() && meta.file_type().is_file() {
+                    let mtime = meta
+                        .modified()
+                        .ok()
+                        .or_else(|| dir_meta.modified().ok())
+                        .unwrap_or(UNIX_EPOCH);
+                    selected = Some((candidate_path, mtime));
+                    break;
+                }
+            }
+        }
+
+        if let Some((dmesg_path, mtime)) = selected {
+            candidates.push(CrashCandidate {
+                dir_name,
+                dmesg_path,
+                mtime,
+            });
+        }
+    }
+
+    // Prioritize newest crash directories first, deterministic tie-breaker by name.
+    candidates.sort_by(|a, b| {
+        b.mtime
+            .cmp(&a.mtime)
+            .then_with(|| a.dir_name.cmp(&b.dir_name))
+    });
+    candidates.truncate(max_dirs);
+
+    let mut results = Vec::new();
+    let mut eacces_count = 0usize;
+    let total_candidates = candidates.len();
+
+    for cand in candidates {
+        let mut file = match open_regular_readonly(&cand.dmesg_path) {
+            Ok(f) => f,
+            Err(err) => {
+                if err.kind() == ErrorKind::PermissionDenied {
+                    eacces_count += 1;
+                }
+                continue;
+            }
+        };
+
+        let Ok(opened_meta) = file.metadata() else {
+            continue;
+        };
+        if !opened_meta.file_type().is_file() {
+            continue;
+        }
+
+        let total_bytes = opened_meta.len();
+        let mtime_utc = opened_meta
+            .modified()
+            .ok()
+            .or(Some(cand.mtime))
+            .and_then(system_time_to_epoch_s)
+            .map(hwbox_proto::report::format_utc_iso8601);
+
+        let head_u64 = head_bytes as u64;
+        let tail_u64 = tail_bytes as u64;
+        let combined_u64 = head_u64.saturating_add(tail_u64);
+
+        let (head, tail, truncated) = if total_bytes == 0 {
+            (String::new(), String::new(), false)
+        } else if total_bytes <= head_u64 {
+            let mut buf = Vec::with_capacity((total_bytes as usize).min(64 * 1024));
+            if file.take(head_u64).read_to_end(&mut buf).is_err() {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&buf);
+            (truncate_utf8_bytes(&text, head_bytes), String::new(), false)
+        } else if total_bytes <= combined_u64 {
+            let mut head_buf = Vec::with_capacity(head_bytes.min(64 * 1024));
+            if (&file).take(head_u64).read_to_end(&mut head_buf).is_err() {
+                continue;
+            }
+            let rem = (total_bytes - head_u64) as usize;
+            let mut tail_buf = Vec::with_capacity(rem.min(64 * 1024));
+            if (&file).take(rem as u64).read_to_end(&mut tail_buf).is_err() {
+                continue;
+            }
+            let head_str = truncate_utf8_bytes(&String::from_utf8_lossy(&head_buf), head_bytes);
+            let tail_str = keep_tail_utf8_bytes(&tail_buf, tail_bytes, false);
+            (head_str, tail_str, false)
+        } else {
+            let mut head_buf = Vec::with_capacity(head_bytes.min(64 * 1024));
+            if head_bytes > 0 && (&file).take(head_u64).read_to_end(&mut head_buf).is_err() {
+                continue;
+            }
+            let head_str = truncate_utf8_bytes(&String::from_utf8_lossy(&head_buf), head_bytes);
+
+            let tail_str = if tail_bytes > 0 {
+                let seek_back = i64::try_from(tail_bytes).unwrap_or(i64::MAX);
+                if file.seek(SeekFrom::End(-seek_back)).is_err() {
+                    continue;
+                }
+                let mut tail_buf = Vec::with_capacity(tail_bytes.min(64 * 1024));
+                if file.take(tail_u64).read_to_end(&mut tail_buf).is_err() {
+                    continue;
+                }
+                keep_tail_utf8_bytes(&tail_buf, tail_bytes, true)
+            } else {
+                String::new()
+            };
+
+            (head_str, tail_str, true)
+        };
+
+        results.push(KdumpVmcoreExcerpt {
+            crash_dir: cand.dir_name,
+            mtime_utc,
+            head,
+            tail,
+            total_bytes,
+            truncated,
+        });
+    }
+
+    if results.is_empty() && total_candidates > 0 && eacces_count == total_candidates {
+        return Err(OsError::PermissionDenied(
+            "permission denied reading /var/crash/*/vmcore-dmesg.txt".to_string(),
+        ));
+    }
+
+    Ok(results)
+}
+
+/// Strictly read-only file handle over `/var/lib/rasdaemon/ras-mc_event.db` and its optional
+/// `-wal` sidecar.
+///
+/// Opens the database with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC` (Unix), never opens read-write,
+/// and never creates `-wal` or `-shm` sidecars in `/var/lib/rasdaemon`.
+#[derive(Debug)]
+pub struct RasdaemonDbReader {
+    file: File,
+    db_len: u64,
+    wal: Option<Vec<u8>>,
+}
+
+impl RasdaemonDbReader {
+    /// Open `/var/lib/rasdaemon/ras-mc_event.db` (or `<sysfs_root>/var/lib/rasdaemon/ras-mc_event.db`)
+    /// strictly read-only, enforcing `max_db_bytes` and symlink rejection.
+    ///
+    /// Also reads `/var/lib/rasdaemon/ras-mc_event.db-wal` into memory if it already exists as a
+    /// regular non-symlink file `<= 32 MiB`.
+    pub fn open(sysfs_root: Option<&Path>, max_db_bytes: u64) -> Result<Self, OsError> {
+        const DB_REL: &str = "var/lib/rasdaemon/ras-mc_event.db";
+        let Some(db_path) = resolve_under_root(sysfs_root, DB_REL) else {
+            return Err(OsError::NotFound(format!("/{DB_REL}")));
+        };
+
+        if let Some(parent) = db_path.parent() {
+            if let Ok(parent_meta) = fs::symlink_metadata(parent) {
+                if parent_meta.file_type().is_symlink() {
+                    return Err(OsError::SecurityViolation(
+                        "refused to follow symlink /var/lib/rasdaemon".to_string(),
+                    ));
+                }
+            }
+        }
+
+        let meta = fs::symlink_metadata(&db_path).map_err(|e| match e.kind() {
+            ErrorKind::NotFound => OsError::NotFound(format!("/{DB_REL}")),
+            ErrorKind::PermissionDenied => OsError::PermissionDenied(format!("/{DB_REL}")),
+            _ => OsError::Io(format!("/{DB_REL} metadata failed: {e}")),
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(OsError::SecurityViolation(format!(
+                "refused to follow symlink /{DB_REL}"
+            )));
+        }
+        if !meta.file_type().is_file() {
+            return Err(OsError::SecurityViolation(format!(
+                "/{DB_REL} is not a regular file"
+            )));
+        }
+        if meta.len() > max_db_bytes {
+            return Err(OsError::LimitExceeded {
+                path: format!("/{DB_REL}"),
+                limit: usize::try_from(max_db_bytes).unwrap_or(usize::MAX),
+            });
+        }
+
+        let file = open_regular_readonly(&db_path).map_err(|e| {
+            #[cfg(unix)]
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                return OsError::SecurityViolation(format!(
+                    "refused to follow symlink (ELOOP) /{DB_REL}"
+                ));
+            }
+            match e.kind() {
+                ErrorKind::NotFound => OsError::NotFound(format!("/{DB_REL}")),
+                ErrorKind::PermissionDenied => OsError::PermissionDenied(format!("/{DB_REL}")),
+                _ => OsError::Io(format!("open /{DB_REL} failed: {e}")),
+            }
+        })?;
+
+        let opened_meta = file
+            .metadata()
+            .map_err(|e| OsError::Io(format!("fstat /{DB_REL} failed: {e}")))?;
+        if !opened_meta.file_type().is_file() {
+            return Err(OsError::SecurityViolation(format!(
+                "/{DB_REL} is not a regular file"
+            )));
+        }
+        let db_len = opened_meta.len();
+        if db_len > max_db_bytes {
+            return Err(OsError::LimitExceeded {
+                path: format!("/{DB_REL}"),
+                limit: usize::try_from(max_db_bytes).unwrap_or(usize::MAX),
+            });
+        }
+
+        let wal = db_path
+            .parent()
+            .map(|dir| dir.join("ras-mc_event.db-wal"))
+            .and_then(|wal_path| read_optional_wal_readonly(&wal_path));
+
+        Ok(Self { file, db_len, wal })
+    }
+
+    /// Byte length of the opened main SQLite database file.
+    pub fn db_len(&self) -> u64 {
+        self.db_len
+    }
+
+    /// Read exact bytes from the main database file at byte `offset` without mutating file state.
+    pub fn read_db_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), OsError> {
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| OsError::Io("rasdaemon DB read offset overflow".to_string()))?;
+        if end > self.db_len {
+            return Err(OsError::Io(format!(
+                "rasdaemon DB read out of bounds: offset={offset} len={} db_len={}",
+                buf.len(),
+                self.db_len
+            )));
+        }
+        if buf.is_empty() {
+            return Ok(());
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            self.file
+                .read_exact_at(buf, offset)
+                .map_err(|e| OsError::Io(format!("rasdaemon DB pread at {offset} failed: {e}")))
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileExt;
+            let mut done = 0usize;
+            while done < buf.len() {
+                let n = self
+                    .file
+                    .seek_read(&mut buf[done..], offset + done as u64)
+                    .map_err(|e| {
+                        OsError::Io(format!(
+                            "rasdaemon DB seek_read at {} failed: {e}",
+                            offset + done as u64
+                        ))
+                    })?;
+                if n == 0 {
+                    return Err(OsError::Io(format!(
+                        "unexpected EOF reading rasdaemon DB at {}",
+                        offset + done as u64
+                    )));
+                }
+                done += n;
+            }
+            Ok(())
+        }
+    }
+
+    /// Optional read-only snapshot of `ras-mc_event.db-wal` if present and `<= 32 MiB`.
+    pub fn wal_bytes(&self) -> Option<&[u8]> {
+        self.wal.as_deref()
+    }
+}
+
+fn read_optional_wal_readonly(wal_path: &Path) -> Option<Vec<u8>> {
+    let meta = fs::symlink_metadata(wal_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    if meta.len() == 0 || meta.len() > MAX_RASDAEMON_WAL_BYTES {
+        return None;
+    }
+    let file = open_regular_readonly(wal_path).ok()?;
+    let opened_meta = file.metadata().ok()?;
+    if !opened_meta.file_type().is_file()
+        || opened_meta.len() == 0
+        || opened_meta.len() > MAX_RASDAEMON_WAL_BYTES
+    {
+        return None;
+    }
+    let mut buf = Vec::with_capacity((opened_meta.len() as usize).min(256 * 1024));
+    file.take(MAX_RASDAEMON_WAL_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.is_empty() || (buf.len() as u64) > MAX_RASDAEMON_WAL_BYTES {
+        return None;
+    }
+    Some(buf)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1119,7 +1609,7 @@ mod tests {
             c
         };
 
-        let start = Instant::now();
+        let start = std::time::Instant::now();
         let res = run_command_bounded(
             &mut cmd,
             "journalctl",
@@ -1157,7 +1647,7 @@ mod tests {
             MAX_JOURNALCTL_STDERR_BYTES,
         )
         .unwrap();
-        assert!(out.status.success());
+        assert!(out.success());
         assert!(String::from_utf8_lossy(&out.stdout).contains("hwbox-ok"));
         assert!(out.stderr.is_empty());
     }
@@ -1756,5 +2246,264 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root2);
+    }
+
+    #[test]
+    fn salvage_systemd_pstore_recurses_deduplicates_bounds_depth_and_skips_symlinks() {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "hwbox-systemd-pstore-test-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let base = root.join("var/lib/systemd/pstore");
+        fs::create_dir_all(base.join("2026-12-10-010203")).unwrap();
+        fs::create_dir_all(base.join("2026-12-11-020304/nested")).unwrap();
+        // Depth 4 (> MAX_SYSTEMD_PSTORE_DEPTH = 3) must NOT be traversed
+        fs::create_dir_all(base.join("d1/d2/d3/d4")).unwrap();
+
+        fs::write(
+            base.join("2026-12-10-010203/dmesg-efi-1"),
+            b"Kernel panic - A\n",
+        )
+        .unwrap();
+        // Duplicate content in another subdir -> deduplicated by SHA-256
+        fs::write(
+            base.join("2026-12-11-020304/dmesg-efi-dup"),
+            b"Kernel panic - A\n",
+        )
+        .unwrap();
+        fs::write(
+            base.join("2026-12-11-020304/nested/erst-42"),
+            b"CPER-ERST-RECORD",
+        )
+        .unwrap();
+        fs::write(base.join("2026-12-10-010203/ignored-note.txt"), b"skip me").unwrap();
+        fs::write(base.join("d1/d2/d3/d4/dmesg-too-deep"), b"too deep\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            let outside = root.join("outside-pstore.log");
+            fs::write(&outside, b"symlinked panic\n").unwrap();
+            std::os::unix::fs::symlink(&outside, base.join("2026-12-10-010203/dmesg-symlink"))
+                .unwrap();
+
+            let outside_dir = root.join("outside-pstore-dir");
+            fs::create_dir_all(&outside_dir).unwrap();
+            fs::write(outside_dir.join("dmesg-escape"), b"escaped\n").unwrap();
+            std::os::unix::fs::symlink(&outside_dir, base.join("symlink-subdir")).unwrap();
+        }
+
+        let sysfs = RealSysfs::with_root(&root);
+        let artifacts = salvage_systemd_pstore(&sysfs);
+        assert_eq!(artifacts.len(), 2);
+        assert!(artifacts.iter().any(|a| a.filename == "dmesg-efi-1"));
+        assert!(artifacts.iter().any(|a| a.filename == "erst-42"));
+        assert!(!artifacts.iter().any(|a| a.filename == "dmesg-too-deep"));
+        assert!(!artifacts.iter().any(|a| a.filename == "dmesg-symlink"));
+        assert!(!artifacts.iter().any(|a| a.filename == "dmesg-escape"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn salvage_systemd_pstore_accepts_reassembled_dmesg_txt_and_console_txt() {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "hwbox-systemd-pstore-reassembled-test-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let rec_dir = root.join("var/lib/systemd/pstore/1234567890");
+        fs::create_dir_all(&rec_dir).unwrap();
+
+        fs::write(
+            rec_dir.join("dmesg.txt"),
+            b"Kernel panic - not syncing: Fatal machine check\n",
+        )
+        .unwrap();
+        fs::write(rec_dir.join("console.txt"), b"console panic tail\n").unwrap();
+        fs::write(rec_dir.join("ignored-note.txt"), b"should be skipped\n").unwrap();
+
+        let sysfs = RealSysfs::with_root(&root);
+        let artifacts = salvage_systemd_pstore(&sysfs);
+        assert_eq!(artifacts.len(), 2);
+        assert!(artifacts.iter().any(|a| a.filename == "dmesg.txt"));
+        assert!(artifacts.iter().any(|a| a.filename == "console.txt"));
+        assert!(!artifacts.iter().any(|a| a.filename == "ignored-note.txt"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_kdump_vmcore_dmesg_head_tail_seeks_bounded_and_never_touches_vmcore() {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "hwbox-kdump-head-tail-test-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+
+        let crash1 = root.join("var/crash/192.0.2.10-2026-12-14-010203");
+        fs::create_dir_all(&crash1).unwrap();
+
+        // Build a multi-MiB vmcore-dmesg.txt with clear head and tail sentinels.
+        let mut big_dmesg = Vec::with_capacity(2 * 1024 * 1024 + 256);
+        big_dmesg.extend_from_slice(b"[    0.000000] HEAD_SENTINEL Linux version 6.8.0\n");
+        big_dmesg.resize(2 * 1024 * 1024, b'x');
+        big_dmesg
+            .extend_from_slice(b"\n[12345.678901] Kernel panic - not syncing: TAIL_SENTINEL\n");
+        fs::write(crash1.join("vmcore-dmesg.txt"), &big_dmesg).unwrap();
+
+        // Place a sibling `vmcore` entry (as a directory/non-file trap: opening it as a file would
+        // fail or hang on a huge sparse image, verifying our code never touches `vmcore` at all!).
+        fs::create_dir_all(crash1.join("vmcore")).unwrap();
+
+        // Second crash dir using fallback `dmesg.txt` (small, non-truncated).
+        let crash2 = root.join("var/crash/192.0.2.10-2026-12-13-000000");
+        fs::create_dir_all(&crash2).unwrap();
+        fs::write(crash2.join("dmesg.txt"), b"small fallback dmesg\n").unwrap();
+
+        // Third crash dir with medium file (head < len <= head + tail -> non-truncated split).
+        let crash3 = root.join("var/crash/192.0.2.10-2026-12-12-000000");
+        fs::create_dir_all(&crash3).unwrap();
+        let mut medium = vec![b'A'; 128];
+        medium.extend_from_slice(b"MIDDLE_TAIL_END\n");
+        fs::write(crash3.join("vmcore-dmesg.txt"), &medium).unwrap();
+
+        #[cfg(unix)]
+        {
+            let crash_sym = root.join("var/crash/192.0.2.10-2026-12-11-000000");
+            fs::create_dir_all(&crash_sym).unwrap();
+            let outside = root.join("outside-vmcore-dmesg.txt");
+            fs::write(&outside, b"must not read symlink\n").unwrap();
+            std::os::unix::fs::symlink(&outside, crash_sym.join("vmcore-dmesg.txt")).unwrap();
+        }
+
+        let excerpts =
+            read_kdump_vmcore_dmesg_head_tail(Some(&root), 10, 128, 128).expect("kdump head+tail");
+        assert_eq!(excerpts.len(), 3);
+
+        let big = excerpts
+            .iter()
+            .find(|e| e.crash_dir == "192.0.2.10-2026-12-14-010203")
+            .expect("big crash dir");
+        assert!(big.truncated);
+        assert_eq!(big.total_bytes, big_dmesg.len() as u64);
+        assert!(big.head.starts_with("[    0.000000] HEAD_SENTINEL"));
+        assert!(big.head.len() <= 128);
+        assert!(big.tail.contains("TAIL_SENTINEL"));
+        assert!(big.tail.len() <= 128);
+        assert!(big.mtime_utc.is_some());
+
+        let small = excerpts
+            .iter()
+            .find(|e| e.crash_dir == "192.0.2.10-2026-12-13-000000")
+            .expect("small crash dir");
+        assert!(!small.truncated);
+        assert_eq!(small.head, "small fallback dmesg\n");
+        assert!(small.tail.is_empty());
+
+        let med = excerpts
+            .iter()
+            .find(|e| e.crash_dir == "192.0.2.10-2026-12-12-000000")
+            .expect("medium crash dir");
+        assert!(!med.truncated);
+        assert_eq!(med.head.len(), 128);
+        assert_eq!(med.tail, "MIDDLE_TAIL_END\n");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn salvage_systemd_pstore_enforces_max_64_files_cap() {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "hwbox-systemd-pstore-cap-test-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("var/lib/systemd/pstore/2026-12-15");
+        fs::create_dir_all(&dir).unwrap();
+
+        for i in 0..80u32 {
+            fs::write(
+                dir.join(format!("dmesg-efi-{i:03}")),
+                format!("panic-{i}\n"),
+            )
+            .unwrap();
+        }
+
+        let sysfs = RealSysfs::with_root(&root);
+        let artifacts = salvage_systemd_pstore(&sysfs);
+        assert_eq!(artifacts.len(), MAX_SYSTEMD_PSTORE_FILES);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rasdaemon_db_reader_opens_readonly_without_creating_wal_or_shm_and_rejects_symlinks() {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "hwbox-rasdb-reader-test-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+
+        let ras_dir = root.join("var/lib/rasdaemon");
+        fs::create_dir_all(&ras_dir).unwrap();
+        let db_path = ras_dir.join("ras-mc_event.db");
+        let payload = b"SQLite format 3\0page-one-payload-0123456789abcdef";
+        fs::write(&db_path, payload).unwrap();
+
+        // 1. Open without WAL sidecar: must succeed and NEVER create -wal or -shm files.
+        let reader = RasdaemonDbReader::open(Some(&root), 1024 * 1024).expect("open rasdb");
+        assert_eq!(reader.db_len(), payload.len() as u64);
+        assert!(reader.wal_bytes().is_none());
+        let mut header = [0u8; 16];
+        reader
+            .read_db_exact_at(0, &mut header)
+            .expect("read header");
+        assert_eq!(&header, b"SQLite format 3\0");
+        let mut slice = [0u8; 8];
+        reader
+            .read_db_exact_at(16, &mut slice)
+            .expect("read mid slice");
+        assert_eq!(&slice, b"page-one");
+        assert!(reader
+            .read_db_exact_at(payload.len() as u64, &mut slice)
+            .is_err());
+        drop(reader);
+
+        assert!(!ras_dir.join("ras-mc_event.db-wal").exists());
+        assert!(!ras_dir.join("ras-mc_event.db-shm").exists());
+
+        // 2. Oversized DB rejected with LimitExceeded.
+        assert!(matches!(
+            RasdaemonDbReader::open(Some(&root), 16),
+            Err(OsError::LimitExceeded { .. })
+        ));
+
+        // 3. Present regular -wal sidecar is loaded read-only.
+        fs::write(ras_dir.join("ras-mc_event.db-wal"), b"WAL-FRAME-DATA").unwrap();
+        let reader_wal =
+            RasdaemonDbReader::open(Some(&root), 1024 * 1024).expect("open rasdb with wal");
+        assert_eq!(reader_wal.wal_bytes(), Some(b"WAL-FRAME-DATA".as_slice()));
+        drop(reader_wal);
+
+        // 4. Symlink rejection on Unix.
+        #[cfg(unix)]
+        {
+            let outside = root.join("outside-ras.db");
+            fs::write(&outside, payload).unwrap();
+            fs::remove_file(&db_path).unwrap();
+            std::os::unix::fs::symlink(&outside, &db_path).unwrap();
+            assert!(matches!(
+                RasdaemonDbReader::open(Some(&root), 1024 * 1024),
+                Err(OsError::SecurityViolation(_))
+            ));
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

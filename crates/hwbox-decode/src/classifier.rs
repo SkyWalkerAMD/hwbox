@@ -1373,6 +1373,8 @@ pub fn build_hardware_health(input: &HardwareHealthInput<'_>) -> HardwareHealthS
         HealthState::Errors
     } else if collector_is_ok(input.collectors_status, "edac") {
         HealthState::Clean
+    } else if input.has_acpi_hest {
+        HealthState::FirmwareFirst
     } else {
         HealthState::Unavailable
     };
@@ -4102,5 +4104,91 @@ mod tests {
             ..HardwareHealthInput::default()
         });
         assert_eq!(unavail_no_hest.pcie_aer, HealthState::Unavailable);
+    }
+
+    #[test]
+    fn v070_hest_ecc_firmware_first_when_sysfs_edac_absent() {
+        let edac_unavailable = vec![CollectorStatus {
+            name: "edac".to_string(),
+            status: CollectorState::Unavailable,
+            detail: Some("no EDAC dimm*/csrow* entries".to_string()),
+        }];
+        let edac_ok = vec![CollectorStatus {
+            name: "edac".to_string(),
+            status: CollectorState::Ok,
+            detail: Some("4 DIMM entries, 0 events".to_string()),
+        }];
+
+        // 1. HEST present + sysfs EDAC absent/unavailable -> FirmwareFirst.
+        let ff_unavail = build_hardware_health(&HardwareHealthInput {
+            collectors_status: &edac_unavailable,
+            has_acpi_hest: true,
+            ..HardwareHealthInput::default()
+        });
+        assert_eq!(ff_unavail.ecc, HealthState::FirmwareFirst);
+        assert!(ff_unavail.summary_line.starts_with("ECC=firmware_first |"));
+
+        // HEST present + empty collectors_status -> FirmwareFirst.
+        let ff_empty = build_hardware_health(&HardwareHealthInput {
+            has_acpi_hest: true,
+            ..HardwareHealthInput::default()
+        });
+        assert_eq!(ff_empty.ecc, HealthState::FirmwareFirst);
+
+        // 2. HEST present + sysfs EDAC Ok -> Clean (OS-native EDAC is active).
+        let clean = build_hardware_health(&HardwareHealthInput {
+            collectors_status: &edac_ok,
+            has_acpi_hest: true,
+            ..HardwareHealthInput::default()
+        });
+        assert_eq!(clean.ecc, HealthState::Clean);
+
+        // 3. ECC error ALWAYS beats FirmwareFirst (via CPER/SEL event or memory-channel MCA).
+        let cper_mem_ue = FaultEvent::new(
+            "cper-mem-ue-1",
+            Subsystem::AcpiCper,
+            Severity::Fatal,
+            "CPER_MEM_UE",
+            "CPER uncorrectable memory error",
+        );
+        let errs_event = build_hardware_health(&HardwareHealthInput {
+            events: &[cper_mem_ue],
+            collectors_status: &edac_unavailable,
+            has_acpi_hest: true,
+            ..HardwareHealthInput::default()
+        });
+        assert_eq!(errs_event.ecc, HealthState::Errors);
+
+        let mca_mem = McaFaultRecord {
+            vendor: "Intel".to_string(),
+            bank: Some(13),
+            status_hex: Some("0xfe00000000010090".to_string()),
+            mcacod: Some(0x0090),
+            mscod: Some(0x0001),
+            uncorrected: true,
+            cpu_id: Some(0),
+            socket_id: Some(0),
+            apic_id: Some(0),
+            dimm_slot: Some("DIMM_A1".to_string()),
+            pcie_bdf: None,
+            domain: McaDomain::MemoryChannel,
+            source: "rasdaemon_db".to_string(),
+            raw_excerpt: "MCE memory channel error".to_string(),
+        };
+        let errs_mca = build_hardware_health(&HardwareHealthInput {
+            mca_faults: &[mca_mem],
+            collectors_status: &edac_unavailable,
+            has_acpi_hest: true,
+            ..HardwareHealthInput::default()
+        });
+        assert_eq!(errs_mca.ecc, HealthState::Errors);
+
+        // 4. HEST absent + sysfs EDAC absent -> Unavailable.
+        let unavail = build_hardware_health(&HardwareHealthInput {
+            collectors_status: &edac_unavailable,
+            has_acpi_hest: false,
+            ..HardwareHealthInput::default()
+        });
+        assert_eq!(unavail.ecc, HealthState::Unavailable);
     }
 }

@@ -1,12 +1,16 @@
 //! `hwbox triage` subcommand: one-click post-crash 6-block diagnostic view with log spam folding.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hwbox_os::sysfs::RealSysfs;
 use hwbox_os::{read_regular_file_bounded, Clock, SystemClock};
+use hwbox_proto::diagnostics::{
+    BootHistoryEntry, CollectorHealth, DiagnosticFault, DiagnosticsOptions, HostResourcesV1,
+    MAX_COLLECTOR_TIMEOUT_MS, MAX_TOTAL_TIMEOUT_MS, MIN_COLLECTOR_TIMEOUT_MS, MIN_TOTAL_TIMEOUT_MS,
+};
 use hwbox_proto::hash::boot_id_hash;
 use hwbox_proto::ingest::IngestFrameV1;
 use hwbox_proto::report::{
@@ -23,9 +27,12 @@ use crate::commands::analyze::{
     render_boot_continuity, render_frame_table, DEFAULT_DUMP_FRAMES, MAX_DUMP_FRAMES,
 };
 use crate::commands::bundle::{create_bundle_with_options, print_bundle_summary, BundleOptions};
-use crate::commands::collect::{read_boot_id, run_collect_with, CollectOutcome};
+use crate::commands::collect::{read_boot_id, run_collect_with_diagnostics, CollectOutcome};
 use crate::commands::doctor::{run_doctor, DoctorCheck, DoctorReport};
 use crate::config::HwboxConfig;
+use crate::forensics::{
+    parse_since_boots, parse_since_days, parse_timeout_ms, run_diagnostics_with_clock,
+};
 use crate::store::IncidentStore;
 
 const DEFAULT_FOLDED_LOG_ENTRIES: usize = 15;
@@ -95,6 +102,14 @@ pub struct TriageReport {
     pub stale_kdump_ignored: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub userspace_crashes: Option<UserspaceCrashSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_resources: Option<HostResourcesV1>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub collectors: BTreeMap<String, CollectorHealth>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boot_history: Vec<BootHistoryEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fault_timeline: Vec<DiagnosticFault>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -106,6 +121,7 @@ struct ParsedTriageArgs {
     bundle: Option<Option<PathBuf>>,
     config_path: Option<PathBuf>,
     state_dir: Option<PathBuf>,
+    diagnostics: DiagnosticsOptions,
 }
 
 fn parse_triage_args(args: &[String]) -> Result<Option<ParsedTriageArgs>, String> {
@@ -116,7 +132,10 @@ fn parse_triage_args(args: &[String]) -> Result<Option<ParsedTriageArgs>, String
         if arg == "-h" || arg == "--help" {
             println!(
                 "Usage: hwbox triage [--refresh|--force] [--incident <ID>] [--frames [N]]\n\
-                 \x20                   [--json] [--bundle [PATH]] [--config PATH] [--state-dir DIR]"
+                 \x20                   [--json] [--bundle [PATH]] [--history|--include-pre-install]\n\
+                 \x20                   [--since-boots <1..50>] [--since-days <1..365>]\n\
+                 \x20                   [--collector-timeout <sec|Ns|Nms>] [--total-timeout <sec|Ns|Nms>]\n\
+                 \x20                   [--config PATH] [--state-dir DIR]"
             );
             return Ok(None);
         }
@@ -124,6 +143,60 @@ fn parse_triage_args(args: &[String]) -> Result<Option<ParsedTriageArgs>, String
             parsed.refresh = true;
         } else if arg == "--json" {
             parsed.json_output = true;
+        } else if arg == "--history" || arg == "--include-pre-install" {
+            parsed.diagnostics.history_included = true;
+        } else if let Some(val) = arg.strip_prefix("--since-boots=") {
+            parsed.diagnostics.since_boots = parse_since_boots(val)?;
+        } else if arg == "--since-boots" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| "--since-boots requires <1..50>".to_string())?;
+            parsed.diagnostics.since_boots = parse_since_boots(val)?;
+        } else if let Some(val) = arg.strip_prefix("--since-days=") {
+            parsed.diagnostics.since_days = parse_since_days(val)?;
+        } else if arg == "--since-days" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| "--since-days requires <1..365>".to_string())?;
+            parsed.diagnostics.since_days = parse_since_days(val)?;
+        } else if let Some(val) = arg.strip_prefix("--collector-timeout=") {
+            parsed.diagnostics.collector_timeout_ms = parse_timeout_ms(
+                val,
+                MIN_COLLECTOR_TIMEOUT_MS,
+                MAX_COLLECTOR_TIMEOUT_MS,
+                "--collector-timeout",
+            )?;
+        } else if arg == "--collector-timeout" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| "--collector-timeout requires <sec|Ns|Nms>".to_string())?;
+            parsed.diagnostics.collector_timeout_ms = parse_timeout_ms(
+                val,
+                MIN_COLLECTOR_TIMEOUT_MS,
+                MAX_COLLECTOR_TIMEOUT_MS,
+                "--collector-timeout",
+            )?;
+        } else if let Some(val) = arg.strip_prefix("--total-timeout=") {
+            parsed.diagnostics.total_timeout_ms = parse_timeout_ms(
+                val,
+                MIN_TOTAL_TIMEOUT_MS,
+                MAX_TOTAL_TIMEOUT_MS,
+                "--total-timeout",
+            )?;
+        } else if arg == "--total-timeout" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| "--total-timeout requires <sec|Ns|Nms>".to_string())?;
+            parsed.diagnostics.total_timeout_ms = parse_timeout_ms(
+                val,
+                MIN_TOTAL_TIMEOUT_MS,
+                MAX_TOTAL_TIMEOUT_MS,
+                "--total-timeout",
+            )?;
         } else if let Some(val) = arg.strip_prefix("--incident=") {
             if val.trim().is_empty() {
                 return Err("--incident requires a non-empty <ID>".to_string());
@@ -244,12 +317,13 @@ fn run_triage_with(
     clock: Arc<dyn Clock>,
     parsed: &ParsedTriageArgs,
 ) -> i32 {
-    let (report, inc_dir) = match resolve_triage_incident(
+    let (mut report, inc_dir) = match resolve_triage_incident_with_diagnostics(
         cfg,
         sysfs,
         clock.clone(),
         parsed.refresh,
         parsed.incident_id.as_deref(),
+        &parsed.diagnostics,
     ) {
         Ok(pair) => pair,
         Err(e) => {
@@ -257,6 +331,30 @@ fn run_triage_with(
             return 1;
         }
     };
+
+    // Ensure host_resources/collectors are populated (and full history when --history is requested)
+    // even when displaying a previously stored incident.
+    if report.host_resources.is_none()
+        || report.collectors.is_empty()
+        || (parsed.diagnostics.history_included
+            && report.fault_timeline.is_empty()
+            && report.boot_history.is_empty())
+    {
+        let sysfs_root = sysfs.is_custom_root().then(|| sysfs.root());
+        let diag = run_diagnostics_with_clock(
+            sysfs,
+            sysfs_root,
+            Some(&cfg.state_dir),
+            clock.as_ref(),
+            &parsed.diagnostics,
+        );
+        report.host_resources = Some(diag.host_resources);
+        report.collectors = diag.collectors;
+        if parsed.diagnostics.history_included {
+            report.boot_history = diag.boot_history;
+            report.fault_timeline = diag.fault_timeline;
+        }
+    }
 
     // Zero-subprocess readiness check for Block 6.
     let doctor_report = run_doctor(cfg, sysfs);
@@ -315,12 +413,31 @@ fn run_triage_with(
 
 /// Resolve the incident to display: read-only if already collected and not refreshing,
 /// otherwise auto-collect once cleanly.
+#[allow(dead_code)]
 pub(crate) fn resolve_triage_incident(
     cfg: &HwboxConfig,
     sysfs: &RealSysfs,
     clock: Arc<dyn Clock>,
     refresh: bool,
     incident_id: Option<&str>,
+) -> Result<(IncidentReport, PathBuf), String> {
+    resolve_triage_incident_with_diagnostics(
+        cfg,
+        sysfs,
+        clock,
+        refresh,
+        incident_id,
+        &DiagnosticsOptions::default(),
+    )
+}
+
+pub(crate) fn resolve_triage_incident_with_diagnostics(
+    cfg: &HwboxConfig,
+    sysfs: &RealSysfs,
+    clock: Arc<dyn Clock>,
+    refresh: bool,
+    incident_id: Option<&str>,
+    diag_opts: &DiagnosticsOptions,
 ) -> Result<(IncidentReport, PathBuf), String> {
     let store = IncidentStore::new(cfg.state_dir.clone(), cfg.retention_max_incidents);
 
@@ -340,7 +457,7 @@ pub(crate) fn resolve_triage_incident(
         }
     }
 
-    match run_collect_with(cfg, sysfs, clock, refresh)? {
+    match run_collect_with_diagnostics(cfg, sysfs, clock, refresh, false, diag_opts)? {
         CollectOutcome::Saved { report, path } => {
             let dir = if path.file_name().and_then(|n| n.to_str()) == Some("report.json") {
                 path.parent()
@@ -393,6 +510,10 @@ pub fn build_triage_report(ctx: &TriageContext<'_>) -> TriageReport {
         kernel_cmdline_flags: ctx.report.kernel_cmdline_flags.clone(),
         stale_kdump_ignored: ctx.report.stale_kdump_ignored.clone(),
         userspace_crashes: ctx.report.userspace_crashes.clone(),
+        host_resources: ctx.report.host_resources.clone(),
+        collectors: ctx.report.collectors.clone(),
+        boot_history: ctx.report.boot_history.clone(),
+        fault_timeline: ctx.report.fault_timeline.clone(),
     }
 }
 
@@ -1357,6 +1478,10 @@ mod tests {
             kernel_cmdline_flags: None,
             stale_kdump_ignored: Vec::new(),
             userspace_crashes: None,
+            host_resources: None,
+            collectors: std::collections::BTreeMap::new(),
+            boot_history: Vec::new(),
+            fault_timeline: Vec::new(),
         };
 
         // Build raw blackbox_prev_tail.ring + curr_boot_kernel_head.log (ipmi_si error) + prev_boot_journal_tail.log
@@ -1693,6 +1818,10 @@ mod tests {
             kernel_cmdline_flags: None,
             stale_kdump_ignored: Vec::new(),
             userspace_crashes: None,
+            host_resources: None,
+            collectors: std::collections::BTreeMap::new(),
+            boot_history: Vec::new(),
+            fault_timeline: Vec::new(),
         };
 
         let cfg = HwboxConfig {
@@ -1880,6 +2009,10 @@ mod tests {
                 "192.0.2.10-2026-12-01".to_string(),
             ],
             userspace_crashes: None,
+            host_resources: None,
+            collectors: std::collections::BTreeMap::new(),
+            boot_history: Vec::new(),
+            fault_timeline: Vec::new(),
         };
 
         let cfg = HwboxConfig {
@@ -2008,6 +2141,10 @@ mod tests {
                 storm_reason: Some("multi_binary_sigill_storm".to_string()),
                 samples: vec!["calc_a[100]: trap invalid opcode".to_string()],
             }),
+            host_resources: None,
+            collectors: std::collections::BTreeMap::new(),
+            boot_history: Vec::new(),
+            fault_timeline: Vec::new(),
         };
 
         let cfg = HwboxConfig {
@@ -2141,5 +2278,28 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn triage_parses_history_and_timeout_flags() {
+        let parsed = parse_triage_args(&[
+            "--json".to_string(),
+            "--include-pre-install".to_string(),
+            "--since-boots".to_string(),
+            "9".to_string(),
+            "--since-days".to_string(),
+            "60".to_string(),
+            "--collector-timeout=6s".to_string(),
+            "--total-timeout".to_string(),
+            "30".to_string(),
+        ])
+        .expect("parse triage flags")
+        .expect("not help");
+        assert!(parsed.json_output);
+        assert!(parsed.diagnostics.history_included);
+        assert_eq!(parsed.diagnostics.since_boots, 9);
+        assert_eq!(parsed.diagnostics.since_days, 60);
+        assert_eq!(parsed.diagnostics.collector_timeout_ms, 6_000);
+        assert_eq!(parsed.diagnostics.total_timeout_ms, 30_000);
     }
 }

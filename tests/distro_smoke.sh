@@ -10,7 +10,7 @@ if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
 fi
 
 PKG="$1"
-EXPECTED_VERSION="${2:-0.6.0}"
+EXPECTED_VERSION="${2:-0.7.0}"
 
 if [ ! -f "$PKG" ]; then
     echo "error: package file not found: $PKG" >&2
@@ -188,6 +188,35 @@ fi
 if ! grep -Fq '"ok":true' "${API_STDOUT}"; then
     echo "error: hwbox api status stdout missing '\"ok\":true':" >&2
     cat "${API_STDOUT}" >&2
+    exit 1
+fi
+
+DIAG_STDOUT="${TMP_STATE}/api-diagnostics.out"
+DIAG_STDERR="${TMP_STATE}/api-diagnostics.err"
+/usr/bin/hwbox api diagnostics --api 1 --state-dir "${TMP_STATE}" >"${DIAG_STDOUT}" 2>"${DIAG_STDERR}"
+
+if [ -s "${DIAG_STDERR}" ]; then
+    echo "error: hwbox api diagnostics wrote non-empty stderr:" >&2
+    cat "${DIAG_STDERR}" >&2
+    exit 1
+fi
+
+DIAG_LINES="$(wc -l < "${DIAG_STDOUT}" | tr -d '[:space:]')"
+if [ "${DIAG_LINES}" != "1" ]; then
+    echo "error: hwbox api diagnostics stdout expected 1 line, got ${DIAG_LINES}" >&2
+    cat "${DIAG_STDOUT}" >&2
+    exit 1
+fi
+
+if ! grep -Fq '"ok":true' "${DIAG_STDOUT}"; then
+    echo "error: hwbox api diagnostics stdout missing '\"ok\":true':" >&2
+    cat "${DIAG_STDOUT}" >&2
+    exit 1
+fi
+
+if ! grep -Fq '"schema_version":"diagnostics-v1"' "${DIAG_STDOUT}"; then
+    echo "error: hwbox api diagnostics stdout missing '\"schema_version\":\"diagnostics-v1\"':" >&2
+    cat "${DIAG_STDOUT}" >&2
     exit 1
 fi
 

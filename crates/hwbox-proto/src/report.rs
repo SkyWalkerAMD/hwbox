@@ -1,8 +1,11 @@
 //! Incident and reboot root-cause report schema (`report-v1`).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::diagnostics::{BootHistoryEntry, CollectorHealth, DiagnosticFault, HostResourcesV1};
 use crate::fault::{CorrelationKey, FaultEvent, Severity, Subsystem};
 
 pub const REPORT_SCHEMA_VERSION: u32 = 1;
@@ -650,6 +653,14 @@ pub struct IncidentReport {
     pub stale_kdump_ignored: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub userspace_crashes: Option<UserspaceCrashSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_resources: Option<HostResourcesV1>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub collectors: BTreeMap<String, CollectorHealth>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boot_history: Vec<BootHistoryEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fault_timeline: Vec<DiagnosticFault>,
 }
 
 /// Summary of userspace crash signals (`segfault` / `SIGILL` / `SIGBUS`) scanned from kernel logs
@@ -731,6 +742,14 @@ pub struct LiveSnapshotV1 {
     pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub summary_lines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_resources: Option<HostResourcesV1>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub collectors: BTreeMap<String, CollectorHealth>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boot_history: Vec<BootHistoryEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fault_timeline: Vec<DiagnosticFault>,
 }
 
 /// Unified single-layer support archive manifest (`manifest.json`) written by `hwbox grab`.
@@ -822,6 +841,14 @@ pub struct CheckReportV1 {
     pub doctor_fail_count: u32,
     #[serde(default)]
     pub doctor_checks: Vec<DoctorCheckSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_resources: Option<HostResourcesV1>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub collectors: BTreeMap<String, CollectorHealth>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boot_history: Vec<BootHistoryEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fault_timeline: Vec<DiagnosticFault>,
 }
 
 #[cfg(test)]
@@ -894,6 +921,10 @@ mod tests {
             blackbox_tail: None,
             warnings: vec!["suspected_hw_storm".to_string()],
             summary_lines: vec!["live snapshot ok".to_string()],
+            host_resources: None,
+            collectors: BTreeMap::new(),
+            boot_history: Vec::new(),
+            fault_timeline: Vec::new(),
         };
         let live_json = serde_json::to_string(&live).expect("serialize LiveSnapshotV1");
         let live_back: LiveSnapshotV1 =
@@ -992,6 +1023,10 @@ mod tests {
                 detail: "ring file present".to_string(),
                 hint: None,
             }],
+            host_resources: None,
+            collectors: BTreeMap::new(),
+            boot_history: Vec::new(),
+            fault_timeline: Vec::new(),
         };
         let check_json = serde_json::to_string(&check).expect("serialize CheckReportV1");
         let check_back: CheckReportV1 =
