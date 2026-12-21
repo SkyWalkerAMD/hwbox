@@ -5,9 +5,18 @@ use std::collections::BTreeSet;
 
 use hwbox_proto::api::sanitize_control_chars;
 use hwbox_proto::fault::{CorrelationKey, FaultEvent, Severity, Subsystem};
-use hwbox_proto::report::{McaDomain, McaFaultRecord};
+use hwbox_proto::report::{format_utc_iso8601, McaDomain, McaFaultRecord};
 
 use crate::kmsg::extract_pcie_bdfs;
+use crate::time_window::{parse_timestamp_utc, MAX_RFC3339_EPOCH_S};
+
+/// Structured [`McaFaultRecord`] paired with an optional extracted UTC RFC 3339 timestamp
+/// (e.g. from `/var/log/mcelog` `TIME <epoch>` lines or leading ISO-8601/RFC-3339 prefixes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimedMcaFaultRecord {
+    pub record: McaFaultRecord,
+    pub timestamp_utc: Option<String>,
+}
 
 /// Maximum number of deduplicated MCA fault records retained per report.
 pub const MAX_MCA_FAULTS: usize = 32;
@@ -581,46 +590,119 @@ fn finalize_mce_block(
     })
 }
 
-/// Parse kernel MCE logs (`dmesg`, `journal`, `pstore`, `vmcore-dmesg`) and `/var/log/mcelog`
-/// text blocks into structured [`McaFaultRecord`]s.
-pub fn parse_mca_from_text(
+fn extract_block_timestamp_utc(block_lines: &[String]) -> Option<String> {
+    // 1. Prefer explicit `/var/log/mcelog` `TIME <unix_epoch_s> ...` lines.
+    for line in block_lines {
+        let stripped = strip_log_prefix(line);
+        let tokens: Vec<&str> = stripped.split_whitespace().collect();
+        for pair in tokens.windows(2) {
+            if pair[0].eq_ignore_ascii_case("TIME") {
+                let digits = pair[1].trim_end_matches(&[',', ';', ':'][..]);
+                if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(epoch_s) = digits.parse::<i64>() {
+                        if (0..=MAX_RFC3339_EPOCH_S).contains(&epoch_s) {
+                            return Some(format_utc_iso8601(epoch_s));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Fallback: leading ISO-8601 / RFC 3339 / `YYYY-MM-DD HH:MM:SS +0000` timestamp on any line.
+    for line in block_lines {
+        let trimmed = line.trim_start();
+        if let Some(tok) = trimmed.split_whitespace().next() {
+            if let Some(epoch_s) = parse_timestamp_utc(tok) {
+                return Some(format_utc_iso8601(epoch_s));
+            }
+        }
+        let mut iter = trimmed.split_whitespace();
+        if let (Some(a), Some(b)) = (iter.next(), iter.next()) {
+            let two = format!("{a} {b}");
+            if let Some(epoch_s) = parse_timestamp_utc(&two) {
+                return Some(format_utc_iso8601(epoch_s));
+            }
+            if let Some(c) = iter.next() {
+                let three = format!("{a} {b} {c}");
+                if let Some(epoch_s) = parse_timestamp_utc(&three) {
+                    return Some(format_utc_iso8601(epoch_s));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Parse kernel MCE logs and `/var/log/mcelog` text blocks into timestamp-aware
+/// [`TimedMcaFaultRecord`]s, plus a string containing only lines not consumed by any emitted
+/// structured MCA block (preventing double-counting when combined with `scan_log_stream`).
+pub fn parse_mca_from_text_with_timestamps_and_remainder(
     source: &str,
     text: &str,
     host_vendor_hint: Option<&str>,
-) -> Vec<McaFaultRecord> {
+) -> (Vec<TimedMcaFaultRecord>, String) {
     let clean_source = sanitize_control_chars(source.trim());
-    let mut records = Vec::new();
+    let mut records: Vec<TimedMcaFaultRecord> = Vec::new();
     let mut current_block: Vec<String> = Vec::new();
+    let mut current_raw_lines: Vec<&str> = Vec::new();
+    let mut remainder_lines: Vec<&str> = Vec::new();
     let mut current_has_status = false;
+
+    fn flush_block<'a>(
+        clean_source: &str,
+        host_vendor_hint: Option<&str>,
+        block: &mut Vec<String>,
+        raw_lines: &mut Vec<&'a str>,
+        out_records: &mut Vec<TimedMcaFaultRecord>,
+        out_rem: &mut Vec<&'a str>,
+    ) {
+        if block.is_empty() {
+            return;
+        }
+        if let Some(rec) = finalize_mce_block(clean_source, block, host_vendor_hint) {
+            let timestamp_utc = extract_block_timestamp_utc(block);
+            out_records.push(TimedMcaFaultRecord {
+                record: rec,
+                timestamp_utc,
+            });
+        } else {
+            out_rem.extend(raw_lines.iter().copied());
+        }
+        block.clear();
+        raw_lines.clear();
+    }
 
     for raw_line in text.lines() {
         let line = sanitize_control_chars(raw_line.trim());
 
         if line.is_empty() {
-            if !current_block.is_empty() {
-                if let Some(rec) =
-                    finalize_mce_block(&clean_source, &current_block, host_vendor_hint)
-                {
-                    records.push(rec);
-                }
-                current_block.clear();
-                current_has_status = false;
-            }
+            flush_block(
+                &clean_source,
+                host_vendor_hint,
+                &mut current_block,
+                &mut current_raw_lines,
+                &mut records,
+                &mut remainder_lines,
+            );
+            current_has_status = false;
             continue;
         }
 
         if is_new_mce_block_start(&line, current_has_status) {
-            if !current_block.is_empty() {
-                if let Some(rec) =
-                    finalize_mce_block(&clean_source, &current_block, host_vendor_hint)
-                {
-                    records.push(rec);
-                }
-                current_block.clear();
-            }
+            flush_block(
+                &clean_source,
+                host_vendor_hint,
+                &mut current_block,
+                &mut current_raw_lines,
+                &mut records,
+                &mut remainder_lines,
+            );
             let (_, st) = extract_bank_and_status(&line);
             current_has_status = st.is_some();
             current_block.push(line);
+            current_raw_lines.push(raw_line);
             continue;
         }
 
@@ -631,12 +713,17 @@ pub fn parse_mca_from_text(
                     current_has_status = true;
                 }
                 current_block.push(line);
+                current_raw_lines.push(raw_line);
                 continue;
             }
-            if let Some(rec) = finalize_mce_block(&clean_source, &current_block, host_vendor_hint) {
-                records.push(rec);
-            }
-            current_block.clear();
+            flush_block(
+                &clean_source,
+                host_vendor_hint,
+                &mut current_block,
+                &mut current_raw_lines,
+                &mut records,
+                &mut remainder_lines,
+            );
             current_has_status = false;
         }
 
@@ -645,16 +732,60 @@ pub fn parse_mca_from_text(
         if st.is_some() || (b.is_some() && line.to_ascii_lowercase().contains("mce")) {
             current_has_status = st.is_some();
             current_block.push(line);
+            current_raw_lines.push(raw_line);
+        } else {
+            remainder_lines.push(raw_line);
         }
     }
 
-    if !current_block.is_empty() {
-        if let Some(rec) = finalize_mce_block(&clean_source, &current_block, host_vendor_hint) {
-            records.push(rec);
+    flush_block(
+        &clean_source,
+        host_vendor_hint,
+        &mut current_block,
+        &mut current_raw_lines,
+        &mut records,
+        &mut remainder_lines,
+    );
+
+    // Deduplicate identical records that also share the exact same timestamp, preserving distinct
+    // timestamps so time-window filtering never drops a newer MCE behind an older identical bank.
+    let mut seen: BTreeSet<(McaDedupKey, Option<String>)> = BTreeSet::new();
+    let mut deduped = Vec::new();
+    for item in records {
+        let rec = &item.record;
+        let base_key: McaDedupKey = (
+            rec.vendor.clone(),
+            rec.bank,
+            rec.status_hex.clone(),
+            rec.cpu_id,
+            rec.socket_id,
+            rec.apic_id,
+            rec.dimm_slot.clone(),
+            rec.pcie_bdf.clone(),
+            rec.domain.as_str(),
+            rec.uncorrected,
+        );
+        if seen.insert((base_key, item.timestamp_utc.clone())) {
+            deduped.push(item);
+            if deduped.len() >= MAX_MCA_FAULTS {
+                break;
+            }
         }
     }
 
-    dedup_mca_faults(records)
+    (deduped, remainder_lines.join("\n"))
+}
+
+/// Parse kernel MCE logs (`dmesg`, `journal`, `pstore`, `vmcore-dmesg`) and `/var/log/mcelog`
+/// text blocks into structured [`McaFaultRecord`]s.
+pub fn parse_mca_from_text(
+    source: &str,
+    text: &str,
+    host_vendor_hint: Option<&str>,
+) -> Vec<McaFaultRecord> {
+    let (timed, _) =
+        parse_mca_from_text_with_timestamps_and_remainder(source, text, host_vendor_hint);
+    dedup_mca_faults(timed.into_iter().map(|t| t.record).collect())
 }
 
 /// Extract [`McaFaultRecord`]s from decoded `Subsystem::AcpiCper` Processor / Memory / PCIe
@@ -1058,5 +1189,41 @@ mce: [Hardware Error]: CPU 3: Machine Check: 0 Bank 6: ba00000058000e0b IIO PCIe
         assert_eq!(records.len(), 1);
         assert!(!records[0].uncorrected);
         assert_eq!(records[0].domain, McaDomain::MemoryChannel);
+    }
+
+    #[test]
+    fn mcelog_extracts_time_epoch_iso_prefix_and_unconsumed_remainder() {
+        let log = "\
+Hardware event. This is not a software error.
+MCE 0
+CPU 0 BANK 4 TSC 123456
+TIME 1797815100 Mon Dec 21 01:05:00 2026
+STATUS fe00000000010090 MCGSTATUS 0
+
+2026-12-21T02:10:00Z node-sim kernel: mce: [Hardware Error]: CPU 1: Machine Check: 0 Bank 6: be00000000800400
+
+2026-12-21T02:15:00Z node-sim kernel: mce: [Hardware Error]: Machine check events logged
+";
+        let (records, remainder) =
+            parse_mca_from_text_with_timestamps_and_remainder("mcelog", log, Some("intel"));
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].record.bank, Some(4));
+        assert_eq!(
+            records[0].timestamp_utc.as_deref(),
+            Some("2026-12-21T01:05:00Z")
+        );
+        assert_eq!(records[1].record.bank, Some(6));
+        assert_eq!(
+            records[1].timestamp_utc.as_deref(),
+            Some("2026-12-21T02:10:00Z")
+        );
+        assert!(
+            remainder.contains("Machine check events logged"),
+            "non-bank line must stay in remainder: {remainder}"
+        );
+        assert!(
+            !remainder.contains("Bank 6"),
+            "consumed dated MCE line must not remain in remainder: {remainder}"
+        );
     }
 }

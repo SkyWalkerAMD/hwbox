@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
+mod archive_budget;
 mod blackbox;
 mod commands;
 mod config;
+mod context_ingest;
 mod forensics;
 mod history;
 mod kdump_ownership;

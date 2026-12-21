@@ -6,9 +6,15 @@
 //! - Single-line JSON envelope on stdout via `ApiEnvelope::to_single_line_json()`.
 //! - Control characters (`0x00..=0x1F`, `0x7F`) are sanitized to U+FFFD.
 
+use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use hwbox_decode::baseline_diff::{
+    compute_baseline_delta, parse_baseline_json, BaselineSnapshotInput,
+};
+use hwbox_os::pstore_kdump::read_regular_file_bounded;
 use hwbox_os::sysfs::RealSysfs;
 use hwbox_os::{Clock, SystemClock};
 use hwbox_proto::api::{
@@ -20,12 +26,25 @@ use hwbox_proto::diagnostics::{
     MIN_TOTAL_TIMEOUT_MS,
 };
 use hwbox_proto::ingest::{provider_kind_name, provider_state_name, FRAME_TYPE_TELEMETRY};
+use hwbox_proto::neutral::validate_neutral_root;
+use hwbox_proto::truncation::parse_max_archive_bytes;
 use serde_json::json;
 
 use crate::blackbox::ring::RingBuffer;
+use crate::commands::api_grab::{
+    build_api_grab_ok_envelope, extract_collector_issues, map_grab_error_to_api_envelope,
+    ApiGrabBuildInput,
+};
+use crate::commands::grab::{execute_grab_with, parse_grab_last_n, GrabOptions};
 use crate::config::HwboxConfig;
-use crate::forensics::{parse_since_boots, parse_since_days, parse_timeout_ms, run_diagnostics};
+use crate::context_ingest::load_context_from_arg;
+use crate::forensics::{
+    parse_collectors_arg, parse_since_boots, parse_since_days, parse_since_utc, parse_timeout_ms,
+    parse_until_utc, run_diagnostics, validate_time_window_bounds,
+};
 use crate::store::{validate_incident_id, IncidentStore};
+
+const MAX_BASELINE_FILE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Run `hwbox api ...` writing ONLY a single-line JSON envelope to stdout (0 stderr).
 ///
@@ -84,6 +103,11 @@ pub fn execute_api(args: &[String]) -> (ApiEnvelope, i32) {
 
     let tail = &args[api_idx + 1..];
     let candidate_action = detect_candidate_action(tail).unwrap_or_else(|| "api".to_string());
+    let early_mode = if candidate_action == "grab" {
+        ApiMode::Rw
+    } else {
+        ApiMode::Ro
+    };
 
     // Reject any unexpected leading arguments before `api` (e.g. `hwbox --bogus api status --api 1`).
     if api_idx > 1 {
@@ -97,7 +121,7 @@ pub fn execute_api(args: &[String]) -> (ApiEnvelope, i32) {
             ApiEnvelope::err(
                 candidate_action,
                 req_id,
-                ApiMode::Ro,
+                early_mode,
                 ApiErrorCode::Usage,
                 Some("unexpected_leading_args".to_string()),
                 "unexpected arguments before 'api' subcommand",
@@ -112,7 +136,7 @@ pub fn execute_api(args: &[String]) -> (ApiEnvelope, i32) {
             ApiEnvelope::err(
                 candidate_action,
                 None,
-                ApiMode::Ro,
+                early_mode,
                 ApiErrorCode::Usage,
                 Some("invalid_request_id".to_string()),
                 "invalid --request-id (must match ^[A-Za-z0-9._-]{1,64}$)",
@@ -125,12 +149,17 @@ pub fn execute_api(args: &[String]) -> (ApiEnvelope, i32) {
     let parsed = match parse_api_tail(tail) {
         Ok(p) => p,
         Err((reason, msg, details)) => {
+            let err_code = if reason == "context_not_found" {
+                ApiErrorCode::NotFound
+            } else {
+                ApiErrorCode::Usage
+            };
             return (
                 ApiEnvelope::err(
                     candidate_action,
                     valid_request_id,
-                    ApiMode::Ro,
-                    ApiErrorCode::Usage,
+                    early_mode,
+                    err_code,
                     Some(reason.to_string()),
                     msg,
                     details,
@@ -148,8 +177,8 @@ pub fn execute_api(args: &[String]) -> (ApiEnvelope, i32) {
                 ApiMode::Ro,
                 ApiErrorCode::Usage,
                 Some("missing_action".to_string()),
-                "missing api action (expected: version, status, latest, list, report, diagnostics)",
-                json!({ "actions": ["version", "status", "latest", "list", "report", "diagnostics"] }),
+                "missing api action (expected: version, status, latest, list, report, diagnostics, grab)",
+                json!({ "actions": ["version", "status", "latest", "list", "report", "diagnostics", "grab"] }),
             ),
             1,
         );
@@ -157,7 +186,7 @@ pub fn execute_api(args: &[String]) -> (ApiEnvelope, i32) {
 
     if !matches!(
         action.as_str(),
-        "version" | "status" | "latest" | "list" | "report" | "diagnostics"
+        "version" | "status" | "latest" | "list" | "report" | "diagnostics" | "grab"
     ) {
         let reported_action = non_empty_action(&action);
         return (
@@ -168,18 +197,24 @@ pub fn execute_api(args: &[String]) -> (ApiEnvelope, i32) {
                 ApiErrorCode::Usage,
                 Some("unknown_action".to_string()),
                 format!("unknown api action '{action}'"),
-                json!({ "actions": ["version", "status", "latest", "list", "report", "diagnostics"] }),
+                json!({ "actions": ["version", "status", "latest", "list", "report", "diagnostics", "grab"] }),
             ),
             1,
         );
     }
+
+    let action_mode = if action == "grab" {
+        ApiMode::Rw
+    } else {
+        ApiMode::Ro
+    };
 
     let Some(api_raw) = parsed.api_version else {
         return (
             ApiEnvelope::err(
                 &action,
                 valid_request_id,
-                ApiMode::Ro,
+                action_mode,
                 ApiErrorCode::Usage,
                 Some("missing_api_version".to_string()),
                 "missing required --api <version> option",
@@ -196,7 +231,7 @@ pub fn execute_api(args: &[String]) -> (ApiEnvelope, i32) {
                 ApiEnvelope::err(
                     &action,
                     valid_request_id,
-                    ApiMode::Ro,
+                    action_mode,
                     ApiErrorCode::Usage,
                     Some("invalid_api_version".to_string()),
                     msg,
@@ -225,7 +260,7 @@ pub fn execute_api(args: &[String]) -> (ApiEnvelope, i32) {
             ApiEnvelope::err(
                 &action,
                 valid_request_id,
-                ApiMode::Ro,
+                action_mode,
                 ApiErrorCode::UnsupportedApiVersion,
                 Some("unsupported_api_version".to_string()),
                 format!("unsupported api version {api_ver}; supported: [{SUPPORTED_API_VERSION}]"),
@@ -238,7 +273,7 @@ pub fn execute_api(args: &[String]) -> (ApiEnvelope, i32) {
         );
     }
 
-    let cfg = match parsed.config_path {
+    let mut cfg = match parsed.config_path {
         Some(ref path) => match HwboxConfig::load(Some(path.as_path())) {
             Ok(c) => c,
             Err(e) => {
@@ -247,7 +282,7 @@ pub fn execute_api(args: &[String]) -> (ApiEnvelope, i32) {
                     ApiEnvelope::err(
                         &action,
                         valid_request_id,
-                        ApiMode::Ro,
+                        action_mode,
                         code,
                         Some(reason.to_string()),
                         format!("failed to load config: {e}"),
@@ -260,7 +295,8 @@ pub fn execute_api(args: &[String]) -> (ApiEnvelope, i32) {
         None => HwboxConfig::load(None).unwrap_or_default(),
     };
 
-    let state_dir = parsed.state_dir.unwrap_or(cfg.state_dir);
+    let state_dir = parsed.state_dir.unwrap_or_else(|| cfg.state_dir.clone());
+    cfg.state_dir = state_dir.clone();
     let store = IncidentStore::new(state_dir.clone(), cfg.retention_max_incidents);
 
     match action.as_str() {
@@ -270,7 +306,36 @@ pub fn execute_api(args: &[String]) -> (ApiEnvelope, i32) {
         "report" => handle_report(&store, parsed.incident_id, valid_request_id),
         "diagnostics" => {
             let sysfs = RealSysfs::from_env();
-            handle_diagnostics(&sysfs, &state_dir, &parsed.diagnostics, valid_request_id)
+            handle_diagnostics(
+                &sysfs,
+                &state_dir,
+                &parsed.diagnostics,
+                parsed.since_baseline.as_deref(),
+                valid_request_id,
+            )
+        }
+        "grab" => {
+            let sysfs = RealSysfs::from_env();
+            let grab_opts = GrabOptions {
+                out_path: parsed.out_path,
+                last_n: parsed.last_n,
+                no_full_ring: parsed.no_full_ring,
+                no_collect: parsed.no_collect,
+                redact: parsed.redact,
+                quiet: true,
+                json: true,
+                diagnostics: parsed.diagnostics.clone(),
+                max_archive_bytes: parsed.max_archive_bytes,
+                neutral_root: parsed.neutral_root,
+                context: parsed.diagnostics.context,
+            };
+            handle_grab(
+                &cfg,
+                &sysfs,
+                Arc::new(SystemClock),
+                &grab_opts,
+                valid_request_id,
+            )
         }
         _ => unreachable!(),
     }
@@ -535,15 +600,128 @@ fn handle_report(
     }
 }
 
+fn load_baseline_file_safe(
+    path: &Path,
+) -> Result<BaselineSnapshotInput, (ApiErrorCode, &'static str, String)> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Err((
+                ApiErrorCode::NotFound,
+                "baseline_not_found",
+                format!("baseline file not found: {}", path.display()),
+            ));
+        }
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            return Err((
+                ApiErrorCode::PermissionDenied,
+                "baseline_permission_denied",
+                format!(
+                    "permission denied reading baseline file: {}",
+                    path.display()
+                ),
+            ));
+        }
+        Err(e) => {
+            return Err((
+                ApiErrorCode::Usage,
+                "invalid_baseline",
+                format!("cannot inspect baseline file {}: {e}", path.display()),
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err((
+            ApiErrorCode::Usage,
+            "symlink_rejected",
+            format!("refusing symlink for --since-baseline: {}", path.display()),
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err((
+            ApiErrorCode::Usage,
+            "invalid_baseline",
+            format!(
+                "--since-baseline must be a regular file: {}",
+                path.display()
+            ),
+        ));
+    }
+    if meta.len() > MAX_BASELINE_FILE_BYTES as u64 {
+        return Err((
+            ApiErrorCode::Usage,
+            "baseline_too_large",
+            format!(
+                "--since-baseline exceeds maximum size ({MAX_BASELINE_FILE_BYTES} bytes): {}",
+                path.display()
+            ),
+        ));
+    }
+    let raw = read_regular_file_bounded(path, MAX_BASELINE_FILE_BYTES).ok_or_else(|| {
+        (
+            ApiErrorCode::Usage,
+            "invalid_baseline",
+            format!("failed reading baseline file safely: {}", path.display()),
+        )
+    })?;
+    parse_baseline_json(&raw).map_err(|msg| (ApiErrorCode::Usage, "invalid_baseline", msg))
+}
+
 fn handle_diagnostics(
     sysfs: &RealSysfs,
     state_dir: &Path,
     diag_opts: &DiagnosticsOptions,
+    since_baseline: Option<&Path>,
     request_id: Option<String>,
 ) -> (ApiEnvelope, i32) {
+    let baseline = match since_baseline {
+        Some(path) => match load_baseline_file_safe(path) {
+            Ok(b) => Some(b),
+            Err((code, reason, msg)) => {
+                return (
+                    ApiEnvelope::err(
+                        "diagnostics",
+                        request_id,
+                        ApiMode::Ro,
+                        code,
+                        Some(reason.to_string()),
+                        msg,
+                        json!({ "since_baseline": path.to_string_lossy() }),
+                    ),
+                    1,
+                );
+            }
+        },
+        None => None,
+    };
+
     let sysfs_root = sysfs.is_custom_root().then(|| sysfs.root());
-    let summary = run_diagnostics(sysfs, sysfs_root, Some(state_dir), diag_opts);
+    let mut summary = run_diagnostics(sysfs, sysfs_root, Some(state_dir), diag_opts);
+    if let Some(ref base) = baseline {
+        summary.baseline_delta = Some(compute_baseline_delta(base, &summary));
+    }
     serialize_diagnostics_envelope(summary, request_id)
+}
+
+pub(crate) fn handle_grab(
+    cfg: &HwboxConfig,
+    sysfs: &RealSysfs,
+    clock: Arc<dyn Clock>,
+    opts: &GrabOptions,
+    request_id: Option<String>,
+) -> (ApiEnvelope, i32) {
+    match execute_grab_with(cfg, sysfs, clock, opts) {
+        Ok(outcome) => {
+            let (degraded_collectors, missing_collectors) =
+                extract_collector_issues(&outcome.collectors);
+            let mut input =
+                ApiGrabBuildInput::from_grab_result(&outcome.result, outcome.duration_ms);
+            input.degraded_collectors = degraded_collectors;
+            input.missing_collectors = missing_collectors;
+            (build_api_grab_ok_envelope(request_id, input), 0)
+        }
+        Err(err) => (map_grab_error_to_api_envelope(request_id, &err), 1),
+    }
 }
 
 /// Strictly read-only `diagnostics` handler returning `DiagnosticsSummaryV1` inside `ApiEnvelope`.
@@ -601,6 +779,14 @@ struct ParsedApiArgs {
     state_dir: Option<PathBuf>,
     config_path: Option<PathBuf>,
     diagnostics: DiagnosticsOptions,
+    since_baseline: Option<PathBuf>,
+    out_path: Option<PathBuf>,
+    last_n: Option<usize>,
+    no_full_ring: bool,
+    no_collect: bool,
+    redact: Option<bool>,
+    max_archive_bytes: Option<u64>,
+    neutral_root: Option<String>,
 }
 
 fn prescan_request_id(args: &[String]) -> (Option<String>, bool) {
@@ -651,6 +837,17 @@ fn detect_candidate_action(tail: &[String]) -> Option<String> {
                 | "--config"
                 | "--since-boots"
                 | "--since-days"
+                | "--since-utc"
+                | "--until-utc"
+                | "--collectors"
+                | "--context-json"
+                | "--correlation-id"
+                | "--since-baseline"
+                | "--max-archive-bytes"
+                | "--neutral-root"
+                | "-o"
+                | "--output"
+                | "--last"
                 | "--collector-timeout"
                 | "--total-timeout"
         ) {
@@ -677,7 +874,19 @@ fn parse_api_tail(
         state_dir: None,
         config_path: None,
         diagnostics: DiagnosticsOptions::default(),
+        since_baseline: None,
+        out_path: None,
+        last_n: None,
+        no_full_ring: false,
+        no_collect: false,
+        redact: None,
+        max_archive_bytes: None,
+        neutral_root: None,
     };
+    let mut redact_flag = false;
+    let mut raw_id_flag = false;
+    let mut context_json_arg: Option<String> = None;
+    let mut correlation_id_arg: Option<String> = None;
 
     let mut i = 0;
     while i < tail.len() {
@@ -869,6 +1078,204 @@ fn parse_api_tail(
                     json!({ "total_timeout": val }),
                 )
             })?;
+        } else if let Some(val) = arg.strip_prefix("--since-utc=") {
+            out.diagnostics.since_utc_s = Some(
+                parse_since_utc(val)
+                    .map_err(|msg| ("invalid_since_utc", msg, json!({ "since_utc": val })))?,
+            );
+        } else if arg == "--since-utc" {
+            i += 1;
+            let val = tail.get(i).ok_or_else(|| {
+                (
+                    "missing_flag_value",
+                    "--since-utc requires an RFC3339 UTC timestamp".to_string(),
+                    json!({ "flag": "--since-utc" }),
+                )
+            })?;
+            out.diagnostics.since_utc_s = Some(
+                parse_since_utc(val)
+                    .map_err(|msg| ("invalid_since_utc", msg, json!({ "since_utc": val })))?,
+            );
+        } else if let Some(val) = arg.strip_prefix("--until-utc=") {
+            out.diagnostics.until_utc_s = Some(
+                parse_until_utc(val)
+                    .map_err(|msg| ("invalid_until_utc", msg, json!({ "until_utc": val })))?,
+            );
+        } else if arg == "--until-utc" {
+            i += 1;
+            let val = tail.get(i).ok_or_else(|| {
+                (
+                    "missing_flag_value",
+                    "--until-utc requires an RFC3339 UTC timestamp".to_string(),
+                    json!({ "flag": "--until-utc" }),
+                )
+            })?;
+            out.diagnostics.until_utc_s = Some(
+                parse_until_utc(val)
+                    .map_err(|msg| ("invalid_until_utc", msg, json!({ "until_utc": val })))?,
+            );
+        } else if let Some(val) = arg.strip_prefix("--collectors=") {
+            out.diagnostics.collector_filter = Some(
+                parse_collectors_arg(val)
+                    .map_err(|msg| ("invalid_collectors", msg, json!({ "collectors": val })))?,
+            );
+        } else if arg == "--collectors" {
+            i += 1;
+            let val = tail.get(i).ok_or_else(|| {
+                (
+                    "missing_flag_value",
+                    "--collectors requires a comma-separated list".to_string(),
+                    json!({ "flag": "--collectors" }),
+                )
+            })?;
+            out.diagnostics.collector_filter = Some(
+                parse_collectors_arg(val)
+                    .map_err(|msg| ("invalid_collectors", msg, json!({ "collectors": val })))?,
+            );
+        } else if let Some(val) = arg.strip_prefix("--context-json=") {
+            context_json_arg = Some(val.to_string());
+        } else if arg == "--context-json" {
+            i += 1;
+            let val = tail.get(i).ok_or_else(|| {
+                (
+                    "missing_flag_value",
+                    "--context-json requires a file path or inline JSON".to_string(),
+                    json!({ "flag": "--context-json" }),
+                )
+            })?;
+            context_json_arg = Some(val.clone());
+        } else if let Some(val) = arg.strip_prefix("--correlation-id=") {
+            correlation_id_arg = Some(val.to_string());
+        } else if arg == "--correlation-id" {
+            i += 1;
+            let val = tail.get(i).ok_or_else(|| {
+                (
+                    "missing_flag_value",
+                    "--correlation-id requires an identifier".to_string(),
+                    json!({ "flag": "--correlation-id" }),
+                )
+            })?;
+            correlation_id_arg = Some(val.clone());
+        } else if let Some(val) = arg.strip_prefix("--since-baseline=") {
+            if val.trim().is_empty() {
+                return Err((
+                    "invalid_baseline",
+                    "--since-baseline requires a non-empty file path".to_string(),
+                    json!({ "flag": "--since-baseline" }),
+                ));
+            }
+            out.since_baseline = Some(PathBuf::from(val));
+        } else if arg == "--since-baseline" {
+            i += 1;
+            let val = tail.get(i).ok_or_else(|| {
+                (
+                    "missing_flag_value",
+                    "--since-baseline requires a baseline JSON file path".to_string(),
+                    json!({ "flag": "--since-baseline" }),
+                )
+            })?;
+            if val.trim().is_empty() {
+                return Err((
+                    "invalid_baseline",
+                    "--since-baseline requires a non-empty file path".to_string(),
+                    json!({ "flag": "--since-baseline" }),
+                ));
+            }
+            out.since_baseline = Some(PathBuf::from(val));
+        } else if let Some(val) = arg.strip_prefix("--max-archive-bytes=") {
+            out.max_archive_bytes = Some(parse_max_archive_bytes(val).map_err(|msg| {
+                (
+                    "invalid_max_archive_bytes",
+                    msg,
+                    json!({ "max_archive_bytes": val }),
+                )
+            })?);
+        } else if arg == "--max-archive-bytes" {
+            i += 1;
+            let val = tail.get(i).ok_or_else(|| {
+                (
+                    "missing_flag_value",
+                    "--max-archive-bytes requires a byte size".to_string(),
+                    json!({ "flag": "--max-archive-bytes" }),
+                )
+            })?;
+            out.max_archive_bytes = Some(parse_max_archive_bytes(val).map_err(|msg| {
+                (
+                    "invalid_max_archive_bytes",
+                    msg,
+                    json!({ "max_archive_bytes": val }),
+                )
+            })?);
+        } else if let Some(val) = arg.strip_prefix("--neutral-root=") {
+            out.neutral_root =
+                Some(validate_neutral_root(val).map_err(|msg| {
+                    ("invalid_neutral_root", msg, json!({ "neutral_root": val }))
+                })?);
+        } else if arg == "--neutral-root" {
+            i += 1;
+            let val = tail.get(i).ok_or_else(|| {
+                (
+                    "missing_flag_value",
+                    "--neutral-root requires a safe single-segment name".to_string(),
+                    json!({ "flag": "--neutral-root" }),
+                )
+            })?;
+            out.neutral_root =
+                Some(validate_neutral_root(val).map_err(|msg| {
+                    ("invalid_neutral_root", msg, json!({ "neutral_root": val }))
+                })?);
+        } else if let Some(val) = arg.strip_prefix("--output=") {
+            if val.trim().is_empty() {
+                return Err((
+                    "invalid_output",
+                    "--output requires a non-empty <PATH>".to_string(),
+                    json!({ "flag": "--output" }),
+                ));
+            }
+            out.out_path = Some(PathBuf::from(val));
+        } else if arg == "-o" || arg == "--output" {
+            i += 1;
+            let val = tail.get(i).ok_or_else(|| {
+                (
+                    "missing_flag_value",
+                    format!("{arg} requires <PATH>"),
+                    json!({ "flag": arg }),
+                )
+            })?;
+            if val.trim().is_empty() {
+                return Err((
+                    "invalid_output",
+                    format!("{arg} requires a non-empty <PATH>"),
+                    json!({ "flag": arg }),
+                ));
+            }
+            out.out_path = Some(PathBuf::from(val));
+        } else if let Some(val) = arg.strip_prefix("--last=") {
+            out.last_n = Some(
+                parse_grab_last_n(val)
+                    .map_err(|msg| ("invalid_last", msg, json!({ "last": val })))?,
+            );
+        } else if arg == "--last" {
+            i += 1;
+            let val = tail.get(i).ok_or_else(|| {
+                (
+                    "missing_flag_value",
+                    "--last requires <0..10>".to_string(),
+                    json!({ "flag": "--last" }),
+                )
+            })?;
+            out.last_n = Some(
+                parse_grab_last_n(val)
+                    .map_err(|msg| ("invalid_last", msg, json!({ "last": val })))?,
+            );
+        } else if arg == "--no-full-ring" {
+            out.no_full_ring = true;
+        } else if arg == "--no-collect" {
+            out.no_collect = true;
+        } else if arg == "--redact" {
+            redact_flag = true;
+        } else if arg == "--raw-id" {
+            raw_id_flag = true;
         } else if arg.starts_with('-') {
             return Err((
                 "unknown_option",
@@ -886,6 +1293,34 @@ fn parse_api_tail(
         }
         i += 1;
     }
+
+    if redact_flag && raw_id_flag {
+        return Err((
+            "conflicting_flags",
+            "--redact and --raw-id are mutually exclusive".to_string(),
+            json!({}),
+        ));
+    }
+    if redact_flag {
+        out.redact = Some(true);
+    } else if raw_id_flag {
+        out.redact = Some(false);
+    }
+
+    validate_time_window_bounds(out.diagnostics.since_utc_s, out.diagnostics.until_utc_s)
+        .map_err(|msg| ("invalid_time_window", msg, json!({})))?;
+
+    out.diagnostics.context =
+        load_context_from_arg(context_json_arg.as_deref(), correlation_id_arg.as_deref()).map_err(
+            |msg| {
+                let reason = if msg.starts_with("failed to open --context-json file ") {
+                    "context_not_found"
+                } else {
+                    "invalid_context"
+                };
+                (reason, msg, json!({}))
+            },
+        )?;
 
     Ok(out)
 }
@@ -1596,6 +2031,7 @@ mod tests {
             since_days: 14,
             collector_timeout_ms: 3_000,
             total_timeout_ms: 15_000,
+            ..DiagnosticsOptions::default()
         };
         let (env, code) = handle_diagnostics_with(
             &sysfs,

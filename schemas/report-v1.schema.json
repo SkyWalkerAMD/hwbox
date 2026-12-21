@@ -1435,6 +1435,10 @@
         "records_found": {
           "type": "integer",
           "minimum": 0
+        },
+        "collector_status": {
+          "type": ["string", "null"],
+          "enum": ["timeout_isolated", null]
         }
       }
     },

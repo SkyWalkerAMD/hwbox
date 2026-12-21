@@ -1,5 +1,6 @@
 //! Isolated OS, sysfs, and Linux `ioctl` access layer (the ONLY crate permitted to use `unsafe`).
 
+pub mod amd_gpu;
 pub mod chipset_reset;
 pub mod cmd_exec;
 pub mod fs_atomic;

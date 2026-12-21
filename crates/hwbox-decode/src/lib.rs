@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
+pub mod amd_gpu;
 pub mod attribution;
+pub mod baseline_diff;
 pub mod chipset_reset;
 pub mod classifier;
 pub mod cper;
@@ -24,6 +26,7 @@ pub mod software_fault;
 pub mod sqlite_ro;
 pub mod syslog_hist;
 pub mod taint;
+pub mod time_window;
 pub mod timeline;
 pub mod turbostat;
 pub mod watchdog;

@@ -70,6 +70,7 @@ pub enum HistoricalLogKind {
     PowerLimit,
     NvidiaXid,
     NvidiaFallenOffBus,
+    AmdgpuRas,
     WatchdogReset,
 }
 
@@ -615,6 +616,18 @@ fn classify_historical_log_line(body: &str) -> Option<(HistoricalLogKind, String
             HistoricalLogKind::NvidiaXid,
             format!("nvidia:xid:{xid}:{bdf}"),
         ));
+    }
+
+    // 2b. AMD amdgpu RAS / GPU reset / ring timeout error.
+    if lower.contains("amdgpu") {
+        if let Some(amd_fault) = crate::amd_gpu::correlate_amdgpu_ras_log_line(body) {
+            let bdf = amd_fault.pci_bdf.unwrap_or_else(|| "unknown".to_string());
+            let block = amd_fault.ras_block.unwrap_or_else(|| "general".to_string());
+            return Some((
+                HistoricalLogKind::AmdgpuRas,
+                format!("amdgpu:{block}:{bdf}"),
+            ));
+        }
     }
 
     // 3. Thermal throttling (must precede MCE because Linux prints `mce: CPU0: Package temperature above threshold`).

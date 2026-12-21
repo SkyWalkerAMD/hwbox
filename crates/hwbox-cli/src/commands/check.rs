@@ -40,8 +40,10 @@ use crate::commands::doctor::{
     DoctorReport,
 };
 use crate::config::HwboxConfig;
+use crate::context_ingest::load_context_from_arg;
 use crate::forensics::{
-    parse_since_boots, parse_since_days, parse_timeout_ms, run_diagnostics_with_clock,
+    parse_collectors_arg, parse_since_boots, parse_since_days, parse_since_utc, parse_timeout_ms,
+    parse_until_utc, run_diagnostics_with_clock, validate_time_window_bounds,
 };
 use crate::store::{format_utc_iso8601, IncidentStore};
 
@@ -118,6 +120,8 @@ fn parse_check_args(args: &[String]) -> Result<Option<ParsedCheckArgs>, String> 
     let mut opts = CheckOptions::default();
     let mut config_path: Option<PathBuf> = None;
     let mut state_dir: Option<PathBuf> = None;
+    let mut context_json_arg: Option<String> = None;
+    let mut correlation_id_arg: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -164,6 +168,46 @@ fn parse_check_args(args: &[String]) -> Result<Option<ParsedCheckArgs>, String> 
                 .get(i)
                 .ok_or_else(|| "--since-days requires <1..365>".to_string())?;
             opts.diagnostics.since_days = parse_since_days(val)?;
+        } else if let Some(val) = arg.strip_prefix("--since-utc=") {
+            opts.diagnostics.since_utc_s = Some(parse_since_utc(val)?);
+        } else if arg == "--since-utc" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| "--since-utc requires an RFC3339 UTC timestamp".to_string())?;
+            opts.diagnostics.since_utc_s = Some(parse_since_utc(val)?);
+        } else if let Some(val) = arg.strip_prefix("--until-utc=") {
+            opts.diagnostics.until_utc_s = Some(parse_until_utc(val)?);
+        } else if arg == "--until-utc" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| "--until-utc requires an RFC3339 UTC timestamp".to_string())?;
+            opts.diagnostics.until_utc_s = Some(parse_until_utc(val)?);
+        } else if let Some(val) = arg.strip_prefix("--collectors=") {
+            opts.diagnostics.collector_filter = Some(parse_collectors_arg(val)?);
+        } else if arg == "--collectors" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| "--collectors requires a comma-separated list".to_string())?;
+            opts.diagnostics.collector_filter = Some(parse_collectors_arg(val)?);
+        } else if let Some(val) = arg.strip_prefix("--context-json=") {
+            context_json_arg = Some(val.to_string());
+        } else if arg == "--context-json" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| "--context-json requires a file path or inline JSON".to_string())?;
+            context_json_arg = Some(val.clone());
+        } else if let Some(val) = arg.strip_prefix("--correlation-id=") {
+            correlation_id_arg = Some(val.to_string());
+        } else if arg == "--correlation-id" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| "--correlation-id requires an identifier".to_string())?;
+            correlation_id_arg = Some(val.clone());
         } else if let Some(val) = arg.strip_prefix("--collector-timeout=") {
             opts.diagnostics.collector_timeout_ms = parse_timeout_ms(
                 val,
@@ -232,6 +276,10 @@ fn parse_check_args(args: &[String]) -> Result<Option<ParsedCheckArgs>, String> 
         }
         i += 1;
     }
+
+    validate_time_window_bounds(opts.diagnostics.since_utc_s, opts.diagnostics.until_utc_s)?;
+    opts.diagnostics.context =
+        load_context_from_arg(context_json_arg.as_deref(), correlation_id_arg.as_deref())?;
 
     Ok(Some(ParsedCheckArgs {
         opts,
@@ -1960,7 +2008,7 @@ mod tests {
         let hr = exec.report.host_resources.as_ref().expect("host_resources");
         assert_eq!(hr.avail_mem_mib, 24_576);
         assert_eq!(hr.avail_disk_mib, 150_000);
-        assert_eq!(exec.report.collectors.len(), 17);
+        assert_eq!(exec.report.collectors.len(), 18);
         assert_eq!(
             exec.report.collectors["journald_history"].status,
             hwbox_proto::diagnostics::CollectorHealthStatus::PermissionDenied

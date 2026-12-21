@@ -2,6 +2,7 @@
 
 pub mod analyze;
 pub mod api;
+pub(crate) mod api_grab;
 pub mod bundle;
 pub mod check;
 pub mod collect;
@@ -65,11 +66,16 @@ USAGE:
 QUICK COMMANDS (Recommended):
     grab     [-o PATH] [--last <0..10>] [--no-full-ring] [--no-collect] [--redact|--raw-id]
              [--history] [--since-boots <1..50>] [--since-days <1..365>]
+             [--since-utc <RFC3339>] [--until-utc <RFC3339>] [--collectors <LIST>]
+             [--max-archive-bytes <SIZE>] [--neutral-root <NAME>]
+             [--context-json <PATH|JSON>] [--correlation-id <ID>]
              [--collector-timeout <sec|Ns|Nms>] [--total-timeout <sec|Ns|Nms>]
              [-q|--quiet] [--json] [--config PATH] [--state-dir DIR]
              One-command support capture (live snapshot + recent incidents + full ring + boot history + terminal card)
     check    [-n|--frames <0..20>] [--test-providers] [-v|--verbose] [--strict] [--json]
              [--history] [--since-boots <1..50>] [--since-days <1..365>]
+             [--since-utc <RFC3339>] [--until-utc <RFC3339>] [--collectors <LIST>]
+             [--context-json <PATH|JSON>] [--correlation-id <ID>]
              [--collector-timeout <sec|Ns|Nms>] [--total-timeout <sec|Ns|Nms>]
              [--config PATH] [--state-dir DIR]
              One-command read-only health dashboard (watch ring, live tail frames, latest incident, doctor warnings)
@@ -99,9 +105,12 @@ CORE & ADVANCED COMMANDS:
              [--ring-size-mib <N>] [--max-hosts <N>] [--rate-limit-pps <N>] [--max-packets <N>]
              Receive authenticated remote UDP blackbox packets into per-host ring files
     api      <action> --api <V> [--request-id ID] [--incident ID] [--limit N] [--history]
-             [--since-boots <1..50>] [--since-days <1..365>] [--collector-timeout <sec|Ns|Nms>]
+             [--since-boots <1..50>] [--since-days <1..365>] [--since-utc <RFC3339>]
+             [--until-utc <RFC3339>] [--collectors <LIST>] [--since-baseline <FILE>]
+             [--context-json <PATH|JSON>] [--correlation-id <ID>] [--max-archive-bytes <SIZE>]
+             [--neutral-root <NAME>] [-o PATH] [--collector-timeout <sec|Ns|Nms>]
              [--total-timeout <sec|Ns|Nms>] [--state-dir DIR]
-             Zero-stderr machine-readable JSON interface (version|status|latest|list|report|diagnostics)
+             Zero-stderr machine-readable JSON interface (version|status|latest|list|report|diagnostics|grab)
     version  Print {PRODUCT_NAME} version information
 
 OPTIONS:

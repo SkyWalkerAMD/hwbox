@@ -1,5 +1,5 @@
 Name:           hwbox
-Version:        0.7.0
+Version:        0.8.0
 Release:        1%{?dist}
 Summary:        Read-only Linux hardware fault blackbox and reboot root-cause analyzer
 
@@ -128,7 +128,7 @@ fi
 
 %files
 %license LICENSE
-%doc README.md README.zh-CN.md CHANGELOG.md docs/ARCHITECTURE.md docs/BIOS-GUIDE.md docs/PROVIDER-PROTOCOL.md docs/API.md docs/INTEGRATION-CONTRACT-0.7.0.md
+%doc README.md README.zh-CN.md CHANGELOG.md docs/ARCHITECTURE.md docs/BIOS-GUIDE.md docs/PROVIDER-PROTOCOL.md docs/API.md docs/INTEGRATION-CONTRACT-0.7.0.md docs/INTEGRATION-CONTRACT-0.8.0.md
 %{_bindir}/hwbox
 %{_unitdir}/hwbox-collect.service
 %{_unitdir}/hwbox-watch.service
@@ -149,6 +149,28 @@ fi
 %dir %attr(0750, root, root) %{_sharedstatedir}/hwbox/receiver
 
 %changelog
+* Mon Dec 21 2026 hwbox Maintainers <maintainers@example.invalid> - 0.8.0-1
+- Add RFC3339 UTC exact time-window filtering (`--since-utc`, `--until-utc`)
+  across journald, rotated syslog, rasdaemon, IPMI SEL, and GPU Xid events,
+  fixing clock injection in `hist_logs`.
+- Add native archive byte-budget enforcement (`grab --max-archive-bytes`) with
+  deterministic priority-tiered head+tail text truncation and structured
+  `truncation_report` in `manifest.json`.
+- Add `hwbox api grab --api 1` (`mode = "rw"`, 0 stderr) and `--neutral-root`
+  safe single-segment neutral archive root & brand-free output mode with
+  anti-traversal/anti-symlink archive verification.
+- Add targeted collector allowlists and built-in fast groups (`--collectors`,
+  including `fast`, `stress_fast`, `gpu`, `pcie`, `edac`, `sel`, `thermal`)
+  recording `requested_collectors` and `skipped_collectors`.
+- Add bounded, sanitized stress-batch context injection (`--context-json`,
+  `--correlation-id`) and incremental baseline delta engine (`api diagnostics
+  --since-baseline`) handling counter resets and reboots.
+- Add pure read-only AMD `amdgpu` sysfs/RAS collector (18th canonical collector)
+  with server BMC integrated GPU filtering (ASPEED/Matrox/SMI/HiSilicon/ATI
+  ES1000/Rage XL) and harden subprocess execution with Unix process-group
+  isolation (`setpgid`, `SIGTERM` -> `SIGKILL`, non-blocking D-state detach,
+  `collector_status=timeout_isolated`).
+
 * Tue Dec 15 2026 hwbox Maintainers <maintainers@example.invalid> - 0.7.0-1
 - Add pre-install historical fault forensics (`--history` / `--include-pre-install`,
   `--since-boots`, `--since-days`, `--collector-timeout`, `--total-timeout`) and

@@ -4,6 +4,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::baseline_delta::BaselineDeltaV1;
+use crate::collector_filter::CollectorFilter;
+use crate::context::BatchContextV1;
 use crate::fault::Severity;
 
 /// Canonical schema identifier for standalone [`DiagnosticsSummaryV1`] documents.
@@ -84,6 +87,11 @@ pub struct CollectorHealth {
     pub duration_ms: u64,
     #[serde(default)]
     pub records_found: u64,
+    /// Optional granular isolation status (e.g. `"timeout_isolated"` when a timed-out subprocess
+    /// process group was isolated/terminated without hanging `hwbox`). Omitted when unset for
+    /// 100% v0.7.0 JSON parity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collector_status: Option<String>,
 }
 
 impl CollectorHealth {
@@ -93,6 +101,7 @@ impl CollectorHealth {
             detail: detail.into(),
             duration_ms: 0,
             records_found: 0,
+            collector_status: None,
         }
     }
 
@@ -107,6 +116,7 @@ impl CollectorHealth {
             detail: detail.into(),
             duration_ms,
             records_found,
+            collector_status: None,
         }
     }
 
@@ -117,6 +127,11 @@ impl CollectorHealth {
             duration_ms,
             records_found,
         )
+    }
+
+    pub fn with_collector_status(mut self, collector_status: impl Into<String>) -> Self {
+        self.collector_status = Some(collector_status.into());
+        self
     }
 }
 
@@ -292,14 +307,23 @@ pub struct DiagnosticFault {
     pub suggested_action: String,
 }
 
-/// Shared execution parameters controlling historical lookback and per-collector/total timeouts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Shared execution parameters controlling historical lookback, UTC time windows, targeted
+/// collector allowlists, batch context, and per-collector/total timeouts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagnosticsOptions {
     pub history_included: bool,
     pub since_boots: u32,
     pub since_days: u32,
     pub collector_timeout_ms: u64,
     pub total_timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_utc_s: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_utc_s: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collector_filter: Option<CollectorFilter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<BatchContextV1>,
 }
 
 impl Default for DiagnosticsOptions {
@@ -310,12 +334,16 @@ impl Default for DiagnosticsOptions {
             since_days: DEFAULT_SINCE_DAYS,
             collector_timeout_ms: DEFAULT_COLLECTOR_TIMEOUT_MS,
             total_timeout_ms: DEFAULT_TOTAL_TIMEOUT_MS,
+            since_utc_s: None,
+            until_utc_s: None,
+            collector_filter: None,
+            context: None,
         }
     }
 }
 
 /// Standalone read-only diagnostic summary (`diagnostics-v1`), emitted by `hwbox api diagnostics`
-/// and shared across v0.7.0 forensic workflows.
+/// and shared across v0.7.0+ forensic workflows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagnosticsSummaryV1 {
     pub schema_version: String,
@@ -335,6 +363,20 @@ pub struct DiagnosticsSummaryV1 {
     pub boot_history: Vec<BootHistoryEntry>,
     #[serde(default)]
     pub fault_timeline: Vec<DiagnosticFault>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_utc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_utc: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requested_collectors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_collectors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<BatchContextV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_delta: Option<BaselineDeltaV1>,
 }
 
 #[cfg(test)]
@@ -568,6 +610,13 @@ mod tests {
                 probable_cause: "Uncorrectable hardware error or kernel fault".to_string(),
                 suggested_action: "Correlate MCA bank and pstore stack trace".to_string(),
             }],
+            since_utc: None,
+            until_utc: None,
+            requested_collectors: Vec::new(),
+            skipped_collectors: Vec::new(),
+            correlation_id: None,
+            context: None,
+            baseline_delta: None,
         };
 
         let raw = serde_json::to_string(&summary).expect("serialize DiagnosticsSummaryV1");

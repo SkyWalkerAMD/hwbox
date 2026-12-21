@@ -22,8 +22,9 @@ use serde_json::{json, Value};
 
 static E2E_V070_SEQ: AtomicU64 = AtomicU64::new(1);
 
-const CANONICAL_COLLECTORS: [&str; 17] = [
+const CANONICAL_COLLECTORS: [&str; 18] = [
     "acpi_bert",
+    "amd_gpu",
     "bmc_sel",
     "boot_history",
     "edac_sysfs",
@@ -674,7 +675,7 @@ fn assert_all_17_collectors_present(collectors_obj: &serde_json::Map<String, Val
     let expected: BTreeSet<&str> = CANONICAL_COLLECTORS.iter().copied().collect();
     assert_eq!(
         actual, expected,
-        "collector map must contain exact 17 canonical keys"
+        "collector map must contain exact 18 canonical keys (17 v0.7.0 + amd_gpu)"
     );
 }
 
@@ -1080,14 +1081,19 @@ SMART Self-test log structure revision number 1\n\
         data["collectors"]
     );
 
-    // Exact 17 canonical collectors present and all ok
+    // Exact 18 canonical collectors present: all 17 v0.7.0 collectors ok, amd_gpu not_supported on NVIDIA-only fixture
     let collectors = data["collectors"].as_object().expect("collectors map");
     assert_all_17_collectors_present(collectors);
     for (name, c) in collectors {
+        let expected_status = if name == "amd_gpu" {
+            "not_supported"
+        } else {
+            "ok"
+        };
         assert_eq!(
             c["status"].as_str(),
-            Some("ok"),
-            "expected collector '{name}' to be ok in happy path, got: {c}"
+            Some(expected_status),
+            "expected collector '{name}' to be {expected_status} in happy path, got: {c}"
         );
     }
 

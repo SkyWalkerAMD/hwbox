@@ -80,6 +80,44 @@
       "items": {
         "type": "string"
       }
+    },
+    "neutral_root": {
+      "oneOf": [
+        { "type": "null" },
+        { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" }
+      ]
+    },
+    "truncation_report": {
+      "oneOf": [
+        { "type": "null" },
+        { "$ref": "#/definitions/TruncationReportV1" }
+      ]
+    },
+    "requested_collectors": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "skipped_collectors": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "correlation_id": {
+      "oneOf": [
+        { "type": "null" },
+        { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,128}$" }
+      ]
+    },
+    "context": {
+      "oneOf": [
+        { "type": "null" },
+        { "$ref": "#/definitions/BatchContextV1" }
+      ]
     }
   },
   "definitions": {
@@ -132,6 +170,117 @@
         "relative_dir": {
           "type": "string",
           "minLength": 1
+        }
+      }
+    },
+    "TruncationAction": {
+      "type": "string",
+      "enum": [
+        "head_tail_truncated",
+        "dropped",
+        "compacted"
+      ]
+    },
+    "TruncatedEntryV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "action",
+        "tier",
+        "original_bytes",
+        "retained_bytes",
+        "reason"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "action": {
+          "$ref": "#/definitions/TruncationAction"
+        },
+        "tier": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3
+        },
+        "original_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "retained_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reason": {
+          "type": "string"
+        }
+      }
+    },
+    "TruncationReportV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "budget_bytes",
+        "estimated_uncompressed_before_bytes",
+        "final_archive_bytes",
+        "truncated",
+        "dropped_count",
+        "truncated_count",
+        "entries"
+      ],
+      "properties": {
+        "budget_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "estimated_uncompressed_before_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "final_archive_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "dropped_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "truncated_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/TruncatedEntryV1"
+          }
+        }
+      }
+    },
+    "BatchContextV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "correlation_id": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,128}$" }
+          ]
+        },
+        "fields": {
+          "type": "object"
+        },
+        "redacted_keys": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
         }
       }
     }

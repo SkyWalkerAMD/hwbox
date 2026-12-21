@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 use hwbox_proto::{CollectorHealth, CollectorHealthStatus, HostResourcesV1};
 use serde::Deserialize;
 
-use crate::cmd_exec::{os_error_to_collector_health, run_command_with_fixture};
+use crate::cmd_exec::{
+    os_error_to_collector_health, run_command_isolated_with_fixture, IsolatedExecError,
+};
 use crate::traits::{OsError, SysfsAccess};
 
 /// Hard upper bound (512 KiB) on captured `last -x -F` stdout.
@@ -354,14 +356,15 @@ pub fn probe_host_resources(
 }
 
 /// Probe recent reboot and shutdown events using EL7-compatible `last -x -F -n 40 reboot shutdown`
-/// (or deterministic fixture `hwbox_fixture/cmd/last_x.{json,txt}`).
+/// (or deterministic fixture `hwbox_fixture/cmd/last_x.{json,txt}`), preserving
+/// [`IsolatedExecError`] timeout-isolation metadata.
 ///
 /// Strictly avoids `--time-format iso` (absent on EL7 `sysvinit-tools` `last`).
-pub fn probe_last_x_reboots(
+pub fn probe_last_x_reboots_isolated(
     sysfs_root: Option<&Path>,
     timeout: Duration,
-) -> Result<String, OsError> {
-    let output = run_command_with_fixture(
+) -> Result<String, IsolatedExecError> {
+    let output = run_command_isolated_with_fixture(
         sysfs_root,
         "last_x",
         "last",
@@ -377,16 +380,31 @@ pub fn probe_last_x_reboots(
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     let lower = stderr.to_ascii_lowercase();
     if lower.contains("permission denied") {
-        return Err(OsError::PermissionDenied(format!("last -x: {stderr}")));
+        return Err(IsolatedExecError::Os(OsError::PermissionDenied(format!(
+            "last -x: {stderr}"
+        ))));
     }
     if lower.contains("no such file") || lower.contains("not found") {
-        return Err(OsError::NotFound(format!("last -x: {stderr}")));
+        return Err(IsolatedExecError::Os(OsError::NotFound(format!(
+            "last -x: {stderr}"
+        ))));
     }
 
-    Err(OsError::Io(format!(
+    Err(IsolatedExecError::Os(OsError::Io(format!(
         "last -x exited with {:?}: {stderr}",
         output.exit_code
-    )))
+    ))))
+}
+
+/// Probe recent reboot and shutdown events using EL7-compatible `last -x -F -n 40 reboot shutdown`
+/// (or deterministic fixture `hwbox_fixture/cmd/last_x.{json,txt}`).
+///
+/// Strictly avoids `--time-format iso` (absent on EL7 `sysvinit-tools` `last`).
+pub fn probe_last_x_reboots(
+    sysfs_root: Option<&Path>,
+    timeout: Duration,
+) -> Result<String, OsError> {
+    probe_last_x_reboots_isolated(sysfs_root, timeout).map_err(IsolatedExecError::into_os_error)
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 
 `hwbox api` provides a deterministic, automation-safe JSON interface over stdout for orchestration tools, monitoring agents, and fleet collectors.
 
-The authoritative Draft-07 JSON Schemas are [`schemas/hwbox-api-v1.schema.json`](../schemas/hwbox-api-v1.schema.json) and [`schemas/diagnostics-v1.schema.json`](../schemas/diagnostics-v1.schema.json). For downstream node agent integration guidance, see [`docs/INTEGRATION-CONTRACT-0.7.0.md`](INTEGRATION-CONTRACT-0.7.0.md).
+The authoritative Draft-07 JSON Schemas are [`schemas/hwbox-api-v1.schema.json`](../schemas/hwbox-api-v1.schema.json), [`schemas/diagnostics-v1.schema.json`](../schemas/diagnostics-v1.schema.json), and [`schemas/grab-manifest-v1.schema.json`](../schemas/grab-manifest-v1.schema.json). For downstream node agent integration guidance, see [`docs/INTEGRATION-CONTRACT-0.8.0.md`](INTEGRATION-CONTRACT-0.8.0.md) (superseding [`docs/INTEGRATION-CONTRACT-0.7.0.md`](INTEGRATION-CONTRACT-0.7.0.md) while maintaining 100% v0.7.0 backward compatibility).
 
 ---
 
@@ -11,13 +11,18 @@ The authoritative Draft-07 JSON Schemas are [`schemas/hwbox-api-v1.schema.json`]
 ```text
 hwbox api <action> --api <V> [--request-id <ID>] [--incident <ID>] [--limit <N>] [--state-dir <DIR>]
           [--history|--include-pre-install] [--since-boots <1..50>] [--since-days <1..365>]
+          [--since-utc <RFC3339>] [--until-utc <RFC3339>] [--collectors <LIST>]
+          [--since-baseline <FILE>] [--context-json <PATH|JSON>] [--correlation-id <ID>]
+          [--max-archive-bytes <SIZE>] [--neutral-root <NAME>] [-o <PATH>] [--last <0..10>]
+          [--no-full-ring] [--no-collect] [--redact|--raw-id]
           [--collector-timeout <sec|Ns|Nms>] [--total-timeout <sec|Ns|Nms>]
 ```
 
 Supported actions:
 - `version`
 - `status`
-- `diagnostics` *(v0.7.0+)*
+- `diagnostics` *(v0.7.0+; extended in v0.8.0 with `--since-utc`, `--until-utc`, `--collectors`, `--since-baseline`, `--context-json`, `--correlation-id`)*
+- `grab` *(v0.8.0+, `mode = "rw"`, 0 stderr; supports `--max-archive-bytes`, `--neutral-root`, `--collectors`, `--context-json`, `--correlation-id`)*
 - `latest`
 - `list`
 - `report`
@@ -42,7 +47,7 @@ Supported actions:
 - Required on all `hwbox api` invocations.
 - Must be a positive base-10 integer with **no leading zeros** (`1`, `2`, `10` are syntactically valid; `0`, `01`, `-1`, `""`, `1a` fail with `error.code = "usage"`).
 - **`version` action**: Accepts any syntactically valid positive integer `V` and always returns `ok: true` with `data: {"api_versions": [1]}` so callers can negotiate versions without failing.
-- **All other actions (`status`, `diagnostics`, `latest`, `list`, `report`)**: Require `V == 1`; any other valid positive integer returns `ok: false` with `error.code = "unsupported_api_version"`.
+- **All other actions (`status`, `diagnostics`, `grab`, `latest`, `list`, `report`)**: Require `V == 1`; any other valid positive integer returns `ok: false` with `error.code = "unsupported_api_version"`.
 
 ### `--request-id <ID>`
 - Optional caller-supplied correlation token.
@@ -64,7 +69,7 @@ Every response is a JSON object with the following fields:
 | `product` | string | Always `"hwbox"` |
 | `product_version` | string | Package SemVer string (e.g. `"0.7.0"`) |
 | `request_id` | string \| null | Validated `--request-id` or `null` |
-| `mode` | string | `"ro"` (schema also reserves `"rw"` for future mutating endpoints) |
+| `mode` | string | `"ro"` for read-only actions (`version`, `status`, `diagnostics`, `latest`, `list`, `report`); `"rw"` for `grab` (`v0.8.0+`) |
 | `data` | any JSON value | **Required** when `ok == true`; **omitted (forbidden)** when `ok == false` |
 | `error` | `ApiError` object | **Required** when `ok == false`; **omitted (forbidden)** when `ok == true` |
 
@@ -130,14 +135,14 @@ Absent ring example:
 {"api":1,"action":"status","ok":true,"product":"hwbox","product_version":"0.7.0","request_id":"status-check","mode":"ro","data":{"state_dir":"/var/lib/hwbox","incident_count":0,"latest_incident_id":null,"ring_exists":false,"ring_valid_frames":0,"last_seq":null,"last_frame_age_s":null,"active_provider_kind":null,"provider_state":null}}
 ```
 
-### `diagnostics` *(v0.7.0+)*
+### `diagnostics` *(v0.7.0+; extended in v0.8.0)*
 
-Runs the unified read-only host resource probe, 17-collector capability/health scan, and (when `--history` / `--include-pre-install` is passed) bounded pre-install historical fault forensics, returning a `DiagnosticsSummaryV1` payload (`schema_version: "diagnostics-v1"`, schema [`schemas/diagnostics-v1.schema.json`](../schemas/diagnostics-v1.schema.json)).
+Runs the unified read-only host resource probe, 18-collector capability/health scan (`17` v0.7.0 collectors plus `amd_gpu` in v0.8.0), and (when `--history` / `--include-pre-install` is passed) bounded pre-install historical fault forensics, returning a `DiagnosticsSummaryV1` payload (`schema_version: "diagnostics-v1"`, schema [`schemas/diagnostics-v1.schema.json`](../schemas/diagnostics-v1.schema.json)).
 
 - **Recommended primary live health probe**: Unlike `api latest` (which exits `1` before any stored incident exists) or `check --strict` (which exits `2` on fresh hosts without a running ring), `hwbox api diagnostics --api 1` always succeeds with **exit code `0`** (`ok: true`, 0 stderr) on valid flags — even when one or more collectors encounter `permission_denied`, `timeout`, or `error` (`partial_degraded: true`).
 - **Fast baseline (0 subprocesses)** vs **full pre-install history (`--history` / `--include-pre-install`)**:
   - Defaults: `--since-boots 5` (`1..=50`), `--since-days 30` (`1..=365`), `--collector-timeout 5` (`500 ms`..=`60 s`), `--total-timeout 20` (`1 s`..=`300 s`). Bare integers parse as **seconds**; `Ns` and `Nms` suffixes are also accepted.
-  - See [`docs/INTEGRATION-CONTRACT-0.7.0.md`](INTEGRATION-CONTRACT-0.7.0.md) for the full 17-collector key list, 6-state degradation table, read-only security guarantees, EL7 notes, and complete annotated JSON example.
+  - See [`docs/INTEGRATION-CONTRACT-0.8.0.md`](INTEGRATION-CONTRACT-0.8.0.md) (and [`docs/INTEGRATION-CONTRACT-0.7.0.md`](INTEGRATION-CONTRACT-0.7.0.md) for the v0.7.0 baseline) for the full 18-collector key list, 6-state degradation table, v0.8.0 stress-forensics flags, read-only security guarantees, and EL7 notes.
 
 ```bash
 # Fast baseline probe (zero subprocesses)
@@ -208,7 +213,7 @@ In addition to `hwbox api`, `v0.6.0` introduces two automation-friendly single-l
 
 - **Schema**: [`schemas/check-report-v1.schema.json`](../schemas/check-report-v1.schema.json) (`schema_version: 1`)
 - **Transport**: Emits a single-line compact `CheckReportV1` JSON object to `stdout` with **0 bytes to `stderr`** on completion.
-- **v0.7.0+ Extensions**: Always attaches accurate `host_resources` and the 17-key `collectors` map (preserving **0 subprocesses** when neither `--history` nor `--test-providers` is passed). Passing `--history` (`--include-pre-install`) along with optional `--since-boots`, `--since-days`, `--collector-timeout`, and `--total-timeout` additionally populates `boot_history` and the deduplicated `fault_timeline` (all four fields are optional/additive for `v0.6.0` compatibility).
+- **v0.7.0+ / v0.8.0 Extensions**: Always attaches accurate `host_resources` and the canonical 18-key `collectors` map (17 v0.7.0 keys + `amd_gpu` in v0.8.0; preserving **0 subprocesses** when neither `--history` nor `--test-providers` is passed). Passing `--history` (`--include-pre-install`) along with optional `--since-boots`, `--since-days`, `--since-utc`, `--until-utc`, `--collectors`, `--collector-timeout`, and `--total-timeout` additionally populates `boot_history` and the deduplicated `fault_timeline` (all additive for `v0.6.0`/`v0.7.0` compatibility).
 - **Safety Guarantees**: Strictly read-only (zero writes to `state_dir`), **0 subprocesses** unless `--history` or `--test-providers` is passed, and **0 `open()`/`read()` syscalls on `remote_udp.psk_file`**.
 - **Exit Codes**:
   - `0` — Normal completion (even if individual forensic collectors degrade), or `--strict` passed with `strict_ok == true`.

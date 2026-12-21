@@ -1,10 +1,12 @@
 //! Bounded read-only subprocess execution, deterministic fixture overrides, and shared
 //! wall-clock timeout budgeting.
 
+use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use hwbox_proto::{CollectorHealth, CollectorHealthStatus};
@@ -15,6 +17,25 @@ use crate::traits::{OsError, SysfsAccess};
 
 /// Default hard upper bound (64 KiB) on captured subprocess stderr bytes.
 pub const DEFAULT_MAX_STDERR_BYTES: usize = 64 * 1024;
+
+/// Collector sub-status tag emitted when a timed-out subprocess is isolated via process-group
+/// termination (or detached if stuck in uninterruptible kernel D-state).
+pub const COLLECTOR_STATUS_TIMEOUT_ISOLATED: &str = "timeout_isolated";
+
+/// Default grace period (milliseconds) after sending `SIGTERM` to a timed-out process group
+/// before escalating to `SIGKILL`.
+pub const DEFAULT_SIGTERM_GRACE_MS: u64 = 200;
+
+/// Default reap polling window (milliseconds) after `SIGKILL` before detaching an unkillable
+/// (`TASK_UNINTERRUPTIBLE` / D-state) child without blocking.
+pub const DEFAULT_SIGKILL_REAP_MS: u64 = 250;
+
+/// Poll interval used while waiting on a child process or reaping after signal delivery.
+const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Maximum wait window to drain stdout/stderr reader channels after normal child exit so an
+/// orphaned grandchild holding inherited pipe FDs open cannot hang collection.
+const NORMAL_EXIT_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Maximum fixture file size (16 MiB) accepted from `<root>/hwbox_fixture/cmd/`.
 const MAX_FIXTURE_CMD_BYTES: u64 = 16 * 1024 * 1024;
@@ -81,6 +102,69 @@ impl CommandOutput {
     }
 }
 
+/// Structured diagnostic report produced when a subprocess times out and undergoes process-group
+/// isolation (`SIGTERM` -> `SIGKILL` -> non-blocking D-state detach).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimeoutIsolationReport {
+    pub op_name: &'static str,
+    pub pgid: Option<u32>,
+    pub sent_sigterm: bool,
+    pub escalated_sigkill: bool,
+    pub reaped: bool,
+    pub elapsed_ms: u64,
+}
+
+impl fmt::Display for TimeoutIsolationReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "timeout during {} (collector_status={}, pgid={:?}, sigterm={}, sigkill={}, reaped={}, elapsed_ms={})",
+            self.op_name,
+            COLLECTOR_STATUS_TIMEOUT_ISOLATED,
+            self.pgid,
+            self.sent_sigterm,
+            self.escalated_sigkill,
+            self.reaped,
+            self.elapsed_ms,
+        )
+    }
+}
+
+/// Error type returned by hardened process-group isolated subprocess execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IsolatedExecError {
+    TimeoutIsolated(TimeoutIsolationReport),
+    Os(OsError),
+}
+
+impl fmt::Display for IsolatedExecError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TimeoutIsolated(report) => fmt::Display::fmt(report, f),
+            Self::Os(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl std::error::Error for IsolatedExecError {}
+
+impl From<OsError> for IsolatedExecError {
+    fn from(err: OsError) -> Self {
+        Self::Os(err)
+    }
+}
+
+impl IsolatedExecError {
+    /// Convert into the legacy [`OsError`] representation, mapping [`Self::TimeoutIsolated`] to
+    /// [`OsError::Timeout`].
+    pub fn into_os_error(self) -> OsError {
+        match self {
+            Self::TimeoutIsolated(report) => OsError::Timeout(report.op_name),
+            Self::Os(err) => err,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct FixtureCmdJson {
     #[serde(default, alias = "error")]
@@ -97,6 +181,14 @@ struct FixtureCmdJson {
     truncated: bool,
     #[serde(default)]
     duration_ms: u64,
+    #[serde(default)]
+    pgid: Option<u32>,
+    #[serde(default)]
+    sent_sigterm: Option<bool>,
+    #[serde(default)]
+    escalated_sigkill: Option<bool>,
+    #[serde(default)]
+    reaped: Option<bool>,
 }
 
 /// Map a command/fixture name to a static label suitable for `OsError::Timeout` /
@@ -121,6 +213,10 @@ pub(crate) fn static_program_label(name: &str) -> &'static str {
         "nvme"
     } else if lower.starts_with("nvidia-smi") || lower.starts_with("nvidia_smi") {
         "nvidia-smi"
+    } else if lower.starts_with("rocm-smi") || lower.starts_with("rocm_smi") {
+        "rocm-smi"
+    } else if lower.starts_with("amd-smi") || lower.starts_with("amd_smi") {
+        "amd-smi"
     } else {
         "command"
     }
@@ -191,9 +287,14 @@ fn read_regular_fixture_file(path: &Path) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-fn parse_fixture_cmd_json(sanitized: &str, raw: &[u8]) -> Result<CommandOutput, OsError> {
+fn parse_fixture_cmd_json_isolated(
+    sanitized: &str,
+    raw: &[u8],
+) -> Result<CommandOutput, IsolatedExecError> {
     let parsed: FixtureCmdJson = serde_json::from_slice(raw).map_err(|err| {
-        OsError::InvalidResponse(format!("invalid fixture json for {sanitized}: {err}"))
+        IsolatedExecError::Os(OsError::InvalidResponse(format!(
+            "invalid fixture json for {sanitized}: {err}"
+        )))
     })?;
     let status_norm = parsed
         .status
@@ -209,33 +310,43 @@ fn parse_fixture_cmd_json(sanitized: &str, raw: &[u8]) -> Result<CommandOutput, 
             truncated: parsed.truncated,
             duration_ms: parsed.duration_ms,
         }),
-        "timeout" => Err(OsError::Timeout(static_program_label(sanitized))),
-        "permission_denied" | "eacces" => Err(OsError::PermissionDenied(
-            parsed.detail.unwrap_or_else(|| sanitized.to_string()),
-        )),
-        "not_found" | "enoent" => Err(OsError::NotFound(
-            parsed.detail.unwrap_or_else(|| sanitized.to_string()),
-        )),
-        "unsupported" | "not_supported" => Err(OsError::UnsupportedPlatform(static_program_label(
-            sanitized,
+        "timeout_isolated" => Err(IsolatedExecError::TimeoutIsolated(TimeoutIsolationReport {
+            op_name: static_program_label(sanitized),
+            pgid: parsed.pgid,
+            sent_sigterm: parsed.sent_sigterm.unwrap_or(true),
+            escalated_sigkill: parsed.escalated_sigkill.unwrap_or(true),
+            reaped: parsed.reaped.unwrap_or(false),
+            elapsed_ms: parsed.duration_ms,
+        })),
+        "timeout" => Err(IsolatedExecError::Os(OsError::Timeout(
+            static_program_label(sanitized),
         ))),
-        "error" | "io" => {
-            Err(OsError::Io(parsed.detail.unwrap_or_else(|| {
-                format!("simulated command error for {sanitized}")
-            })))
-        }
-        other => Err(OsError::InvalidResponse(format!(
+        "permission_denied" | "eacces" => Err(IsolatedExecError::Os(OsError::PermissionDenied(
+            parsed.detail.unwrap_or_else(|| sanitized.to_string()),
+        ))),
+        "not_found" | "enoent" => Err(IsolatedExecError::Os(OsError::NotFound(
+            parsed.detail.unwrap_or_else(|| sanitized.to_string()),
+        ))),
+        "unsupported" | "not_supported" => Err(IsolatedExecError::Os(
+            OsError::UnsupportedPlatform(static_program_label(sanitized)),
+        )),
+        "error" | "io" => Err(IsolatedExecError::Os(OsError::Io(
+            parsed
+                .detail
+                .unwrap_or_else(|| format!("simulated command error for {sanitized}")),
+        ))),
+        other => Err(IsolatedExecError::Os(OsError::InvalidResponse(format!(
             "unknown fixture status '{other}' for {sanitized}"
-        ))),
+        )))),
     }
 }
 
 /// Look up a deterministic command fixture through [`SysfsAccess`] at
-/// `hwbox_fixture/cmd/<sanitized_key>.{json,txt}`.
-pub fn fixture_cmd_override_sysfs(
+/// `hwbox_fixture/cmd/<sanitized_key>.{json,txt}` preserving [`IsolatedExecError`] semantics.
+pub fn fixture_cmd_override_sysfs_isolated(
     sysfs: &dyn SysfsAccess,
     key: &str,
-) -> Option<Result<CommandOutput, OsError>> {
+) -> Option<Result<CommandOutput, IsolatedExecError>> {
     let sanitized = sanitize_fixture_key(key);
     if sanitized.is_empty() {
         return None;
@@ -243,7 +354,7 @@ pub fn fixture_cmd_override_sysfs(
 
     let json_rel = format!("hwbox_fixture/cmd/{sanitized}.json");
     if let Ok(raw) = sysfs.read_bytes(&json_rel) {
-        return Some(parse_fixture_cmd_json(&sanitized, &raw));
+        return Some(parse_fixture_cmd_json_isolated(&sanitized, &raw));
     }
 
     let txt_rel = format!("hwbox_fixture/cmd/{sanitized}.txt");
@@ -260,15 +371,22 @@ pub fn fixture_cmd_override_sysfs(
     None
 }
 
-/// Look up a deterministic command fixture at `<root>/hwbox_fixture/cmd/<sanitized_key>.{json,txt}`.
-///
-/// When `root` is `None`, falls back to `HWBOX_SYSFS_ROOT` if set and non-empty. Supports both
-/// `.json` (simulating `ok`, `timeout`, `permission_denied`, `not_found`, `unsupported`, `error`,
-/// custom `exit_code`, `stderr`, `truncated`, `duration_ms`) and `.txt` (raw stdout, exit code 0).
-pub fn fixture_cmd_override(
-    root: Option<&Path>,
+/// Look up a deterministic command fixture through [`SysfsAccess`] at
+/// `hwbox_fixture/cmd/<sanitized_key>.{json,txt}`.
+pub fn fixture_cmd_override_sysfs(
+    sysfs: &dyn SysfsAccess,
     key: &str,
 ) -> Option<Result<CommandOutput, OsError>> {
+    fixture_cmd_override_sysfs_isolated(sysfs, key)
+        .map(|res| res.map_err(IsolatedExecError::into_os_error))
+}
+
+/// Look up a deterministic command fixture at `<root>/hwbox_fixture/cmd/<sanitized_key>.{json,txt}`
+/// preserving [`IsolatedExecError`] (including `timeout_isolated` status simulations).
+pub fn fixture_cmd_override_isolated(
+    root: Option<&Path>,
+    key: &str,
+) -> Option<Result<CommandOutput, IsolatedExecError>> {
     let base_root = effective_fixture_root(root)?;
     let sanitized = sanitize_fixture_key(key);
     if sanitized.is_empty() {
@@ -278,7 +396,7 @@ pub fn fixture_cmd_override(
     let cmd_dir = base_root.join("hwbox_fixture").join("cmd");
     let json_path = cmd_dir.join(format!("{sanitized}.json"));
     if let Some(raw) = read_regular_fixture_file(&json_path) {
-        return Some(parse_fixture_cmd_json(&sanitized, &raw));
+        return Some(parse_fixture_cmd_json_isolated(&sanitized, &raw));
     }
 
     let txt_path = cmd_dir.join(format!("{sanitized}.txt"));
@@ -293,6 +411,20 @@ pub fn fixture_cmd_override(
     }
 
     None
+}
+
+/// Look up a deterministic command fixture at `<root>/hwbox_fixture/cmd/<sanitized_key>.{json,txt}`.
+///
+/// When `root` is `None`, falls back to `HWBOX_SYSFS_ROOT` if set and non-empty. Supports both
+/// `.json` (simulating `ok`, `timeout`, `timeout_isolated`, `permission_denied`, `not_found`,
+/// `unsupported`, `error`, custom `exit_code`, `stderr`, `truncated`, `duration_ms`) and `.txt`
+/// (raw stdout, exit code 0).
+pub fn fixture_cmd_override(
+    root: Option<&Path>,
+    key: &str,
+) -> Option<Result<CommandOutput, OsError>> {
+    fixture_cmd_override_isolated(root, key)
+        .map(|res| res.map_err(IsolatedExecError::into_os_error))
 }
 
 fn clamp_output_stdout(mut out: CommandOutput, max_stdout_bytes: usize) -> CommandOutput {
@@ -329,68 +461,201 @@ pub(crate) fn read_bounded_stream<R: Read>(mut reader: R, max_bytes: usize) -> (
     (out, truncated)
 }
 
-/// Execute an already-configured [`Command`] with strict wall-clock timeout and bounded stdout and
-/// stderr pipe draining. Kills and reaps the child process on timeout.
-pub(crate) fn run_prepared_command_bounded(
+fn poll_reap_child(child: &mut Child, max_wait: Duration) -> bool {
+    let wait_start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => {
+                let elapsed = wait_start.elapsed();
+                if elapsed >= max_wait {
+                    return false;
+                }
+                let remaining = max_wait.saturating_sub(elapsed);
+                std::thread::sleep(CHILD_POLL_INTERVAL.min(remaining));
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn isolate_and_terminate_child(
+    child: &mut Child,
+    op_name: &'static str,
+    start: Instant,
+    sigterm_grace: Duration,
+    sigkill_reap: Duration,
+) -> TimeoutIsolationReport {
+    let raw_pid = child.id();
+    // Strictly require `pgid > 1` so `-pgid` is strictly `< -1`: never signal `0` (our own
+    // process group) or `-1` (every process we have permission to signal).
+    let valid_pgid = libc::pid_t::try_from(raw_pid).ok().filter(|&p| p > 1);
+    let pgid_opt = valid_pgid.map(|_| raw_pid);
+
+    let (sent_sigterm, escalated_sigkill, reaped) = if let Some(pgid) = valid_pgid {
+        // SAFETY: `pgid` was verified strictly `> 1`, so `-pgid < -1` targets exclusively the
+        // child's dedicated process group created via `CommandExt::process_group(0)`.
+        let _ = unsafe { libc::kill(-pgid, libc::SIGTERM) };
+        let term_reaped = poll_reap_child(child, sigterm_grace);
+
+        if term_reaped {
+            (true, false, true)
+        } else {
+            // SAFETY: `pgid` was verified strictly `> 1`, so `-pgid < -1` targets exclusively the
+            // child's dedicated process group for forced `SIGKILL` escalation.
+            let _ = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+            let kill_reaped = poll_reap_child(child, sigkill_reap);
+            (true, true, kill_reaped)
+        }
+    } else {
+        let _ = child.kill();
+        let kill_reaped = poll_reap_child(child, sigkill_reap);
+        (false, true, kill_reaped)
+    };
+
+    let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    TimeoutIsolationReport {
+        op_name,
+        pgid: pgid_opt,
+        sent_sigterm,
+        escalated_sigkill,
+        reaped,
+        elapsed_ms,
+    }
+}
+
+#[cfg(not(unix))]
+fn isolate_and_terminate_child(
+    child: &mut Child,
+    op_name: &'static str,
+    start: Instant,
+    _sigterm_grace: Duration,
+    sigkill_reap: Duration,
+) -> TimeoutIsolationReport {
+    let pid = Some(child.id()).filter(|&p| p > 0);
+    let _ = child.kill();
+    let reaped = poll_reap_child(child, sigkill_reap);
+    let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    TimeoutIsolationReport {
+        op_name,
+        pgid: pid,
+        sent_sigterm: false,
+        escalated_sigkill: true,
+        reaped,
+        elapsed_ms,
+    }
+}
+
+/// Execute an already-configured [`Command`] with dedicated process-group isolation, strict
+/// wall-clock timeout, staged `SIGTERM` -> `SIGKILL` escalation, and non-blocking D-state detach.
+///
+/// On Unix, places the child and all descendants in a dedicated process group via
+/// `CommandExt::process_group(0)` (`setpgid(0, 0)`). On timeout, sends `SIGTERM` to `-pgid`,
+/// polls `try_wait()` up to `sigterm_grace`, escalates to `SIGKILL` on `-pgid`, polls up to
+/// `sigkill_reap`, and if still un-reaped (e.g. Linux `TASK_UNINTERRUPTIBLE` / D-state kernel
+/// driver hang) detaches immediately without calling blocking `child.wait()` or joining pipe
+/// reader threads.
+pub fn run_prepared_command_isolated(
     cmd: &mut Command,
     op_name: &'static str,
     timeout: Duration,
+    sigterm_grace: Duration,
+    sigkill_reap: Duration,
     max_stdout_bytes: usize,
     max_stderr_bytes: usize,
-) -> Result<CommandOutput, OsError> {
+) -> Result<CommandOutput, IsolatedExecError> {
     if timeout.is_zero() {
-        return Err(OsError::Timeout(op_name));
+        return Err(IsolatedExecError::TimeoutIsolated(TimeoutIsolationReport {
+            op_name,
+            pgid: None,
+            sent_sigterm: false,
+            escalated_sigkill: false,
+            reaped: true,
+            elapsed_ms: 0,
+        }));
+    }
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
     }
 
     let start = Instant::now();
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| match e.kind() {
+    let mut child = cmd.spawn().map_err(|e| {
+        IsolatedExecError::Os(match e.kind() {
             ErrorKind::NotFound => OsError::NotFound(op_name.to_string()),
             ErrorKind::PermissionDenied => OsError::PermissionDenied(op_name.to_string()),
             _ => OsError::Io(format!("{op_name} execution failed: {e}")),
-        })?;
+        })
+    })?;
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    let stdout_handle = std::thread::spawn(move || {
-        stdout_pipe
+    let (stdout_tx, stdout_rx) = mpsc::channel::<(Vec<u8>, bool)>();
+    let (stderr_tx, stderr_rx) = mpsc::channel::<(Vec<u8>, bool)>();
+
+    let _stdout_handle = std::thread::spawn(move || {
+        let res = stdout_pipe
             .map(|pipe| read_bounded_stream(pipe, max_stdout_bytes))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let _ = stdout_tx.send(res);
     });
-    let stderr_handle = std::thread::spawn(move || {
-        stderr_pipe
+    let _stderr_handle = std::thread::spawn(move || {
+        let res = stderr_pipe
             .map(|pipe| read_bounded_stream(pipe, max_stderr_bytes))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let _ = stderr_tx.send(res);
     });
 
-    let poll_interval = Duration::from_millis(25);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(OsError::Timeout(op_name));
+                    let report = isolate_and_terminate_child(
+                        &mut child,
+                        op_name,
+                        start,
+                        sigterm_grace,
+                        sigkill_reap,
+                    );
+                    // CRITICAL D-STATE PROTECTION: never call blocking `child.wait()` and never
+                    // `.join()` pipe reader threads on timeout. Dropping handles detaches cleanly
+                    // so `hwbox` returns promptly even if a driver is stuck in D-state.
+                    return Err(IsolatedExecError::TimeoutIsolated(report));
                 }
                 let remaining = timeout.saturating_sub(start.elapsed());
-                std::thread::sleep(poll_interval.min(remaining));
+                std::thread::sleep(CHILD_POLL_INTERVAL.min(remaining));
             }
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(OsError::Io(format!("{op_name} wait failed: {err}")));
+                let _ = isolate_and_terminate_child(
+                    &mut child,
+                    op_name,
+                    start,
+                    Duration::ZERO,
+                    sigkill_reap,
+                );
+                return Err(IsolatedExecError::Os(OsError::Io(format!(
+                    "{op_name} wait failed: {err}"
+                ))));
             }
         }
     };
 
-    let (stdout, stdout_truncated) = stdout_handle.join().unwrap_or_default();
-    let (stderr, _stderr_truncated) = stderr_handle.join().unwrap_or_default();
+    let drain_deadline = Instant::now() + NORMAL_EXIT_PIPE_DRAIN_TIMEOUT;
+    let (stdout, stdout_truncated) = stdout_rx
+        .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or_default();
+    let (stderr, _stderr_truncated) = stderr_rx
+        .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or_default();
     let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     Ok(CommandOutput {
@@ -400,6 +665,28 @@ pub(crate) fn run_prepared_command_bounded(
         truncated: stdout_truncated,
         duration_ms,
     })
+}
+
+/// Execute an already-configured [`Command`] with strict wall-clock timeout and bounded stdout and
+/// stderr pipe draining. Delegates to [`run_prepared_command_isolated`] for process-group isolation
+/// and non-blocking D-state detach.
+pub(crate) fn run_prepared_command_bounded(
+    cmd: &mut Command,
+    op_name: &'static str,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+) -> Result<CommandOutput, OsError> {
+    run_prepared_command_isolated(
+        cmd,
+        op_name,
+        timeout,
+        Duration::from_millis(DEFAULT_SIGTERM_GRACE_MS),
+        Duration::from_millis(DEFAULT_SIGKILL_REAP_MS),
+        max_stdout_bytes,
+        max_stderr_bytes,
+    )
+    .map_err(IsolatedExecError::into_os_error)
 }
 
 #[cfg(unix)]
@@ -416,6 +703,75 @@ fn resolve_unix_program(program: &str) -> PathBuf {
     PathBuf::from(program)
 }
 
+fn build_sanitized_command(program: &str, args: &[&str]) -> Command {
+    #[cfg(unix)]
+    {
+        let resolved = resolve_unix_program(program);
+        let mut c = Command::new(resolved);
+        c.env_clear()
+            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+            .env("LC_ALL", "C")
+            .args(args);
+        c
+    }
+
+    #[cfg(not(unix))]
+    {
+        let mut c = Command::new(program);
+        c.args(args);
+        c
+    }
+}
+
+/// Run a read-only external program with process-group isolation, strict wall-clock timeout,
+/// and bounded stdout/stderr capture, returning [`IsolatedExecError`] on timeout isolation or OS
+/// errors.
+pub fn run_command_isolated(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    max_stdout_bytes: usize,
+) -> Result<CommandOutput, IsolatedExecError> {
+    let op_name = static_program_label(program);
+    if timeout.is_zero() {
+        return Err(IsolatedExecError::TimeoutIsolated(TimeoutIsolationReport {
+            op_name,
+            pgid: None,
+            sent_sigterm: false,
+            escalated_sigkill: false,
+            reaped: true,
+            elapsed_ms: 0,
+        }));
+    }
+
+    if std::env::var_os(ENV_SYSFS_ROOT).is_some_and(|v| !v.is_empty()) {
+        let base = Path::new(program)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(program);
+        if !args.is_empty() {
+            let full_key = format!("{base}_{}", args.join("_"));
+            if let Some(res) = fixture_cmd_override_isolated(None, &full_key) {
+                return res.map(|out| clamp_output_stdout(out, max_stdout_bytes));
+            }
+        }
+        if let Some(res) = fixture_cmd_override_isolated(None, base) {
+            return res.map(|out| clamp_output_stdout(out, max_stdout_bytes));
+        }
+    }
+
+    let mut cmd = build_sanitized_command(program, args);
+    run_prepared_command_isolated(
+        &mut cmd,
+        op_name,
+        timeout,
+        Duration::from_millis(DEFAULT_SIGTERM_GRACE_MS),
+        Duration::from_millis(DEFAULT_SIGKILL_REAP_MS),
+        max_stdout_bytes,
+        DEFAULT_MAX_STDERR_BYTES,
+    )
+}
+
 /// Run a read-only external program with strict wall-clock timeout and bounded stdout/stderr
 /// capture.
 ///
@@ -427,8 +783,9 @@ pub fn run_command_bounded(
     timeout: Duration,
     max_stdout_bytes: usize,
 ) -> Result<CommandOutput, OsError> {
+    let op_name = static_program_label(program);
     if timeout.is_zero() {
-        return Err(OsError::Timeout(static_program_label(program)));
+        return Err(OsError::Timeout(op_name));
     }
 
     if std::env::var_os(ENV_SYSFS_ROOT).is_some_and(|v| !v.is_empty()) {
@@ -447,25 +804,7 @@ pub fn run_command_bounded(
         }
     }
 
-    #[cfg(unix)]
-    let mut cmd = {
-        let resolved = resolve_unix_program(program);
-        let mut c = Command::new(resolved);
-        c.env_clear()
-            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-            .env("LC_ALL", "C")
-            .args(args);
-        c
-    };
-
-    #[cfg(not(unix))]
-    let mut cmd = {
-        let mut c = Command::new(program);
-        c.args(args);
-        c
-    };
-
-    let op_name = static_program_label(program);
+    let mut cmd = build_sanitized_command(program, args);
     run_prepared_command_bounded(
         &mut cmd,
         op_name,
@@ -473,6 +812,43 @@ pub fn run_command_bounded(
         max_stdout_bytes,
         DEFAULT_MAX_STDERR_BYTES,
     )
+}
+
+/// Run a command with an explicit fixture lookup key, optional sandbox root, and full
+/// process-group timeout isolation reporting.
+///
+/// Honors `timeout_isolated` JSON fixtures and returns [`IsolatedExecError::TimeoutIsolated`]
+/// instead of collapsing isolation metadata into a plain [`OsError::Timeout`].
+pub fn run_command_isolated_with_fixture(
+    sysfs_root: Option<&Path>,
+    fixture_key: &str,
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    max_stdout_bytes: usize,
+) -> Result<CommandOutput, IsolatedExecError> {
+    if timeout.is_zero() {
+        return Err(IsolatedExecError::TimeoutIsolated(TimeoutIsolationReport {
+            op_name: static_program_label(program),
+            pgid: None,
+            sent_sigterm: false,
+            escalated_sigkill: false,
+            reaped: true,
+            elapsed_ms: 0,
+        }));
+    }
+
+    if let Some(res) = fixture_cmd_override_isolated(sysfs_root, fixture_key) {
+        return res.map(|out| clamp_output_stdout(out, max_stdout_bytes));
+    }
+
+    if is_sandbox_root(sysfs_root) {
+        return Err(IsolatedExecError::Os(OsError::NotFound(
+            fixture_key.to_string(),
+        )));
+    }
+
+    run_command_isolated(program, args, timeout, max_stdout_bytes)
 }
 
 /// Run a command with an explicit fixture lookup key and optional sandbox root.
@@ -488,19 +864,15 @@ pub fn run_command_with_fixture(
     timeout: Duration,
     max_stdout_bytes: usize,
 ) -> Result<CommandOutput, OsError> {
-    if timeout.is_zero() {
-        return Err(OsError::Timeout(static_program_label(program)));
-    }
-
-    if let Some(res) = fixture_cmd_override(sysfs_root, fixture_key) {
-        return res.map(|out| clamp_output_stdout(out, max_stdout_bytes));
-    }
-
-    if is_sandbox_root(sysfs_root) {
-        return Err(OsError::NotFound(fixture_key.to_string()));
-    }
-
-    run_command_bounded(program, args, timeout, max_stdout_bytes)
+    run_command_isolated_with_fixture(
+        sysfs_root,
+        fixture_key,
+        program,
+        args,
+        timeout,
+        max_stdout_bytes,
+    )
+    .map_err(IsolatedExecError::into_os_error)
 }
 
 /// Map an [`OsError`] into the v0.7.0 6-state [`CollectorHealth`] representation.
@@ -518,6 +890,41 @@ pub fn os_error_to_collector_health(err: &OsError, duration_ms: u64) -> Collecto
         | OsError::SecurityViolation(_) => CollectorHealthStatus::Error,
     };
     CollectorHealth::with_metrics(status, err.to_string(), duration_ms, 0)
+}
+
+/// Map an [`IsolatedExecError`] into a [`CollectorHealth`] plus an optional fine-grained
+/// collector sub-status tag (`Some("timeout_isolated")` when a timed-out subprocess was isolated).
+pub fn isolated_error_to_collector_health(
+    err: &IsolatedExecError,
+    duration_ms: u64,
+) -> (CollectorHealth, Option<&'static str>) {
+    match err {
+        IsolatedExecError::TimeoutIsolated(report) => {
+            let pgid_str = report
+                .pgid
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "none".to_string());
+            let detail = format!(
+                "collector_status={COLLECTOR_STATUS_TIMEOUT_ISOLATED}; op={}; pgid={pgid_str}; sigterm={}; sigkill={}; reaped={}; elapsed_ms={}",
+                report.op_name,
+                report.sent_sigterm,
+                report.escalated_sigkill,
+                report.reaped,
+                report.elapsed_ms,
+            );
+            (
+                CollectorHealth::with_metrics(
+                    CollectorHealthStatus::Timeout,
+                    detail,
+                    duration_ms,
+                    0,
+                )
+                .with_collector_status(COLLECTOR_STATUS_TIMEOUT_ISOLATED),
+                Some(COLLECTOR_STATUS_TIMEOUT_ISOLATED),
+            )
+        }
+        IsolatedExecError::Os(os_err) => (os_error_to_collector_health(os_err, duration_ms), None),
+    }
 }
 
 #[cfg(test)]
@@ -718,6 +1125,123 @@ mod tests {
         assert_eq!(clamped.stdout, b"reboot");
         assert!(clamped.truncated);
 
+        // timeout_isolated fixture maps cleanly to OsError::Timeout on legacy path and preserves
+        // full TimeoutIsolationReport on isolated path + collector health helper.
+        fs::write(
+            cmd_dir.join("nvidia_smi_hang.json"),
+            r#"{"status":"timeout_isolated","pgid":4242,"sent_sigterm":true,"escalated_sigkill":true,"reaped":false,"duration_ms":5450}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            fixture_cmd_override(Some(&root), "nvidia_smi_hang"),
+            Some(Err(OsError::Timeout("nvidia-smi")))
+        ));
+        let iso_err = run_command_isolated_with_fixture(
+            Some(&root),
+            "nvidia_smi_hang",
+            "nvidia-smi",
+            &["--query-gpu=name"],
+            Duration::from_secs(2),
+            4096,
+        )
+        .expect_err("timeout_isolated fixture must error");
+        match &iso_err {
+            IsolatedExecError::TimeoutIsolated(rep) => {
+                assert_eq!(rep.op_name, "nvidia-smi");
+                assert_eq!(rep.pgid, Some(4242));
+                assert!(rep.sent_sigterm);
+                assert!(rep.escalated_sigkill);
+                assert!(!rep.reaped);
+                assert_eq!(rep.elapsed_ms, 5450);
+            }
+            other => panic!("expected TimeoutIsolated, got {other:?}"),
+        }
+        let (health, sub_status) = isolated_error_to_collector_health(&iso_err, 5450);
+        assert_eq!(health.status, CollectorHealthStatus::Timeout);
+        assert_eq!(health.duration_ms, 5450);
+        assert!(health.detail.contains("collector_status=timeout_isolated"));
+        assert!(health.detail.contains("reaped=false"));
+        assert_eq!(sub_status, Some(COLLECTOR_STATUS_TIMEOUT_ISOLATED));
+
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_prepared_command_isolated_terminates_hung_subprocess_within_bounded_time() {
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut c = Command::new("/bin/sh");
+            // Ignore SIGTERM and spawn a background grandchild so SIGKILL escalation on `-pgid`
+            // is exercised end-to-end without leaking the grandchild.
+            c.args(["-c", "trap '' TERM; sleep 30 & wait"]);
+            c
+        };
+        #[cfg(not(unix))]
+        let mut cmd = {
+            let mut c = Command::new("ping");
+            c.args(["-n", "30", "::1"]);
+            c
+        };
+
+        let start = Instant::now();
+        let err = run_prepared_command_isolated(
+            &mut cmd,
+            "nvidia-smi",
+            Duration::from_millis(180),
+            Duration::from_millis(120),
+            Duration::from_millis(200),
+            4096,
+            DEFAULT_MAX_STDERR_BYTES,
+        )
+        .expect_err("hung subprocess must time out and be isolated");
+        let wall = start.elapsed();
+
+        assert!(
+            wall < Duration::from_secs(3),
+            "isolated timeout exceeded bounded wall-clock budget: {wall:?}"
+        );
+
+        match &err {
+            IsolatedExecError::TimeoutIsolated(rep) => {
+                assert_eq!(rep.op_name, "nvidia-smi");
+                assert!(rep.pgid.is_some());
+                assert!(rep.escalated_sigkill);
+                assert!(rep.reaped);
+                assert!(rep.elapsed_ms >= 150);
+                #[cfg(unix)]
+                assert!(rep.sent_sigterm);
+            }
+            other => panic!("expected TimeoutIsolated, got {other:?}"),
+        }
+
+        let (health, sub_status) = isolated_error_to_collector_health(&err, 250);
+        assert_eq!(health.status, CollectorHealthStatus::Timeout);
+        assert!(health.detail.contains("collector_status=timeout_isolated"));
+        assert_eq!(sub_status, Some(COLLECTOR_STATUS_TIMEOUT_ISOLATED));
+    }
+
+    #[test]
+    fn isolated_error_to_collector_health_passes_through_non_timeout_os_errors() {
+        let perm = IsolatedExecError::Os(OsError::PermissionDenied("/dev/ipmi0".into()));
+        let (health, sub_status) = isolated_error_to_collector_health(&perm, 19);
+        assert_eq!(health.status, CollectorHealthStatus::PermissionDenied);
+        assert_eq!(health.duration_ms, 19);
+        assert_eq!(sub_status, None);
+
+        let zero_timeout = run_command_isolated_with_fixture(
+            None,
+            "unused",
+            "ipmitool",
+            &["sel", "elist"],
+            Duration::ZERO,
+            1024,
+        )
+        .expect_err("zero timeout");
+        let (z_health, z_sub) = isolated_error_to_collector_health(&zero_timeout, 0);
+        assert_eq!(z_health.status, CollectorHealthStatus::Timeout);
+        assert!(z_health
+            .detail
+            .contains("collector_status=timeout_isolated"));
+        assert_eq!(z_sub, Some(COLLECTOR_STATUS_TIMEOUT_ISOLATED));
     }
 }

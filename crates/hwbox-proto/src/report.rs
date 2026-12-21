@@ -5,8 +5,10 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::context::BatchContextV1;
 use crate::diagnostics::{BootHistoryEntry, CollectorHealth, DiagnosticFault, HostResourcesV1};
 use crate::fault::{CorrelationKey, FaultEvent, Severity, Subsystem};
+use crate::truncation::TruncationReportV1;
 
 pub const REPORT_SCHEMA_VERSION: u32 = 1;
 pub const BUNDLE_INDEX_SCHEMA_VERSION: u32 = 1;
@@ -772,6 +774,18 @@ pub struct GrabManifestV1 {
     pub incidents: Vec<BundleIndexEntry>,
     #[serde(default)]
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neutral_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncation_report: Option<TruncationReportV1>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requested_collectors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_collectors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<BatchContextV1>,
 }
 
 /// Machine-readable single-line JSON output emitted by `hwbox grab --json`.
@@ -797,6 +811,20 @@ pub struct GrabResultV1 {
     pub doctor_fail_count: u32,
     #[serde(default)]
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neutral_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncation_report: Option<TruncationReportV1>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requested_collectors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_collectors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_included: Option<bool>,
 }
 
 /// Serializable readiness check summary shared by `CheckReportV1` (`hwbox check --json`).
@@ -962,6 +990,7 @@ mod tests {
             incident_count: 1,
             incidents: vec![entry.clone()],
             warnings: vec!["no_warnings_sample".to_string()],
+            ..GrabManifestV1::default()
         };
         let manifest_json = serde_json::to_string(&manifest).expect("serialize GrabManifestV1");
         let manifest_back: GrabManifestV1 =
@@ -985,6 +1014,7 @@ mod tests {
             doctor_warn_count: 1,
             doctor_fail_count: 0,
             warnings: Vec::new(),
+            ..GrabResultV1::default()
         };
         let grab_res_json = serde_json::to_string(&grab_res).expect("serialize GrabResultV1");
         let grab_res_back: GrabResultV1 =

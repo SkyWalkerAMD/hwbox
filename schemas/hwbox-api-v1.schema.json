@@ -123,6 +123,26 @@
           }
         }
       }
+    },
+    {
+      "if": {
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "action": {
+            "const": "grab"
+          }
+        },
+        "required": ["ok", "action"]
+      },
+      "then": {
+        "properties": {
+          "data": {
+            "$ref": "#/definitions/ApiGrabSummaryData"
+          }
+        }
+      }
     }
   ],
   "definitions": {
@@ -291,6 +311,10 @@
         "records_found": {
           "type": "integer",
           "minimum": 0
+        },
+        "collector_status": {
+          "type": ["string", "null"],
+          "enum": ["timeout_isolated", null]
         }
       }
     },
@@ -577,6 +601,533 @@
           "items": {
             "$ref": "#/definitions/DiagnosticFault"
           }
+        },
+        "since_utc": {
+          "type": ["string", "null"]
+        },
+        "until_utc": {
+          "type": ["string", "null"]
+        },
+        "requested_collectors": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "skipped_collectors": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "correlation_id": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,128}$" }
+          ]
+        },
+        "context": {
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/definitions/BatchContextV1" }
+          ]
+        },
+        "baseline_delta": {
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/definitions/BaselineDeltaV1" }
+          ]
+        }
+      }
+    },
+    "BatchContextV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "correlation_id": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,128}$" }
+          ]
+        },
+        "fields": {
+          "type": "object"
+        },
+        "redacted_keys": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "CounterDeltaStatus": {
+      "type": "string",
+      "enum": [
+        "unchanged",
+        "increased",
+        "reset_or_wrapped"
+      ]
+    },
+    "CounterDeltaV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "metric",
+        "baseline",
+        "current",
+        "delta",
+        "status"
+      ],
+      "properties": {
+        "metric": {
+          "type": "string",
+          "minLength": 1
+        },
+        "baseline": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "current": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "delta": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "status": {
+          "$ref": "#/definitions/CounterDeltaStatus"
+        }
+      }
+    },
+    "FaultDeltaKind": {
+      "type": "string",
+      "enum": [
+        "new_fault",
+        "count_increased",
+        "severity_escalated",
+        "reset_or_wrapped",
+        "preexisting"
+      ]
+    },
+    "DeltaFaultEntryV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "category",
+        "severity",
+        "scope",
+        "source",
+        "kind",
+        "baseline_count",
+        "current_count",
+        "delta_count",
+        "summary"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "category": {
+          "$ref": "#/definitions/DiagnosticCategory"
+        },
+        "severity": {
+          "$ref": "#/definitions/DiagnosticSeverity"
+        },
+        "scope": {
+          "$ref": "#/definitions/DiagnosticScope"
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "$ref": "#/definitions/FaultDeltaKind"
+        },
+        "baseline_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "current_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "delta_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "summary": {
+          "type": "string"
+        }
+      }
+    },
+    "CollectorDeltaEntryV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "collector",
+        "current_status",
+        "detail"
+      ],
+      "properties": {
+        "collector": {
+          "type": "string",
+          "minLength": 1
+        },
+        "baseline_status": {
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/definitions/CollectorHealthStatus" }
+          ]
+        },
+        "current_status": {
+          "$ref": "#/definitions/CollectorHealthStatus"
+        },
+        "detail": {
+          "type": "string"
+        }
+      }
+    },
+    "BaselineDeltaV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "reboot_detected",
+        "has_new_anomalies",
+        "new_critical_count",
+        "new_warning_count",
+        "new_info_count",
+        "preexisting_fault_count",
+        "counter_deltas",
+        "new_faults",
+        "preexisting_faults",
+        "resolved_fault_ids",
+        "collector_regressions"
+      ],
+      "properties": {
+        "baseline_generated_at": {
+          "type": ["string", "null"]
+        },
+        "baseline_boot_id": {
+          "type": ["string", "null"]
+        },
+        "current_boot_id": {
+          "type": ["string", "null"]
+        },
+        "reboot_detected": {
+          "type": "boolean"
+        },
+        "has_new_anomalies": {
+          "type": "boolean"
+        },
+        "new_critical_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "new_warning_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "new_info_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "preexisting_fault_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "counter_deltas": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/CounterDeltaV1"
+          }
+        },
+        "new_faults": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/DeltaFaultEntryV1"
+          }
+        },
+        "preexisting_faults": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/DeltaFaultEntryV1"
+          }
+        },
+        "resolved_fault_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "collector_regressions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/CollectorDeltaEntryV1"
+          }
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "CollectorIssueV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "collector",
+        "status",
+        "detail"
+      ],
+      "properties": {
+        "collector": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "$ref": "#/definitions/CollectorHealthStatus"
+        },
+        "detail": {
+          "type": "string"
+        },
+        "collector_status": {
+          "type": ["string", "null"],
+          "enum": ["timeout_isolated", null]
+        }
+      }
+    },
+    "TruncationAction": {
+      "type": "string",
+      "enum": [
+        "head_tail_truncated",
+        "dropped",
+        "compacted"
+      ]
+    },
+    "TruncatedEntryV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "action",
+        "tier",
+        "original_bytes",
+        "retained_bytes",
+        "reason"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "action": {
+          "$ref": "#/definitions/TruncationAction"
+        },
+        "tier": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3
+        },
+        "original_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "retained_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reason": {
+          "type": "string"
+        }
+      }
+    },
+    "TruncationReportV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "budget_bytes",
+        "estimated_uncompressed_before_bytes",
+        "final_archive_bytes",
+        "truncated",
+        "dropped_count",
+        "truncated_count",
+        "entries"
+      ],
+      "properties": {
+        "budget_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "estimated_uncompressed_before_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "final_archive_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "dropped_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "truncated_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/TruncatedEntryV1"
+          }
+        }
+      }
+    },
+    "ApiGrabSummaryData": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ok",
+        "hwbox_version",
+        "output_path",
+        "archive_root",
+        "size_bytes",
+        "sha256",
+        "redacted",
+        "incident_count",
+        "full_ring_included",
+        "live_included",
+        "duration_ms",
+        "doctor_warn_count",
+        "doctor_fail_count",
+        "warnings",
+        "degraded_collectors",
+        "missing_collectors",
+        "context_included"
+      ],
+      "properties": {
+        "ok": {
+          "type": "boolean",
+          "const": true
+        },
+        "hwbox_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "output_path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "archive_root": {
+          "type": "string",
+          "minLength": 1
+        },
+        "neutral_root": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" }
+          ]
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "redacted": {
+          "type": "boolean"
+        },
+        "incident_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "full_ring_included": {
+          "type": "boolean"
+        },
+        "live_included": {
+          "type": "boolean"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "latest_verdict": {
+          "type": ["string", "null"]
+        },
+        "latest_attribution": {
+          "type": ["string", "null"]
+        },
+        "active_provider": {
+          "type": ["string", "null"]
+        },
+        "doctor_warn_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "doctor_fail_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "degraded_collectors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/CollectorIssueV1"
+          }
+        },
+        "missing_collectors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/CollectorIssueV1"
+          }
+        },
+        "requested_collectors": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "skipped_collectors": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "truncation_report": {
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/definitions/TruncationReportV1" }
+          ]
+        },
+        "correlation_id": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,128}$" }
+          ]
+        },
+        "context_included": {
+          "type": "boolean"
         }
       }
     }

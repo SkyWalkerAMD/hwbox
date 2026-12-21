@@ -11,6 +11,9 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use hwbox_decode::amd_gpu::{
+    correlate_amdgpu_ras_log_line, parse_amd_gpu_sysfs, AmdGpuLogFaultKind, AmdGpuSysfsInput,
+};
 use hwbox_decode::cper::{cper_block_to_fault_events, parse_cper_status_block};
 use hwbox_decode::cursor::DecodeError;
 use hwbox_decode::forensic_timeline::{
@@ -26,7 +29,7 @@ use hwbox_decode::ipmi::{
     ipmi_to_fault_events_with_clock_check, walk_sel_chain, SelRecord,
 };
 use hwbox_decode::ipmi_text::{parse_ipmitool_sel_elist, IpmiSelFaultKind};
-use hwbox_decode::mca::{dedup_mca_faults, parse_mca_from_text};
+use hwbox_decode::mca::parse_mca_from_text_with_timestamps_and_remainder;
 use hwbox_decode::nvme::parse_nvme_smart_log;
 use hwbox_decode::pcie_aer::{parse_aer_kv_text, PcieAerCounters};
 use hwbox_decode::pstore::{
@@ -43,21 +46,26 @@ use hwbox_decode::syslog_hist::{
 use hwbox_decode::taint::{
     has_hardware_or_crash_taint, taint_flag_names, TAINT_BIT_DIE, TAINT_BIT_MACHINE_CHECK,
 };
+use hwbox_decode::time_window::{parse_rfc3339_utc, TimeWindow};
 use hwbox_decode::wtmp::{
     parse_last_x_text, parse_wtmp_binary, WtmpSummary, UT_BOOT_TIME, UT_RUN_LVL,
 };
-use hwbox_os::cmd_exec::{is_sandbox_root, os_error_to_collector_health, DeadlineBudget};
-use hwbox_os::hist_logs::{
-    collect_rotated_var_logs, has_persistent_journal_dir, probe_journal_boot_logs,
-    probe_journal_list_boots,
+use hwbox_os::amd_gpu::probe_amd_gpus;
+use hwbox_os::cmd_exec::{
+    is_sandbox_root, isolated_error_to_collector_health, os_error_to_collector_health,
+    DeadlineBudget, IsolatedExecError, COLLECTOR_STATUS_TIMEOUT_ISOLATED,
 };
-use hwbox_os::host_resources::{probe_host_resources, probe_last_x_reboots};
+use hwbox_os::hist_logs::{
+    collect_rotated_var_logs, has_persistent_journal_dir,
+    probe_journal_boot_logs_windowed_isolated, probe_journal_list_boots_isolated,
+};
+use hwbox_os::host_resources::{probe_host_resources, probe_last_x_reboots_isolated};
 use hwbox_os::ipmi_ioctl::LinuxIpmiDevice;
 use hwbox_os::nvme_ioctl::LinuxNvmeDevice;
 use hwbox_os::oob_probes::{
-    enumerate_storage_devices, nvidia_gpu_present, probe_ipmitool_sel_elist,
-    probe_nvidia_smi_health, probe_nvidia_smi_remapped, probe_nvme_smart_cli,
-    probe_smartctl_device,
+    enumerate_storage_devices, nvidia_gpu_present, probe_ipmitool_sel_elist_isolated,
+    probe_nvidia_smi_health_isolated, probe_nvidia_smi_remapped_isolated,
+    probe_nvme_smart_cli_isolated, probe_smartctl_device_isolated,
 };
 use hwbox_os::pstore_kdump::{
     probe_thermal_throttle, read_kdump_vmcore_dmesg_head_tail, read_mcelog_tail, read_wtmp_bytes,
@@ -68,6 +76,7 @@ use hwbox_os::{
     Clock, IpmiTransport, NvmeTransport, OsError, ReadOnlyIpmiCmd, SysfsAccess, SystemClock,
 };
 use hwbox_proto::api::sanitize_control_chars;
+use hwbox_proto::collector_filter::CollectorFilter;
 use hwbox_proto::diagnostics::{
     BootHistoryEntry, CollectorHealth, CollectorHealthStatus, DiagnosticCategory, DiagnosticScope,
     DiagnosticSeverity, DiagnosticsOptions, DiagnosticsSummaryV1, HostResourcesV1,
@@ -77,7 +86,6 @@ use hwbox_proto::report::{format_utc_iso8601, BmcClockInfo};
 use hwbox_proto::PRODUCT_VERSION;
 
 const MAX_JOURNAL_LINES_PER_BOOT: usize = 2_000;
-const MAX_JOURNAL_BYTES_PER_BOOT: usize = 2 * 1024 * 1024;
 const MAX_ROTATED_LOG_FILES: usize = 16;
 const MAX_ROTATED_LOG_FILE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ROTATED_LOG_TOTAL_BYTES: usize = 16 * 1024 * 1024;
@@ -189,7 +197,42 @@ pub fn parse_since_days(raw: &str) -> Result<u32, String> {
     Ok(val)
 }
 
-/// Execute all 17 canonical read-only diagnostic collectors under a shared timeout budget using
+/// Parse `--since-utc <RFC3339>` into UTC epoch seconds.
+pub fn parse_since_utc(raw: &str) -> Result<i64, String> {
+    parse_rfc3339_utc(raw).map_err(|e| format!("invalid --since-utc value '{raw}': {e}"))
+}
+
+/// Parse `--until-utc <RFC3339>` into UTC epoch seconds.
+pub fn parse_until_utc(raw: &str) -> Result<i64, String> {
+    parse_rfc3339_utc(raw).map_err(|e| format!("invalid --until-utc value '{raw}': {e}"))
+}
+
+/// Validate that `--since-utc <= --until-utc` when both bounds are provided.
+pub fn validate_time_window_bounds(
+    since_utc_s: Option<i64>,
+    until_utc_s: Option<i64>,
+) -> Result<TimeWindow, String> {
+    if let (Some(s), Some(u)) = (since_utc_s, until_utc_s) {
+        if s > u {
+            return Err(format!(
+                "--since-utc ({}) must be <= --until-utc ({})",
+                format_utc_iso8601(s),
+                format_utc_iso8601(u)
+            ));
+        }
+    }
+    Ok(TimeWindow {
+        since_utc_s,
+        until_utc_s,
+    })
+}
+
+/// Parse `--collectors <list>` allowlist/group specification.
+pub fn parse_collectors_arg(raw: &str) -> Result<CollectorFilter, String> {
+    CollectorFilter::parse(raw)
+}
+
+/// Execute all 18 canonical read-only diagnostic collectors under a shared timeout budget using
 /// the system wall-clock. Never fails or panics.
 pub fn run_diagnostics(
     sysfs: &dyn SysfsAccess,
@@ -200,7 +243,7 @@ pub fn run_diagnostics(
     run_diagnostics_with_clock(sysfs, sysfs_root, state_dir, &SystemClock, opts)
 }
 
-/// Execute all 17 canonical read-only diagnostic collectors with an explicit [`Clock`] for
+/// Execute all 18 canonical read-only diagnostic collectors with an explicit [`Clock`] for
 /// deterministic timestamps in tests and archives. Never fails or panics.
 pub fn run_diagnostics_with_clock(
     sysfs: &dyn SysfsAccess,
@@ -215,15 +258,72 @@ pub fn run_diagnostics_with_clock(
     );
     let now_s = clock.now_realtime_s();
     let generated_at = format_utc_iso8601(now_s);
+    let window = TimeWindow {
+        since_utc_s: opts.since_utc_s,
+        until_utc_s: opts.until_utc_s,
+    };
+    let allows = |name: &str| -> bool {
+        opts.collector_filter
+            .as_ref()
+            .is_none_or(|f| f.allows(name))
+    };
 
     let mut collectors: BTreeMap<String, CollectorHealth> = BTreeMap::new();
-    let mut builder = ForensicTimelineBuilder::default();
+    let mut builder = ForensicTimelineBuilder::default().with_time_window(window);
 
     // 1..3. Host memory, disk, uptime, boot_id, and kernel taint.
-    let host_resources = if budget.is_exhausted() {
-        collectors.insert("host_memory".to_string(), skipped_budget_exhausted());
-        collectors.insert("host_disk".to_string(), skipped_budget_exhausted());
-        collectors.insert("kernel_taint".to_string(), skipped_budget_exhausted());
+    let want_mem = allows("host_memory");
+    let want_disk = allows("host_disk");
+    let want_taint = allows("kernel_taint");
+    let host_resources = if !want_mem && !want_disk && !want_taint {
+        collectors.insert(
+            "host_memory".to_string(),
+            CollectorFilter::skipped_collector_health("host_memory"),
+        );
+        collectors.insert(
+            "host_disk".to_string(),
+            CollectorFilter::skipped_collector_health("host_disk"),
+        );
+        collectors.insert(
+            "kernel_taint".to_string(),
+            CollectorFilter::skipped_collector_health("kernel_taint"),
+        );
+        let boot_id = sysfs
+            .read_to_string("proc/sys/kernel/random/boot_id")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        HostResourcesV1 {
+            mem_source: "skipped".to_string(),
+            disk_path: "/".to_string(),
+            boot_id,
+            ..HostResourcesV1::default()
+        }
+    } else if budget.is_exhausted() {
+        collectors.insert(
+            "host_memory".to_string(),
+            if want_mem {
+                skipped_budget_exhausted()
+            } else {
+                CollectorFilter::skipped_collector_health("host_memory")
+            },
+        );
+        collectors.insert(
+            "host_disk".to_string(),
+            if want_disk {
+                skipped_budget_exhausted()
+            } else {
+                CollectorFilter::skipped_collector_health("host_disk")
+            },
+        );
+        collectors.insert(
+            "kernel_taint".to_string(),
+            if want_taint {
+                skipped_budget_exhausted()
+            } else {
+                CollectorFilter::skipped_collector_health("kernel_taint")
+            },
+        );
         HostResourcesV1 {
             mem_source: "unavailable".to_string(),
             disk_path: "/".to_string(),
@@ -231,56 +331,79 @@ pub fn run_diagnostics_with_clock(
         }
     } else {
         let mut probe = probe_host_resources(sysfs, state_dir);
-        collectors.insert("host_memory".to_string(), probe.mem_status);
-        collectors.insert("host_disk".to_string(), probe.disk_status);
+        collectors.insert(
+            "host_memory".to_string(),
+            if want_mem {
+                probe.mem_status
+            } else {
+                CollectorFilter::skipped_collector_health("host_memory")
+            },
+        );
+        collectors.insert(
+            "host_disk".to_string(),
+            if want_disk {
+                probe.disk_status
+            } else {
+                CollectorFilter::skipped_collector_health("host_disk")
+            },
+        );
 
-        if let Some(mask) = probe.resources.kernel_tainted {
-            let flags = taint_flag_names(mask);
-            probe.resources.kernel_taint_flags = flags.clone();
-            if has_hardware_or_crash_taint(mask) {
-                let has_mce = (mask & (1u64 << TAINT_BIT_MACHINE_CHECK)) != 0;
-                let has_die = (mask & (1u64 << TAINT_BIT_DIE)) != 0;
-                let category = if has_mce {
-                    DiagnosticCategory::HardwareError
-                } else {
-                    DiagnosticCategory::StabilityFault
-                };
-                let severity = if has_mce || has_die {
-                    DiagnosticSeverity::Critical
-                } else {
-                    DiagnosticSeverity::Warning
-                };
-                builder.push(RawForensicSignal {
-                    category,
-                    severity,
-                    scope: DiagnosticScope::CurrentBoot,
-                    boot_id: probe.resources.boot_id.clone(),
-                    boot_offset: Some(0),
-                    source: "kernel_taint".to_string(),
-                    timestamp: None,
-                    count: 1,
-                    dedup_domain: format!("kernel:taint:{mask}"),
-                    summary: format!(
-                        "Kernel tainted with hardware/crash flag(s): {}",
-                        flags.join(", ")
-                    ),
-                    raw_excerpt: format!(
-                        "/proc/sys/kernel/tainted={mask} flags=[{}]",
-                        flags.join(",")
-                    ),
-                    probable_cause: None,
-                    suggested_action: None,
-                });
+        if want_taint {
+            if let Some(mask) = probe.resources.kernel_tainted {
+                let flags = taint_flag_names(mask);
+                probe.resources.kernel_taint_flags = flags.clone();
+                if has_hardware_or_crash_taint(mask) {
+                    let has_mce = (mask & (1u64 << TAINT_BIT_MACHINE_CHECK)) != 0;
+                    let has_die = (mask & (1u64 << TAINT_BIT_DIE)) != 0;
+                    let category = if has_mce {
+                        DiagnosticCategory::HardwareError
+                    } else {
+                        DiagnosticCategory::StabilityFault
+                    };
+                    let severity = if has_mce || has_die {
+                        DiagnosticSeverity::Critical
+                    } else {
+                        DiagnosticSeverity::Warning
+                    };
+                    builder.push(RawForensicSignal {
+                        category,
+                        severity,
+                        scope: DiagnosticScope::CurrentBoot,
+                        boot_id: probe.resources.boot_id.clone(),
+                        boot_offset: Some(0),
+                        source: "kernel_taint".to_string(),
+                        timestamp: None,
+                        count: 1,
+                        dedup_domain: format!("kernel:taint:{mask}"),
+                        summary: format!(
+                            "Kernel tainted with hardware/crash flag(s): {}",
+                            flags.join(", ")
+                        ),
+                        raw_excerpt: format!(
+                            "/proc/sys/kernel/tainted={mask} flags=[{}]",
+                            flags.join(",")
+                        ),
+                        probable_cause: None,
+                        suggested_action: None,
+                    });
+                }
             }
+            collectors.insert("kernel_taint".to_string(), probe.taint_status);
+        } else {
+            collectors.insert(
+                "kernel_taint".to_string(),
+                CollectorFilter::skipped_collector_health("kernel_taint"),
+            );
         }
-        collectors.insert("kernel_taint".to_string(), probe.taint_status);
         probe.resources
     };
 
     let current_boot_id = host_resources.boot_id.as_deref();
 
     // 4. edac_sysfs
-    let h_edac = if budget.is_exhausted() {
+    let h_edac = if !allows("edac_sysfs") {
+        CollectorFilter::skipped_collector_health("edac_sysfs")
+    } else if budget.is_exhausted() {
         skipped_budget_exhausted()
     } else {
         collect_edac_sysfs(sysfs, current_boot_id, &mut builder)
@@ -288,7 +411,9 @@ pub fn run_diagnostics_with_clock(
     collectors.insert("edac_sysfs".to_string(), h_edac);
 
     // 5. pcie_aer_sysfs
-    let h_aer = if budget.is_exhausted() {
+    let h_aer = if !allows("pcie_aer_sysfs") {
+        CollectorFilter::skipped_collector_health("pcie_aer_sysfs")
+    } else if budget.is_exhausted() {
         skipped_budget_exhausted()
     } else {
         collect_pcie_aer_sysfs(sysfs, current_boot_id, &mut builder)
@@ -296,7 +421,9 @@ pub fn run_diagnostics_with_clock(
     collectors.insert("pcie_aer_sysfs".to_string(), h_aer);
 
     // 6. thermal_sysfs
-    let h_thermal = if budget.is_exhausted() {
+    let h_thermal = if !allows("thermal_sysfs") {
+        CollectorFilter::skipped_collector_health("thermal_sysfs")
+    } else if budget.is_exhausted() {
         skipped_budget_exhausted()
     } else {
         collect_thermal_sysfs(sysfs, current_boot_id, &mut builder)
@@ -304,7 +431,9 @@ pub fn run_diagnostics_with_clock(
     collectors.insert("thermal_sysfs".to_string(), h_thermal);
 
     // 7. acpi_bert
-    let h_bert = if budget.is_exhausted() {
+    let h_bert = if !allows("acpi_bert") {
+        CollectorFilter::skipped_collector_health("acpi_bert")
+    } else if budget.is_exhausted() {
         skipped_budget_exhausted()
     } else {
         collect_acpi_bert(sysfs, &mut builder)
@@ -312,7 +441,9 @@ pub fn run_diagnostics_with_clock(
     collectors.insert("acpi_bert".to_string(), h_bert);
 
     // 8. bmc_sel
-    let h_bmc = if budget.is_exhausted() {
+    let h_bmc = if !allows("bmc_sel") {
+        CollectorFilter::skipped_collector_health("bmc_sel")
+    } else if budget.is_exhausted() {
         skipped_budget_exhausted()
     } else {
         collect_bmc_sel(sysfs, sysfs_root, clock, opts, &budget, &mut builder)
@@ -320,15 +451,30 @@ pub fn run_diagnostics_with_clock(
     collectors.insert("bmc_sel".to_string(), h_bmc);
 
     // 9. journald_history
-    let (h_journal, journal_boots) = if budget.is_exhausted() {
+    let (h_journal, journal_boots) = if !allows("journald_history") {
+        (
+            CollectorFilter::skipped_collector_health("journald_history"),
+            Vec::new(),
+        )
+    } else if budget.is_exhausted() {
         (skipped_budget_exhausted(), Vec::new())
     } else {
-        collect_journald_history(sysfs, sysfs_root, now_s, opts, &budget, &mut builder)
+        collect_journald_history(
+            sysfs,
+            sysfs_root,
+            now_s,
+            opts,
+            &window,
+            &budget,
+            &mut builder,
+        )
     };
     collectors.insert("journald_history".to_string(), h_journal);
 
     // 10. syslog_rotated
-    let h_syslog = if budget.is_exhausted() {
+    let h_syslog = if !allows("syslog_rotated") {
+        CollectorFilter::skipped_collector_health("syslog_rotated")
+    } else if budget.is_exhausted() {
         skipped_budget_exhausted()
     } else {
         collect_syslog_rotated(sysfs, sysfs_root, now_s, opts, &budget, &mut builder)
@@ -336,7 +482,9 @@ pub fn run_diagnostics_with_clock(
     collectors.insert("syslog_rotated".to_string(), h_syslog);
 
     // 11. rasdaemon_db
-    let h_ras = if budget.is_exhausted() {
+    let h_ras = if !allows("rasdaemon_db") {
+        CollectorFilter::skipped_collector_health("rasdaemon_db")
+    } else if budget.is_exhausted() {
         skipped_budget_exhausted()
     } else {
         collect_rasdaemon_db(sysfs_root, opts, &mut builder)
@@ -344,7 +492,9 @@ pub fn run_diagnostics_with_clock(
     collectors.insert("rasdaemon_db".to_string(), h_ras);
 
     // 12. mcelog
-    let h_mcelog = if budget.is_exhausted() {
+    let h_mcelog = if !allows("mcelog") {
+        CollectorFilter::skipped_collector_health("mcelog")
+    } else if budget.is_exhausted() {
         skipped_budget_exhausted()
     } else {
         collect_mcelog(sysfs, sysfs_root, now_s, opts, &mut builder)
@@ -352,7 +502,9 @@ pub fn run_diagnostics_with_clock(
     collectors.insert("mcelog".to_string(), h_mcelog);
 
     // 13. pstore
-    let h_pstore = if budget.is_exhausted() {
+    let h_pstore = if !allows("pstore") {
+        CollectorFilter::skipped_collector_health("pstore")
+    } else if budget.is_exhausted() {
         skipped_budget_exhausted()
     } else {
         collect_pstore(sysfs, now_s, opts, &mut builder)
@@ -360,7 +512,9 @@ pub fn run_diagnostics_with_clock(
     collectors.insert("pstore".to_string(), h_pstore);
 
     // 14. kdump
-    let h_kdump = if budget.is_exhausted() {
+    let h_kdump = if !allows("kdump") {
+        CollectorFilter::skipped_collector_health("kdump")
+    } else if budget.is_exhausted() {
         skipped_budget_exhausted()
     } else {
         collect_kdump(sysfs, sysfs_root, now_s, opts, &mut builder)
@@ -368,7 +522,9 @@ pub fn run_diagnostics_with_clock(
     collectors.insert("kdump".to_string(), h_kdump);
 
     // 15. storage_smart
-    let h_smart = if budget.is_exhausted() {
+    let h_smart = if !allows("storage_smart") {
+        CollectorFilter::skipped_collector_health("storage_smart")
+    } else if budget.is_exhausted() {
         skipped_budget_exhausted()
     } else {
         collect_storage_smart(sysfs, sysfs_root, opts, &budget, &mut builder)
@@ -376,15 +532,32 @@ pub fn run_diagnostics_with_clock(
     collectors.insert("storage_smart".to_string(), h_smart);
 
     // 16. nvidia_gpu
-    let h_gpu = if budget.is_exhausted() {
+    let h_gpu = if !allows("nvidia_gpu") {
+        CollectorFilter::skipped_collector_health("nvidia_gpu")
+    } else if budget.is_exhausted() {
         skipped_budget_exhausted()
     } else {
         collect_nvidia_gpu(sysfs, sysfs_root, opts, &budget, &mut builder)
     };
     collectors.insert("nvidia_gpu".to_string(), h_gpu);
 
-    // 17. boot_history
-    let (h_boot, boot_history) = if budget.is_exhausted() {
+    // 17. amd_gpu (pure read-only sysfs/RAS with BMC integrated VGA filter)
+    let h_amd_gpu = if !allows("amd_gpu") {
+        CollectorFilter::skipped_collector_health("amd_gpu")
+    } else if budget.is_exhausted() {
+        skipped_budget_exhausted()
+    } else {
+        collect_amd_gpu(sysfs, current_boot_id, &mut builder)
+    };
+    collectors.insert("amd_gpu".to_string(), h_amd_gpu);
+
+    // 18. boot_history
+    let (h_boot, mut boot_history) = if !allows("boot_history") {
+        (
+            CollectorFilter::skipped_collector_health("boot_history"),
+            Vec::new(),
+        )
+    } else if budget.is_exhausted() {
         (skipped_budget_exhausted(), Vec::new())
     } else {
         collect_boot_history(
@@ -400,9 +573,26 @@ pub fn run_diagnostics_with_clock(
     };
     collectors.insert("boot_history".to_string(), h_boot);
 
-    let fault_timeline = builder.build();
+    let mut fault_timeline = builder.build();
+    if window.is_active() {
+        boot_history = window.filter_boot_history(boot_history);
+        fault_timeline = window.filter_fault_timeline(fault_timeline);
+    }
+
     let partial_degraded = collectors.values().any(|c| c.status.is_degraded());
     let total_duration_ms = budget.elapsed_ms();
+    let requested_collectors = opts
+        .collector_filter
+        .as_ref()
+        .map(CollectorFilter::requested_collectors)
+        .unwrap_or_default();
+    let skipped_collectors = opts
+        .collector_filter
+        .as_ref()
+        .map(CollectorFilter::skipped_collectors)
+        .unwrap_or_default();
+    let correlation_id = opts.context.as_ref().and_then(|c| c.correlation_id.clone());
+    let context = opts.context.clone().filter(|c| !c.is_empty());
 
     DiagnosticsSummaryV1 {
         schema_version: DIAGNOSTICS_SCHEMA_VERSION.to_string(),
@@ -419,6 +609,13 @@ pub fn run_diagnostics_with_clock(
         collectors,
         boot_history,
         fault_timeline,
+        since_utc: window.since_rfc3339(),
+        until_utc: window.until_rfc3339(),
+        requested_collectors,
+        skipped_collectors,
+        correlation_id,
+        context,
+        baseline_delta: None,
     }
 }
 
@@ -1295,7 +1492,7 @@ fn collect_bmc_sel(
         }
 
         // 2. Check ipmitool_sel_elist command fixture.
-        match probe_ipmitool_sel_elist(sysfs_root, eff_timeout) {
+        match probe_ipmitool_sel_elist_isolated(sysfs_root, eff_timeout) {
             Ok(out) => {
                 let text = String::from_utf8_lossy(&out.stdout);
                 let count = emit_ipmitool_sel_entries(&text, builder);
@@ -1305,7 +1502,7 @@ fn collect_bmc_sel(
                     count,
                 );
             }
-            Err(OsError::NotFound(_)) => {
+            Err(IsolatedExecError::Os(OsError::NotFound(_))) => {
                 return CollectorHealth::with_metrics(
                     CollectorHealthStatus::NotSupported,
                     "not available: neither /dev/ipmi0 nor ipmitool present",
@@ -1313,7 +1510,7 @@ fn collect_bmc_sel(
                     0,
                 );
             }
-            Err(err) => return os_error_to_collector_health(&err, elapsed_ms(started)),
+            Err(err) => return isolated_error_to_collector_health(&err, elapsed_ms(started)).0,
         }
     }
 
@@ -1431,7 +1628,7 @@ fn collect_bmc_sel(
             let Some(rem_timeout) = budget.effective_timeout() else {
                 return skipped_budget_exhausted();
             };
-            match probe_ipmitool_sel_elist(None, rem_timeout) {
+            match probe_ipmitool_sel_elist_isolated(None, rem_timeout) {
                 Ok(out) => {
                     let text = String::from_utf8_lossy(&out.stdout);
                     let count = emit_ipmitool_sel_entries(&text, builder);
@@ -1441,7 +1638,7 @@ fn collect_bmc_sel(
                         count,
                     )
                 }
-                Err(OsError::NotFound(_)) => match ioctl_open_err {
+                Err(IsolatedExecError::Os(OsError::NotFound(_))) => match ioctl_open_err {
                     OsError::PermissionDenied(_) | OsError::Timeout(_) => {
                         os_error_to_collector_health(&ioctl_open_err, elapsed_ms(started))
                     }
@@ -1453,7 +1650,7 @@ fn collect_bmc_sel(
                     ),
                 },
                 Err(fallback_err) => {
-                    os_error_to_collector_health(&fallback_err, elapsed_ms(started))
+                    isolated_error_to_collector_health(&fallback_err, elapsed_ms(started)).0
                 }
             }
         }
@@ -1469,6 +1666,7 @@ fn collect_journald_history(
     sysfs_root: Option<&Path>,
     now_s: i64,
     opts: &DiagnosticsOptions,
+    window: &TimeWindow,
     budget: &DeadlineBudget,
     builder: &mut ForensicTimelineBuilder,
 ) -> (CollectorHealth, Vec<JournalBootRecord>) {
@@ -1497,9 +1695,9 @@ fn collect_journald_history(
         return (skipped_budget_exhausted(), Vec::new());
     };
 
-    let list_res = match probe_journal_list_boots(sysfs, list_timeout) {
+    let list_res = match probe_journal_list_boots_isolated(sysfs, list_timeout) {
         Ok(res) => res,
-        Err(OsError::NotFound(msg)) => {
+        Err(IsolatedExecError::Os(OsError::NotFound(msg))) => {
             let lower = msg.to_ascii_lowercase();
             let health = if lower.contains("no persistent") {
                 CollectorHealth::with_metrics(
@@ -1520,7 +1718,7 @@ fn collect_journald_history(
         }
         Err(err) => {
             return (
-                os_error_to_collector_health(&err, elapsed_ms(started)),
+                isolated_error_to_collector_health(&err, elapsed_ms(started)).0,
                 Vec::new(),
             );
         }
@@ -1532,16 +1730,25 @@ fn collect_journald_history(
 
     let max_boots = (opts.since_boots as usize).max(1);
     let cutoff_s = now_s.saturating_sub(i64::from(opts.since_days) * 86_400);
+    let effective_since_s = window.effective_since_s(now_s, opts.since_days);
 
     let mut boots_scanned: u64 = 0;
     let mut total_matches: u64 = 0;
-    let mut any_timeout = false;
+    let mut any_timeout_isolated = false;
+    let mut last_isolated_detail: Option<String> = None;
+    let mut budget_exhausted = false;
     let mut any_perm_denied = false;
     let mut any_error = false;
 
     for rec in boots.iter().take(max_boots) {
-        // Respect since_days cutoff for historical boots (never skip current boot 0).
-        if rec.boot_offset < 0 {
+        if window.is_active() {
+            let start_s = rec.start_utc.as_deref().and_then(parse_iso_utc_epoch);
+            let end_s = rec.end_utc.as_deref().and_then(parse_iso_utc_epoch);
+            if !window.overlaps_span(start_s, end_s) {
+                continue;
+            }
+        } else if rec.boot_offset < 0 {
+            // Respect since_days cutoff for historical boots (never skip current boot 0).
             if let Some(ts_epoch) = rec
                 .end_utc
                 .as_deref()
@@ -1555,17 +1762,17 @@ fn collect_journald_history(
         }
 
         let Some(boot_timeout) = budget.effective_timeout() else {
-            any_timeout = true;
+            budget_exhausted = true;
             break;
         };
 
-        match probe_journal_boot_logs(
+        match probe_journal_boot_logs_windowed_isolated(
             sysfs_root,
             rec.boot_offset,
-            opts.since_days,
+            effective_since_s,
+            window.until_utc_s,
             MAX_JOURNAL_LINES_PER_BOOT,
             boot_timeout,
-            MAX_JOURNAL_BYTES_PER_BOOT,
         ) {
             Ok(out) => {
                 boots_scanned += 1;
@@ -1598,13 +1805,17 @@ fn collect_journald_history(
                     }
                 }
             }
-            Err(OsError::Timeout(_)) => {
-                any_timeout = true;
+            Err(IsolatedExecError::TimeoutIsolated(report)) => {
+                any_timeout_isolated = true;
+                last_isolated_detail = Some(report.to_string());
             }
-            Err(OsError::PermissionDenied(_)) => {
+            Err(IsolatedExecError::Os(OsError::Timeout(_))) => {
+                any_timeout_isolated = true;
+            }
+            Err(IsolatedExecError::Os(OsError::PermissionDenied(_))) => {
                 any_perm_denied = true;
             }
-            Err(OsError::NotFound(_)) => {
+            Err(IsolatedExecError::Os(OsError::NotFound(_))) => {
                 // Individual historical boot log may be absent/vacuumed.
             }
             Err(_) => {
@@ -1619,11 +1830,30 @@ fn collect_journald_history(
         " (volatile journald: /var/log/journal absent)"
     };
 
-    let health = if any_timeout {
+    let health = if any_timeout_isolated {
+        let detail = if let Some(iso_detail) = last_isolated_detail {
+            format!(
+                "partial: scanned {boots_scanned}/{} boot(s), {total_matches} match(es) before timeout ({iso_detail}){volatile_note}",
+                boots.len().min(max_boots)
+            )
+        } else {
+            format!(
+                "partial: scanned {boots_scanned}/{} boot(s), {total_matches} match(es) before timeout (collector_status={COLLECTOR_STATUS_TIMEOUT_ISOLATED}){volatile_note}",
+                boots.len().min(max_boots)
+            )
+        };
+        CollectorHealth::with_metrics(
+            CollectorHealthStatus::Timeout,
+            detail,
+            elapsed_ms(started),
+            total_matches,
+        )
+        .with_collector_status(COLLECTOR_STATUS_TIMEOUT_ISOLATED)
+    } else if budget_exhausted {
         CollectorHealth::with_metrics(
             CollectorHealthStatus::Timeout,
             format!(
-                "partial: scanned {boots_scanned}/{} boot(s), {total_matches} match(es) before timeout{volatile_note}",
+                "partial: scanned {boots_scanned}/{} boot(s), {total_matches} match(es) before total timeout budget exhausted{volatile_note}",
                 boots.len().min(max_boots)
             ),
             elapsed_ms(started),
@@ -1915,9 +2145,12 @@ fn collect_mcelog(
 
     let mut records = 0u64;
 
-    // 1. Structured MCA block decoder.
-    let mca_records = dedup_mca_faults(parse_mca_from_text("mcelog", &text, None));
-    for rec in &mca_records {
+    // 1. Structured MCA block decoder (preserves `TIME <epoch>` and ISO-8601 line timestamps
+    //    and returns unconsumed lines so dated MCE lines are never double-counted).
+    let (mca_records, unconsumed_mcelog) =
+        parse_mca_from_text_with_timestamps_and_remainder("mcelog", &text, None);
+    for timed in &mca_records {
+        let rec = &timed.record;
         records += 1;
         let domain = match rec.bank {
             Some(b) => format!("mce:bank{b}"),
@@ -1935,7 +2168,7 @@ fn collect_mcelog(
             boot_id: None,
             boot_offset: None,
             source: "mcelog".to_string(),
-            timestamp: None,
+            timestamp: timed.timestamp_utc.clone(),
             count: 1,
             dedup_domain: domain,
             summary: format!(
@@ -1950,18 +2183,26 @@ fn collect_mcelog(
         });
     }
 
-    // 2. Line-level stream scan (captures dated MCE/hardware error lines with timestamps & addr).
-    if let Ok(scan) = scan_log_stream(text.as_bytes(), false, None, &LogScanLimits::default()) {
-        for m in scan.matches {
-            records += 1;
-            builder.push(historical_log_match_to_signal(
-                m,
-                DiagnosticScope::PreInstallHistory,
-                None,
-                None,
-                "mcelog",
-                now_s,
-            ));
+    // 2. Line-level stream scan on unconsumed lines only (captures non-bank dated hardware error
+    //    messages without duplicating structured MCA records already emitted above).
+    if !unconsumed_mcelog.trim().is_empty() {
+        if let Ok(scan) = scan_log_stream(
+            unconsumed_mcelog.as_bytes(),
+            false,
+            None,
+            &LogScanLimits::default(),
+        ) {
+            for m in scan.matches {
+                records += 1;
+                builder.push(historical_log_match_to_signal(
+                    m,
+                    DiagnosticScope::PreInstallHistory,
+                    None,
+                    None,
+                    "mcelog",
+                    now_s,
+                ));
+            }
         }
     }
 
@@ -2548,14 +2789,16 @@ fn collect_storage_smart(
 
     let mut probed_ok: u64 = 0;
     let mut faults_emitted: u64 = 0;
-    let mut any_timeout = false;
+    let mut any_timeout_isolated = false;
+    let mut last_isolated_detail: Option<String> = None;
+    let mut budget_exhausted = false;
     let mut any_perm_denied = false;
     let mut any_error = false;
     let sandbox = is_sandbox_root(sysfs_root);
 
     for dev in &devs {
         let Some(dev_timeout) = budget.effective_timeout() else {
-            any_timeout = true;
+            budget_exhausted = true;
             break;
         };
 
@@ -2589,7 +2832,7 @@ fn collect_storage_smart(
                         }
                     }
                     Err(OsError::Timeout(_)) => {
-                        any_timeout = true;
+                        any_timeout_isolated = true;
                         handled_via_ioctl = true;
                     }
                     Err(OsError::PermissionDenied(_)) => {
@@ -2600,17 +2843,17 @@ fn collect_storage_smart(
             }
 
             if !handled_via_ioctl {
-                let cli_res =
-                    probe_nvme_smart_cli(sysfs_root, &dev.dev_path, dev_timeout).or_else(|err| {
-                        match err {
-                            OsError::NotFound(_) | OsError::UnsupportedPlatform(_) => {
-                                let Some(t2) = budget.effective_timeout() else {
-                                    return Err(OsError::Timeout("smartctl"));
-                                };
-                                probe_smartctl_device(sysfs_root, &dev.dev_path, t2)
-                            }
-                            other => Err(other),
+                let cli_res = probe_nvme_smart_cli_isolated(sysfs_root, &dev.dev_path, dev_timeout)
+                    .or_else(|err| match err {
+                        IsolatedExecError::Os(
+                            OsError::NotFound(_) | OsError::UnsupportedPlatform(_),
+                        ) => {
+                            let Some(t2) = budget.effective_timeout() else {
+                                return Err(IsolatedExecError::Os(OsError::Timeout("smartctl")));
+                            };
+                            probe_smartctl_device_isolated(sysfs_root, &dev.dev_path, t2)
                         }
+                        other => Err(other),
                     });
 
                 match cli_res {
@@ -2623,14 +2866,24 @@ fn collect_storage_smart(
                             probed_ok += 1;
                         }
                     }
-                    Err(OsError::Timeout(_)) => any_timeout = true,
-                    Err(OsError::PermissionDenied(_)) => any_perm_denied = true,
-                    Err(OsError::NotFound(_)) | Err(OsError::UnsupportedPlatform(_)) => {}
+                    Err(IsolatedExecError::TimeoutIsolated(report)) => {
+                        any_timeout_isolated = true;
+                        last_isolated_detail = Some(report.to_string());
+                    }
+                    Err(IsolatedExecError::Os(OsError::Timeout(_))) => {
+                        any_timeout_isolated = true;
+                    }
+                    Err(IsolatedExecError::Os(OsError::PermissionDenied(_))) => {
+                        any_perm_denied = true
+                    }
+                    Err(IsolatedExecError::Os(
+                        OsError::NotFound(_) | OsError::UnsupportedPlatform(_),
+                    )) => {}
                     Err(_) => any_error = true,
                 }
             }
         } else {
-            match probe_smartctl_device(sysfs_root, &dev.dev_path, dev_timeout) {
+            match probe_smartctl_device_isolated(sysfs_root, &dev.dev_path, dev_timeout) {
                 Ok(out) => {
                     let text = String::from_utf8_lossy(&out.stdout);
                     probed_ok += 1;
@@ -2798,19 +3051,46 @@ fn collect_storage_smart(
                         }
                     }
                 }
-                Err(OsError::Timeout(_)) => any_timeout = true,
-                Err(OsError::PermissionDenied(_)) => any_perm_denied = true,
-                Err(OsError::NotFound(_)) | Err(OsError::UnsupportedPlatform(_)) => {}
+                Err(IsolatedExecError::TimeoutIsolated(report)) => {
+                    any_timeout_isolated = true;
+                    last_isolated_detail = Some(report.to_string());
+                }
+                Err(IsolatedExecError::Os(OsError::Timeout(_))) => {
+                    any_timeout_isolated = true;
+                }
+                Err(IsolatedExecError::Os(OsError::PermissionDenied(_))) => any_perm_denied = true,
+                Err(IsolatedExecError::Os(
+                    OsError::NotFound(_) | OsError::UnsupportedPlatform(_),
+                )) => {}
                 Err(_) => any_error = true,
             }
         }
     }
 
-    if any_timeout {
+    if any_timeout_isolated {
+        let detail = if let Some(iso_detail) = last_isolated_detail {
+            format!(
+                "partial: probed {probed_ok}/{} storage device(s) before timeout ({iso_detail})",
+                devs.len()
+            )
+        } else {
+            format!(
+                "partial: probed {probed_ok}/{} storage device(s) before timeout (collector_status={COLLECTOR_STATUS_TIMEOUT_ISOLATED})",
+                devs.len()
+            )
+        };
+        CollectorHealth::with_metrics(
+            CollectorHealthStatus::Timeout,
+            detail,
+            elapsed_ms(started),
+            faults_emitted,
+        )
+        .with_collector_status(COLLECTOR_STATUS_TIMEOUT_ISOLATED)
+    } else if budget_exhausted {
         CollectorHealth::with_metrics(
             CollectorHealthStatus::Timeout,
             format!(
-                "partial: probed {probed_ok}/{} storage device(s) before timeout",
+                "partial: probed {probed_ok}/{} storage device(s) before total timeout budget exhausted",
                 devs.len()
             ),
             elapsed_ms(started),
@@ -2882,18 +3162,30 @@ fn collect_nvidia_gpu(
         return skipped_budget_exhausted();
     };
 
-    let health_out = match probe_nvidia_smi_health(sysfs_root, eff_timeout) {
+    let health_out = match probe_nvidia_smi_health_isolated(sysfs_root, eff_timeout) {
         Ok(out) => out,
-        Err(err) => return os_error_to_collector_health(&err, elapsed_ms(started)),
+        Err(err) => return isolated_error_to_collector_health(&err, elapsed_ms(started)).0,
     };
 
     let mut gpus = parse_nvidia_smi_csv(&String::from_utf8_lossy(&health_out.stdout));
+    let mut remapped_timeout_isolated = false;
+    let mut remapped_isolated_detail: Option<String> = None;
     if !gpus.is_empty() {
         if let Some(rem_timeout) = budget.effective_timeout() {
-            if let Ok(rem_out) = probe_nvidia_smi_remapped(sysfs_root, rem_timeout) {
-                let remapped =
-                    parse_nvidia_smi_remapped_csv(&String::from_utf8_lossy(&rem_out.stdout));
-                merge_remapped_rows(&mut gpus, &remapped);
+            match probe_nvidia_smi_remapped_isolated(sysfs_root, rem_timeout) {
+                Ok(rem_out) => {
+                    let remapped =
+                        parse_nvidia_smi_remapped_csv(&String::from_utf8_lossy(&rem_out.stdout));
+                    merge_remapped_rows(&mut gpus, &remapped);
+                }
+                Err(IsolatedExecError::TimeoutIsolated(report)) => {
+                    remapped_timeout_isolated = true;
+                    remapped_isolated_detail = Some(report.to_string());
+                }
+                Err(IsolatedExecError::Os(OsError::Timeout(_))) => {
+                    remapped_timeout_isolated = true;
+                }
+                Err(_) => {}
             }
         }
     }
@@ -2998,10 +3290,319 @@ fn collect_nvidia_gpu(
         }
     }
 
+    if remapped_timeout_isolated {
+        let detail = if let Some(iso_detail) = remapped_isolated_detail {
+            format!(
+                "queried {} NVIDIA GPU(s) health ({faults} persistent fault(s)), but remapped-rows probe timed out ({iso_detail})",
+                gpus.len()
+            )
+        } else {
+            format!(
+                "queried {} NVIDIA GPU(s) health ({faults} persistent fault(s)), but remapped-rows probe timed out (collector_status={COLLECTOR_STATUS_TIMEOUT_ISOLATED})",
+                gpus.len()
+            )
+        };
+        return CollectorHealth::with_metrics(
+            CollectorHealthStatus::Timeout,
+            detail,
+            elapsed_ms(started),
+            faults,
+        )
+        .with_collector_status(COLLECTOR_STATUS_TIMEOUT_ISOLATED);
+    }
+
     CollectorHealth::ok(
         format!(
             "queried {} NVIDIA GPU(s) via nvidia-smi, {faults} persistent fault(s)",
             gpus.len()
+        ),
+        elapsed_ms(started),
+        faults,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Collector 17: amd_gpu (pure read-only sysfs/RAS + BMC display filter)
+// ---------------------------------------------------------------------------
+
+fn collect_amd_gpu(
+    sysfs: &dyn SysfsAccess,
+    current_boot_id: Option<&str>,
+    builder: &mut ForensicTimelineBuilder,
+) -> CollectorHealth {
+    let started = Instant::now();
+    let probe = probe_amd_gpus(sysfs);
+    if probe.gpus.is_empty() {
+        let detail = if probe.filtered_bmc_display_count > 0 {
+            format!(
+                "no discrete AMD GPU detected (filtered {} BMC display device(s))",
+                probe.filtered_bmc_display_count
+            )
+        } else {
+            "no discrete AMD GPU detected".to_string()
+        };
+        return CollectorHealth::with_metrics(
+            CollectorHealthStatus::NotSupported,
+            detail,
+            elapsed_ms(started),
+            0,
+        );
+    }
+
+    let mut faults = 0u64;
+    for raw in &probe.gpus {
+        let input = AmdGpuSysfsInput {
+            pci_bdf: raw.pci_bdf.clone(),
+            drm_card: raw.drm_card.clone(),
+            vendor_id: raw.vendor_id,
+            device_id: raw.device_id,
+            driver_name: raw.driver_name.clone(),
+            ras_err_files: raw.ras_err_files.clone(),
+            ras_features: raw.ras_features.clone(),
+            gpu_vram_bad_pages: raw.gpu_vram_bad_pages.clone(),
+            gpu_reset_count: raw.gpu_reset_count.clone(),
+            hwmon_temps_mc: raw.hwmon_temps_mc.clone(),
+            hwmon_power_uw: raw.hwmon_power_uw.clone(),
+            hwmon_power_cap_uw: raw.hwmon_power_cap_uw.clone(),
+            throttle_status: raw.throttle_status.clone(),
+            current_link_speed: raw.current_link_speed.clone(),
+            current_link_width: raw.current_link_width.clone(),
+            max_link_speed: raw.max_link_speed.clone(),
+            max_link_width: raw.max_link_width.clone(),
+        };
+        let summary = parse_amd_gpu_sysfs(&input);
+        let bdf = summary.pci_bdf.clone();
+
+        if summary.total_ue > 0 {
+            faults += 1;
+            builder.push(RawForensicSignal {
+                category: DiagnosticCategory::HardwareError,
+                severity: DiagnosticSeverity::Critical,
+                scope: DiagnosticScope::CurrentBoot,
+                boot_id: current_boot_id.map(str::to_string),
+                boot_offset: Some(0),
+                source: "amd_gpu".to_string(),
+                timestamp: None,
+                count: summary.total_ue,
+                dedup_domain: format!("amdgpu:ras_ue:{bdf}"),
+                summary: format!(
+                    "AMD GPU ({bdf}) RAS uncorrectable errors detected (umc_ue={}, total_ue={})",
+                    summary.umc_ue, summary.total_ue
+                ),
+                raw_excerpt: format!(
+                    "bdf={bdf} device=0x{:04x} umc_ue={} umc_ce={} total_ue={} total_ce={} bad_pages={}",
+                    summary.device_id,
+                    summary.umc_ue,
+                    summary.umc_ce,
+                    summary.total_ue,
+                    summary.total_ce,
+                    summary.vram_bad_pages
+                ),
+                probable_cause: Some(
+                    "Uncorrectable AMD GPU HBM/VRAM or compute block ECC/RAS hardware error"
+                        .to_string(),
+                ),
+                suggested_action: Some(
+                    "Drain GPU workloads, inspect HBM/VRAM bad pages and cooling, and schedule hardware RMA if UMC UE recurs"
+                        .to_string(),
+                ),
+            });
+        }
+
+        if summary.total_ce > 0 {
+            faults += 1;
+            builder.push(RawForensicSignal {
+                category: DiagnosticCategory::HardwareError,
+                severity: DiagnosticSeverity::Warning,
+                scope: DiagnosticScope::CurrentBoot,
+                boot_id: current_boot_id.map(str::to_string),
+                boot_offset: Some(0),
+                source: "amd_gpu".to_string(),
+                timestamp: None,
+                count: summary.total_ce,
+                dedup_domain: format!("amdgpu:ras_ce:{bdf}"),
+                summary: format!(
+                    "AMD GPU ({bdf}) RAS correctable errors detected (umc_ce={}, total_ce={})",
+                    summary.umc_ce, summary.total_ce
+                ),
+                raw_excerpt: format!(
+                    "bdf={bdf} device=0x{:04x} umc_ce={} total_ce={} bad_pages={}",
+                    summary.device_id, summary.umc_ce, summary.total_ce, summary.vram_bad_pages
+                ),
+                probable_cause: Some(
+                    "Correctable AMD GPU memory/fabric ECC error under sustained stress".to_string(),
+                ),
+                suggested_action: Some(
+                    "Monitor UMC correctable error rate and verify GPU memory temperature and voltage stability"
+                        .to_string(),
+                ),
+            });
+        }
+
+        if summary.vram_bad_pages > 0 {
+            faults += 1;
+            builder.push(RawForensicSignal {
+                category: DiagnosticCategory::HardwareError,
+                severity: DiagnosticSeverity::Warning,
+                scope: DiagnosticScope::FirmwarePersistent,
+                boot_id: None,
+                boot_offset: None,
+                source: "amd_gpu".to_string(),
+                timestamp: None,
+                count: summary.vram_bad_pages,
+                dedup_domain: format!("amdgpu:vram_bad_pages:{bdf}"),
+                summary: format!(
+                    "AMD GPU ({bdf}) persistent VRAM bad pages={}",
+                    summary.vram_bad_pages
+                ),
+                raw_excerpt: format!(
+                    "bdf={bdf} gpu_vram_bad_pages={}",
+                    summary.vram_bad_pages
+                ),
+                probable_cause: Some(
+                    "Retired VRAM pages recorded in AMD GPU EEPROM due to memory errors"
+                        .to_string(),
+                ),
+                suggested_action: Some(
+                    "Track VRAM bad page growth across stress cycles and verify vendor RMA threshold"
+                        .to_string(),
+                ),
+            });
+        }
+
+        if summary.gpu_reset_count > 0 {
+            faults += 1;
+            builder.push(RawForensicSignal {
+                category: DiagnosticCategory::TimeoutOrComm,
+                severity: DiagnosticSeverity::Warning,
+                scope: DiagnosticScope::CurrentBoot,
+                boot_id: current_boot_id.map(str::to_string),
+                boot_offset: Some(0),
+                source: "amd_gpu".to_string(),
+                timestamp: None,
+                count: summary.gpu_reset_count,
+                dedup_domain: format!("amdgpu:gpu_reset:{bdf}"),
+                summary: format!(
+                    "AMD GPU ({bdf}) recorded {} GPU reset(s)",
+                    summary.gpu_reset_count
+                ),
+                raw_excerpt: format!(
+                    "bdf={bdf} gpu_reset_count={}",
+                    summary.gpu_reset_count
+                ),
+                probable_cause: Some(
+                    "AMD GPU hang, ring timeout, or unrecoverable hardware fault triggered driver reset"
+                        .to_string(),
+                ),
+                suggested_action: Some(
+                    "Correlate with amdgpu kernel logs, RAS counters, and PCIe link health"
+                        .to_string(),
+                ),
+            });
+        }
+
+        if summary.throttled {
+            faults += 1;
+            let has_thermal_reason = summary.throttle_reasons.iter().any(|r| {
+                let rl = r.to_ascii_lowercase();
+                rl.contains("therm") || rl.contains("temp") || rl.contains("hot")
+            });
+            let has_power_reason = summary.throttle_reasons.iter().any(|r| {
+                let rl = r.to_ascii_lowercase();
+                rl.contains("power")
+                    || rl.contains("ppt")
+                    || rl.contains("tdp")
+                    || rl.contains("tdc")
+                    || rl.contains("edc")
+                    || rl.contains("current")
+            });
+            let (throttle_category, throttle_label) = if has_power_reason && !has_thermal_reason {
+                (DiagnosticCategory::PowerLimit, "power")
+            } else if has_thermal_reason && !has_power_reason {
+                (DiagnosticCategory::ThermalThrottle, "thermal")
+            } else {
+                (DiagnosticCategory::ThermalThrottle, "thermal/power")
+            };
+            builder.push(RawForensicSignal {
+                category: throttle_category,
+                severity: DiagnosticSeverity::Warning,
+                scope: DiagnosticScope::CurrentBoot,
+                boot_id: current_boot_id.map(str::to_string),
+                boot_offset: Some(0),
+                source: "amd_gpu".to_string(),
+                timestamp: None,
+                count: 1,
+                dedup_domain: format!("amdgpu:throttle:{bdf}"),
+                summary: format!(
+                    "AMD GPU ({bdf}) {throttle_label} throttling active ({})",
+                    summary.throttle_reasons.join(", ")
+                ),
+                raw_excerpt: format!(
+                    "bdf={bdf} temp_edge_c={:?} temp_junction_c={:?} power_w={:?} cap_w={:?} reasons=[{}]",
+                    summary.temp_edge_c,
+                    summary.temp_junction_c,
+                    summary.power_watts,
+                    summary.power_cap_watts,
+                    summary.throttle_reasons.join(",")
+                ),
+                probable_cause: Some(
+                    "GPU reached thermal or board power ceiling under load".to_string(),
+                ),
+                suggested_action: Some(
+                    "Inspect GPU cooling, chassis airflow, and power delivery headroom".to_string(),
+                ),
+            });
+        }
+
+        if summary.pcie_link_degraded {
+            faults += 1;
+            builder.push(RawForensicSignal {
+                category: DiagnosticCategory::HardwareError,
+                severity: DiagnosticSeverity::Warning,
+                scope: DiagnosticScope::CurrentBoot,
+                boot_id: current_boot_id.map(str::to_string),
+                boot_offset: Some(0),
+                source: "amd_gpu".to_string(),
+                timestamp: None,
+                count: 1,
+                dedup_domain: format!("amdgpu:pcie_link_degraded:{bdf}"),
+                summary: format!(
+                    "AMD GPU ({bdf}) PCIe link downgraded (current={}/x{}, max={}/x{})",
+                    summary.pcie_current_speed.as_deref().unwrap_or("?"),
+                    summary
+                        .pcie_current_width
+                        .map(|w| w.to_string())
+                        .unwrap_or_else(|| "?".to_string()),
+                    summary.pcie_max_speed.as_deref().unwrap_or("?"),
+                    summary
+                        .pcie_max_width
+                        .map(|w| w.to_string())
+                        .unwrap_or_else(|| "?".to_string()),
+                ),
+                raw_excerpt: format!(
+                    "bdf={bdf} cur_speed={:?} cur_width={:?} max_speed={:?} max_width={:?}",
+                    summary.pcie_current_speed,
+                    summary.pcie_current_width,
+                    summary.pcie_max_speed,
+                    summary.pcie_max_width,
+                ),
+                probable_cause: Some(
+                    "PCIe slot seating, riser signal integrity, or link retraining degraded GPU bandwidth"
+                        .to_string(),
+                ),
+                suggested_action: Some(
+                    "Reseat GPU/riser, check PCIe AER counters, and verify BIOS link speed policy"
+                        .to_string(),
+                ),
+            });
+        }
+    }
+
+    CollectorHealth::ok(
+        format!(
+            "probed {} discrete AMD GPU(s) via sysfs (filtered {} BMC display device(s)), {faults} fault(s)",
+            probe.gpus.len(),
+            probe.filtered_bmc_display_count
         ),
         elapsed_ms(started),
         faults,
@@ -3138,15 +3739,15 @@ fn collect_boot_history(
     // 1. Read binary `/var/log/wtmp` (pure Rust, 0 subprocesses).
     let mut wtmp_source_label = "wtmp";
     let mut wtmp_summary = read_wtmp_bytes(sysfs).ok().map(|b| parse_wtmp_binary(&b));
-    let mut last_x_err: Option<OsError> = None;
 
     // 2. Fall back to `last -x -F` when wtmp binary is unavailable or has no boot records.
+    let mut last_x_err: Option<IsolatedExecError> = None;
     let wtmp_has_boots = wtmp_summary
         .as_ref()
         .is_some_and(|s| !extract_wtmp_spans_clean(s).is_empty());
     if !wtmp_has_boots {
         if let Some(eff_timeout) = budget.effective_timeout() {
-            match probe_last_x_reboots(sysfs_root, eff_timeout) {
+            match probe_last_x_reboots_isolated(sysfs_root, eff_timeout) {
                 Ok(text) => {
                     let parsed = parse_last_x_text(&text);
                     if !extract_wtmp_spans_clean(&parsed).is_empty() {
@@ -3262,6 +3863,26 @@ fn collect_boot_history(
         }
     }
 
+    // Surface isolated `last -x` subprocess timeouts even when fallback `proc_boot_id` or
+    // `journal_boots` supplied partial entries, so a hung subprocess is never silently masked.
+    if let Some(ref err) = last_x_err {
+        if matches!(
+            err,
+            IsolatedExecError::TimeoutIsolated(_) | IsolatedExecError::Os(OsError::Timeout(_))
+        ) {
+            let mut health = isolated_error_to_collector_health(err, elapsed_ms(started)).0;
+            health.records_found = entries.len() as u64;
+            if !entries.is_empty() {
+                health.detail = format!(
+                    "partial: {} boot record(s) from fallback while last -x timed out ({})",
+                    entries.len(),
+                    health.detail
+                );
+            }
+            return (health, entries);
+        }
+    }
+
     if !entries.is_empty() {
         return (
             CollectorHealth::ok(
@@ -3277,9 +3898,13 @@ fn collect_boot_history(
     }
 
     if let Some(err) = last_x_err {
-        if matches!(err, OsError::PermissionDenied(_) | OsError::Timeout(_)) {
+        if matches!(
+            err,
+            IsolatedExecError::TimeoutIsolated(_)
+                | IsolatedExecError::Os(OsError::PermissionDenied(_) | OsError::Timeout(_))
+        ) {
             return (
-                os_error_to_collector_health(&err, elapsed_ms(started)),
+                isolated_error_to_collector_health(&err, elapsed_ms(started)).0,
                 Vec::new(),
             );
         }
@@ -3407,6 +4032,39 @@ fn historical_log_match_to_signal(
             };
             return RawForensicSignal {
                 category: DiagnosticCategory::HardwareError,
+                severity: corr.severity,
+                scope,
+                boot_id: boot_id.map(str::to_string),
+                boot_offset,
+                source: source.to_string(),
+                timestamp,
+                count: 1,
+                dedup_domain,
+                summary: corr.summary,
+                raw_excerpt: m.line,
+                probable_cause: Some(corr.probable_cause),
+                suggested_action: Some(corr.suggested_action),
+            };
+        }
+    }
+
+    // Enrich AMD amdgpu RAS / reset / ring-timeout lines via `correlate_amdgpu_ras_log_line`.
+    if m.kind == HistoricalLogKind::AmdgpuRas {
+        if let Some(corr) = correlate_amdgpu_ras_log_line(&m.line) {
+            let bdf = corr.pci_bdf.unwrap_or_else(|| "unknown".to_string());
+            let block = corr.ras_block.unwrap_or_else(|| "general".to_string());
+            let category = match corr.kind {
+                AmdGpuLogFaultKind::GpuReset | AmdGpuLogFaultKind::RingTimeout => {
+                    DiagnosticCategory::TimeoutOrComm
+                }
+                AmdGpuLogFaultKind::ThermalThrottle => DiagnosticCategory::ThermalThrottle,
+                AmdGpuLogFaultKind::RasUncorrectable | AmdGpuLogFaultKind::RasCorrectable => {
+                    DiagnosticCategory::HardwareError
+                }
+            };
+            let dedup_domain = format!("amdgpu:{block}:{bdf}");
+            return RawForensicSignal {
+                category,
                 severity: corr.severity,
                 scope,
                 boot_id: boot_id.map(str::to_string),
@@ -3587,6 +4245,14 @@ fn classify_historical_match(
             DiagnosticSeverity::Critical,
             format!(
                 "NVIDIA GPU fallen off the bus: {}",
+                sanitize_and_truncate_utf8(line, 160)
+            ),
+        ),
+        HistoricalLogKind::AmdgpuRas => (
+            DiagnosticCategory::HardwareError,
+            DiagnosticSeverity::Warning,
+            format!(
+                "AMD GPU RAS / reset event: {}",
                 sanitize_and_truncate_utf8(line, 160)
             ),
         ),
@@ -4036,6 +4702,7 @@ mod tests {
         // Exact 17 canonical collector keys
         let expected_keys = [
             "acpi_bert",
+            "amd_gpu",
             "bmc_sel",
             "boot_history",
             "edac_sysfs",
@@ -4053,7 +4720,7 @@ mod tests {
             "syslog_rotated",
             "thermal_sysfs",
         ];
-        assert_eq!(summary.collectors.len(), 17);
+        assert_eq!(summary.collectors.len(), 18);
         for key in expected_keys {
             assert!(
                 summary.collectors.contains_key(key),
@@ -4160,7 +4827,7 @@ mod tests {
             summary.collectors["rasdaemon_db"].status,
             CollectorHealthStatus::NotSupported
         );
-        assert_eq!(summary.collectors.len(), 17);
+        assert_eq!(summary.collectors.len(), 18);
 
         // Exhausted total timeout budget skips all collectors cleanly as Timeout
         let exhausted_opts = DiagnosticsOptions {
@@ -4170,7 +4837,7 @@ mod tests {
         };
         let skipped = run_diagnostics(&sysfs, Some(&root), None, &exhausted_opts);
         assert!(skipped.partial_degraded);
-        assert_eq!(skipped.collectors.len(), 17);
+        assert_eq!(skipped.collectors.len(), 18);
         for (name, h) in &skipped.collectors {
             assert_eq!(
                 h.status,

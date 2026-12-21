@@ -90,7 +90,8 @@ use serde_json::json;
 use crate::blackbox::ring::RingBuffer;
 use crate::config::HwboxConfig;
 use crate::forensics::{
-    parse_since_boots, parse_since_days, parse_timeout_ms, run_diagnostics_with_clock,
+    parse_collectors_arg, parse_since_boots, parse_since_days, parse_since_utc, parse_timeout_ms,
+    parse_until_utc, run_diagnostics_with_clock, validate_time_window_bounds,
 };
 use crate::history::scan_history_pattern;
 use crate::kdump_ownership::{lookup_kdump_owner, record_kdump_owners};
@@ -188,6 +189,69 @@ pub fn run(args: &[String]) -> i32 {
                     return 1;
                 }
             }
+        } else if let Some(val) = arg.strip_prefix("--since-utc=") {
+            match parse_since_utc(val) {
+                Ok(v) => diag_opts.since_utc_s = Some(v),
+                Err(msg) => {
+                    eprintln!("error: {msg}");
+                    return 1;
+                }
+            }
+        } else if arg == "--since-utc" {
+            i += 1;
+            let Some(val) = args.get(i) else {
+                eprintln!("error: --since-utc requires an RFC3339 UTC timestamp");
+                return 1;
+            };
+            match parse_since_utc(val) {
+                Ok(v) => diag_opts.since_utc_s = Some(v),
+                Err(msg) => {
+                    eprintln!("error: {msg}");
+                    return 1;
+                }
+            }
+        } else if let Some(val) = arg.strip_prefix("--until-utc=") {
+            match parse_until_utc(val) {
+                Ok(v) => diag_opts.until_utc_s = Some(v),
+                Err(msg) => {
+                    eprintln!("error: {msg}");
+                    return 1;
+                }
+            }
+        } else if arg == "--until-utc" {
+            i += 1;
+            let Some(val) = args.get(i) else {
+                eprintln!("error: --until-utc requires an RFC3339 UTC timestamp");
+                return 1;
+            };
+            match parse_until_utc(val) {
+                Ok(v) => diag_opts.until_utc_s = Some(v),
+                Err(msg) => {
+                    eprintln!("error: {msg}");
+                    return 1;
+                }
+            }
+        } else if let Some(val) = arg.strip_prefix("--collectors=") {
+            match parse_collectors_arg(val) {
+                Ok(v) => diag_opts.collector_filter = Some(v),
+                Err(msg) => {
+                    eprintln!("error: {msg}");
+                    return 1;
+                }
+            }
+        } else if arg == "--collectors" {
+            i += 1;
+            let Some(val) = args.get(i) else {
+                eprintln!("error: --collectors requires a comma-separated list");
+                return 1;
+            };
+            match parse_collectors_arg(val) {
+                Ok(v) => diag_opts.collector_filter = Some(v),
+                Err(msg) => {
+                    eprintln!("error: {msg}");
+                    return 1;
+                }
+            }
         } else if let Some(val) = arg.strip_prefix("--collector-timeout=") {
             match parse_timeout_ms(
                 val,
@@ -273,6 +337,11 @@ pub fn run(args: &[String]) -> i32 {
             return 1;
         }
         i += 1;
+    }
+
+    if let Err(msg) = validate_time_window_bounds(diag_opts.since_utc_s, diag_opts.until_utc_s) {
+        eprintln!("error: {msg}");
+        return 1;
     }
 
     let mut cfg = match HwboxConfig::load(config_path.as_deref()) {

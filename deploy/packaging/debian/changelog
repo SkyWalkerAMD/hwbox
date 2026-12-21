@@ -1,3 +1,26 @@
+hwbox (0.8.0-1) unstable; urgency=medium
+
+  * Release v0.8.0:
+    - Add RFC3339 UTC exact time-window filtering (`--since-utc`, `--until-utc`)
+      across journald, rotated syslog, rasdaemon, IPMI SEL, and GPU Xid events.
+    - Add deterministic archive byte-budget enforcement (`--max-archive-bytes`)
+      with priority-tiered head+tail truncation and `truncation_report` in
+      `manifest.json`.
+    - Add `hwbox api grab --api 1` (`mode = "rw"`, 0 stderr) and
+      `--neutral-root <name>` safe single-segment neutral archive output.
+    - Add targeted collector allowlists and built-in fast groups (`--collectors`)
+      with `requested_collectors` / `skipped_collectors` reporting.
+    - Add bounded, secret-scrubbed batch context injection (`--context-json`,
+      `--correlation-id`) and incremental baseline delta computation
+      (`api diagnostics --since-baseline`) with reboot/reset/wraparound handling.
+    - Add read-only AMD `amdgpu` sysfs/RAS collection (18th canonical collector)
+      with server BMC display filtering and Unix process-group timeout isolation
+      (`setpgid`, `SIGTERM` -> `SIGKILL`, non-blocking D-state detach,
+      `collector_status=timeout_isolated`).
+    - Publish and package `docs/INTEGRATION-CONTRACT-0.8.0.md`.
+
+ -- hwbox Maintainers <maintainers@example.invalid>  Mon, 21 Dec 2026 20:55:00 +0900
+
 hwbox (0.7.0-1) unstable; urgency=medium
 
   * Release v0.7.0:

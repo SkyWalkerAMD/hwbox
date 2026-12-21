@@ -2,45 +2,63 @@
 //! (live snapshot + recent incidents + full blackbox ring + pure-Rust wtmp boot history
 //! + compact terminal diagnostic card) with safe-by-default redaction and zero-PSK guarantee.
 
+use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, ErrorKind, Write};
-use std::path::{Path, PathBuf};
+use std::io::{self, ErrorKind, Read, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
+
+use flate2::read::ZlibDecoder;
+use flate2::write::ZlibEncoder;
+use flate2::Compression;
 
 use hwbox_decode::wtmp::{parse_wtmp_binary, WtmpRecord, UT_BOOT_TIME, UT_RUN_LVL};
 use hwbox_os::fs_atomic::write_file_atomic_mode;
 use hwbox_os::pstore_kdump::read_wtmp_bytes;
 use hwbox_os::sysfs::RealSysfs;
 use hwbox_os::{Clock, SysfsAccess, SystemClock};
+use hwbox_proto::context::{redact_batch_context, BatchContextV1};
 use hwbox_proto::diagnostics::{
-    DiagnosticsOptions, MAX_COLLECTOR_TIMEOUT_MS, MAX_TOTAL_TIMEOUT_MS, MIN_COLLECTOR_TIMEOUT_MS,
-    MIN_TOTAL_TIMEOUT_MS,
+    CollectorHealth, DiagnosticsOptions, MAX_COLLECTOR_TIMEOUT_MS, MAX_TOTAL_TIMEOUT_MS,
+    MIN_COLLECTOR_TIMEOUT_MS, MIN_TOTAL_TIMEOUT_MS,
 };
 use hwbox_proto::hash::sha256_hex;
+use hwbox_proto::neutral::{
+    is_safe_archive_member_path, neutral_config_header, neutral_default_filename,
+    neutral_redaction_notice_header, neutral_summary_title, scrub_brand_tokens_for_neutral_mode,
+    scrub_json_for_neutral_mode, validate_neutral_root,
+};
 use hwbox_proto::report::{
     BundleIndexEntry, GrabManifestV1, GrabResultV1, HistoryPattern, GRAB_MANIFEST_SCHEMA_VERSION,
 };
+use hwbox_proto::truncation::{parse_max_archive_bytes, TruncationReportV1};
 use hwbox_proto::PRODUCT_VERSION;
 use serde_json::Value;
 
+use crate::archive_budget::{enforce_archive_budget, BudgetError};
 use crate::commands::analyze::{
     format_duration_human, format_kernel_cmdline_flags, format_software_fault_line,
     format_userspace_crashes_line,
 };
 use crate::commands::bundle::{
     append_common_support_entries, append_full_ring_entries, append_incident_entries,
-    build_deterministic_tar_gz, capture_live_bundle_data, collect_doctor_warnings,
+    build_deterministic_tar_gz, capture_live_bundle_data_filtered, collect_doctor_warnings,
     extra_hostnames_for_redaction, format_blackbox_tail_block, harvest_incident_binary_serials,
     incident_sdc_label, load_full_ring_if_requested, load_incident_bundle_input,
-    redact_json_recursive, redact_text_lines, reject_existing_symlink_output, render_live_summary,
-    sanitize_single_line, LiveCaptureBundleData, LoadedIncidentBundleInput, RedactionContext,
-    MAX_LAST_N,
+    redact_json_recursive, redact_text_lines, reject_symlink_dir_and_ancestors,
+    reject_symlink_output_and_parent, render_live_summary, sanitize_single_line,
+    LiveCaptureBundleData, LoadedIncidentBundleInput, RedactionContext, MAX_LAST_N,
 };
 use crate::commands::collect::{read_boot_id, run_collect_with_diagnostics, CollectOutcome};
 use crate::commands::doctor::DoctorCheck;
 use crate::config::HwboxConfig;
+use crate::context_ingest::{
+    load_context_from_arg, render_context_json_bytes, render_context_summary_lines,
+};
 use crate::forensics::{
-    parse_since_boots, parse_since_days, parse_timeout_ms, run_diagnostics_with_clock,
+    parse_collectors_arg, parse_since_boots, parse_since_days, parse_since_utc, parse_timeout_ms,
+    parse_until_utc, run_diagnostics_with_clock, validate_time_window_bounds,
 };
 use crate::store::{format_utc_iso8601, format_utc_timestamp, IncidentStore};
 
@@ -65,6 +83,12 @@ pub struct GrabOptions {
     pub quiet: bool,
     pub json: bool,
     pub diagnostics: DiagnosticsOptions,
+    /// Optional compressed archive byte ceiling (`--max-archive-bytes`).
+    pub max_archive_bytes: Option<u64>,
+    /// Optional validated single-segment neutral root directory (`--neutral-root <name>`).
+    pub neutral_root: Option<String>,
+    /// Optional sanitized stress-batch context (`--context-json` / `--correlation-id`).
+    pub context: Option<BatchContextV1>,
 }
 
 /// Complete structured result returned by `execute_grab_with`.
@@ -74,6 +98,8 @@ pub struct GrabOutcome {
     #[allow(dead_code)]
     pub manifest: GrabManifestV1,
     pub terminal_card: String,
+    pub collectors: BTreeMap<String, CollectorHealth>,
+    pub duration_ms: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -87,10 +113,14 @@ const GRAB_USAGE: &str =
     "Usage: hwbox grab [-o <out.tar.gz>] [--last <0..10>] [--no-full-ring] [--no-collect]\n\
                           \x20                 [--redact | --raw-id] [--history | --include-pre-install]\n\
                           \x20                 [--since-boots <1..50>] [--since-days <1..365>]\n\
+                          \x20                 [--since-utc <RFC3339>] [--until-utc <RFC3339>]\n\
+                          \x20                 [--collectors <LIST>] [--max-archive-bytes <SIZE>]\n\
+                          \x20                 [--neutral-root <NAME>] [--context-json <PATH|JSON>]\n\
+                          \x20                 [--correlation-id <ID>]\n\
                           \x20                 [--collector-timeout <sec|Ns|Nms>] [--total-timeout <sec|Ns|Nms>]\n\
                           \x20                 [-q | --quiet] [--json] [--config PATH] [--state-dir DIR]\n";
 
-fn parse_grab_last_n(raw: &str) -> Result<usize, String> {
+pub(crate) fn parse_grab_last_n(raw: &str) -> Result<usize, String> {
     let n = raw
         .trim()
         .parse::<usize>()
@@ -115,6 +145,10 @@ fn parse_grab_args(args: &[String]) -> Result<Option<ParsedGrabArgs>, String> {
     let mut config_path: Option<PathBuf> = None;
     let mut state_dir: Option<PathBuf> = None;
     let mut diagnostics = DiagnosticsOptions::default();
+    let mut max_archive_bytes: Option<u64> = None;
+    let mut neutral_root: Option<String> = None;
+    let mut context_json_arg: Option<String> = None;
+    let mut correlation_id_arg: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -152,6 +186,62 @@ fn parse_grab_args(args: &[String]) -> Result<Option<ParsedGrabArgs>, String> {
                 .get(i)
                 .ok_or_else(|| "--since-days requires <1..365>".to_string())?;
             diagnostics.since_days = parse_since_days(val)?;
+        } else if let Some(val) = arg.strip_prefix("--since-utc=") {
+            diagnostics.since_utc_s = Some(parse_since_utc(val)?);
+        } else if arg == "--since-utc" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| "--since-utc requires an RFC3339 UTC timestamp".to_string())?;
+            diagnostics.since_utc_s = Some(parse_since_utc(val)?);
+        } else if let Some(val) = arg.strip_prefix("--until-utc=") {
+            diagnostics.until_utc_s = Some(parse_until_utc(val)?);
+        } else if arg == "--until-utc" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| "--until-utc requires an RFC3339 UTC timestamp".to_string())?;
+            diagnostics.until_utc_s = Some(parse_until_utc(val)?);
+        } else if let Some(val) = arg.strip_prefix("--collectors=") {
+            diagnostics.collector_filter = Some(parse_collectors_arg(val)?);
+        } else if arg == "--collectors" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| "--collectors requires a comma-separated list".to_string())?;
+            diagnostics.collector_filter = Some(parse_collectors_arg(val)?);
+        } else if let Some(val) = arg.strip_prefix("--max-archive-bytes=") {
+            max_archive_bytes = Some(parse_max_archive_bytes(val)?);
+        } else if arg == "--max-archive-bytes" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| "--max-archive-bytes requires a byte size (e.g. 10M)".to_string())?;
+            max_archive_bytes = Some(parse_max_archive_bytes(val)?);
+        } else if let Some(val) = arg.strip_prefix("--neutral-root=") {
+            neutral_root = Some(validate_neutral_root(val)?);
+        } else if arg == "--neutral-root" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| "--neutral-root requires a safe single-segment name".to_string())?;
+            neutral_root = Some(validate_neutral_root(val)?);
+        } else if let Some(val) = arg.strip_prefix("--context-json=") {
+            context_json_arg = Some(val.to_string());
+        } else if arg == "--context-json" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| "--context-json requires a file path or inline JSON".to_string())?;
+            context_json_arg = Some(val.clone());
+        } else if let Some(val) = arg.strip_prefix("--correlation-id=") {
+            correlation_id_arg = Some(val.to_string());
+        } else if arg == "--correlation-id" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| "--correlation-id requires an identifier".to_string())?;
+            correlation_id_arg = Some(val.clone());
         } else if let Some(val) = arg.strip_prefix("--collector-timeout=") {
             diagnostics.collector_timeout_ms = parse_timeout_ms(
                 val,
@@ -250,6 +340,11 @@ fn parse_grab_args(args: &[String]) -> Result<Option<ParsedGrabArgs>, String> {
         return Err("--redact and --raw-id are mutually exclusive".to_string());
     }
 
+    validate_time_window_bounds(diagnostics.since_utc_s, diagnostics.until_utc_s)?;
+    let context =
+        load_context_from_arg(context_json_arg.as_deref(), correlation_id_arg.as_deref())?;
+    diagnostics.context = context.clone();
+
     let redact = if redact_flag {
         Some(true)
     } else if raw_id_flag {
@@ -268,6 +363,9 @@ fn parse_grab_args(args: &[String]) -> Result<Option<ParsedGrabArgs>, String> {
             quiet,
             json,
             diagnostics,
+            max_archive_bytes,
+            neutral_root,
+            context,
         },
         config_path,
         state_dir,
@@ -398,43 +496,6 @@ fn resolve_default_output_dir(configured: &str) -> PathBuf {
         }
     }
     PathBuf::from(trimmed)
-}
-
-fn reject_symlink_dir_and_ancestors(dir: &Path) -> Result<(), String> {
-    for anc in dir.ancestors() {
-        if anc.as_os_str().is_empty() || anc.parent().is_none() {
-            continue;
-        }
-        match fs::symlink_metadata(anc) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(format!(
-                        "refusing to write archive through symlink directory component: {}",
-                        anc.display()
-                    ));
-                }
-                if !meta.file_type().is_dir() {
-                    return Err(format!(
-                        "output parent path component is not a directory: {}",
-                        anc.display()
-                    ));
-                }
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => continue,
-            Err(_) => continue,
-        }
-    }
-    Ok(())
-}
-
-fn reject_symlink_output_and_parent(out_path: &Path) -> Result<(), String> {
-    reject_existing_symlink_output(out_path)?;
-    if let Some(parent) = out_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            reject_symlink_dir_and_ancestors(parent)?;
-        }
-    }
-    Ok(())
 }
 
 fn push_unique_warning(warnings: &mut Vec<String>, msg: String) {
@@ -956,7 +1017,15 @@ pub fn execute_grab_with(
     clock: Arc<dyn Clock>,
     opts: &GrabOptions,
 ) -> Result<GrabOutcome, String> {
+    let grab_started = Instant::now();
     cfg.bundle.validate()?;
+    validate_time_window_bounds(opts.diagnostics.since_utc_s, opts.diagnostics.until_utc_s)?;
+
+    let validated_neutral_root = match opts.neutral_root {
+        Some(ref raw) => Some(validate_neutral_root(raw)?),
+        None => None,
+    };
+    let is_neutral = validated_neutral_root.is_some();
 
     let requested_last = opts.last_n.unwrap_or(cfg.bundle.default_last);
     if requested_last > MAX_LAST_N {
@@ -1013,10 +1082,19 @@ pub fn execute_grab_with(
 
     let now_s = clock.now_realtime_s();
     let ts_compact = format_utc_timestamp(now_s);
-    let archive_root = format!("hwbox-grab-{ts_compact}");
+    let archive_root = validated_neutral_root
+        .clone()
+        .unwrap_or_else(|| format!("hwbox-grab-{ts_compact}"));
 
     // Strictly read-only live capture (zero subprocesses when --history is off, zero psk_file open/read).
-    let mut live = capture_live_bundle_data(cfg, sysfs, clock.as_ref(), now_s, full_ring.as_ref());
+    let mut live = capture_live_bundle_data_filtered(
+        cfg,
+        sysfs,
+        clock.as_ref(),
+        now_s,
+        full_ring.as_ref(),
+        opts.diagnostics.collector_filter.as_ref(),
+    );
     let sysfs_root = sysfs.is_custom_root().then(|| sysfs.root());
     let mut diag = run_diagnostics_with_clock(
         sysfs,
@@ -1025,6 +1103,9 @@ pub fn execute_grab_with(
         clock.as_ref(),
         &opts.diagnostics,
     );
+    let outcome_collectors = diag.collectors.clone();
+    let requested_collectors = diag.requested_collectors.clone();
+    let skipped_collectors = diag.skipped_collectors.clone();
     // Normalize per-collector wall-clock duration_ms inside deterministic archives so identical
     // clock/fixture inputs always yield byte-for-byte identical `.tar.gz` SHA-256 digests.
     for health in diag.collectors.values_mut() {
@@ -1175,9 +1256,16 @@ pub fn execute_grab_with(
 
     if redact && !all_omitted_paths.is_empty() {
         all_omitted_paths.sort();
-        let mut notice = String::from(
-            "hwbox grab --redact omitted raw incident artifacts that embed plaintext hardware serial numbers or could not be safely decompressed/redacted:\n",
-        );
+        let mut notice = if is_neutral {
+            format!(
+                "{}\n",
+                neutral_redaction_notice_header().trim_end_matches('\n')
+            )
+        } else {
+            String::from(
+                "hwbox grab --redact omitted raw incident artifacts that embed plaintext hardware serial numbers or could not be safely decompressed/redacted:\n",
+            )
+        };
         let mut has_corrupt_pstore = false;
         let mut has_other_omitted = false;
         for p in &all_omitted_paths {
@@ -1206,6 +1294,27 @@ pub fn execute_grab_with(
         }
     }
 
+    // 1b. Optional sanitized stress-batch context (`<root>/context.json`, Tier 0 protected).
+    let mut final_context = opts
+        .context
+        .clone()
+        .or_else(|| opts.diagnostics.context.clone());
+    if let Some(ref mut ctx) = final_context {
+        if redact {
+            redact_batch_context(ctx, |s| redact_ctx.scrub_text(s));
+        }
+        if is_neutral {
+            if let Ok(val) = serde_json::to_value(&*ctx) {
+                let scrubbed = scrub_json_for_neutral_mode(val);
+                if let Ok(rebuilt) = serde_json::from_value::<BatchContextV1>(scrubbed) {
+                    *ctx = rebuilt;
+                }
+            }
+        }
+        let ctx_bytes = render_context_json_bytes(ctx)?;
+        entries.push((format!("{archive_root}/context.json"), ctx_bytes));
+    }
+
     // 2. Live snapshot under `<root>/live/`
     if redact {
         redact_json_recursive(&mut live_val, &redact_ctx);
@@ -1215,6 +1324,9 @@ pub fn execute_grab_with(
                 Value::String("REDACTED-HOST".to_string()),
             );
         }
+    }
+    if is_neutral {
+        live_val = scrub_json_for_neutral_mode(live_val);
     }
     let mut live_report_bytes = serde_json::to_vec_pretty(&live_val)
         .map_err(|e| format!("failed to format live_report.json: {e}"))?;
@@ -1317,8 +1429,19 @@ pub fn execute_grab_with(
         &mut entries,
     )?;
 
+    if is_neutral {
+        neutralize_archive_entries(&archive_root, &mut entries);
+        for w in &mut warnings {
+            *w = scrub_brand_tokens_for_neutral_mode(w);
+        }
+    }
+
     // 6. `<root>/manifest.json` (`GrabManifestV1`)
-    let manifest_raw = GrabManifestV1 {
+    let correlation_id = final_context
+        .as_ref()
+        .and_then(|c| c.correlation_id.clone());
+    let context_included = final_context.as_ref().map(|c| !c.is_empty());
+    let base_manifest = GrabManifestV1 {
         schema_version: GRAB_MANIFEST_SCHEMA_VERSION,
         hwbox_version: PRODUCT_VERSION.to_string(),
         captured_at_utc: live.snapshot.captured_at_utc.clone(),
@@ -1338,49 +1461,168 @@ pub fn execute_grab_with(
         incident_count: incident_count as u32,
         incidents: index_entries,
         warnings: warnings.clone(),
+        neutral_root: validated_neutral_root.clone(),
+        truncation_report: None,
+        requested_collectors: requested_collectors.clone(),
+        skipped_collectors: skipped_collectors.clone(),
+        correlation_id: correlation_id.clone(),
+        context: final_context.clone(),
     };
 
-    let mut manifest_val = serde_json::to_value(&manifest_raw)
-        .map_err(|e| format!("failed to serialize manifest.json: {e}"))?;
-    if redact {
-        redact_json_recursive(&mut manifest_val, &redact_ctx);
-        if let Some(obj) = manifest_val.as_object_mut() {
-            obj.insert(
-                "host_hostname".to_string(),
-                Value::String("REDACTED-HOST".to_string()),
+    let build_manifest_and_summary = |trunc_report: Option<TruncationReportV1>,
+                                      has_full_ring: bool|
+     -> Result<(GrabManifestV1, Vec<u8>, Vec<u8>), String> {
+        let mut m = base_manifest.clone();
+        m.full_ring_included = has_full_ring;
+        m.truncation_report = trunc_report;
+        let mut manifest_val = serde_json::to_value(&m)
+            .map_err(|e| format!("failed to serialize manifest.json: {e}"))?;
+        if redact {
+            redact_json_recursive(&mut manifest_val, &redact_ctx);
+            if let Some(obj) = manifest_val.as_object_mut() {
+                obj.insert(
+                    "host_hostname".to_string(),
+                    Value::String("REDACTED-HOST".to_string()),
+                );
+            }
+        }
+        if is_neutral {
+            manifest_val = scrub_json_for_neutral_mode(manifest_val);
+        }
+        let manifest_typed: GrabManifestV1 = serde_json::from_value(manifest_val.clone())
+            .map_err(|e| format!("failed to round-trip manifest.json: {e}"))?;
+        let mut manifest_bytes = serde_json::to_vec_pretty(&manifest_val)
+            .map_err(|e| format!("failed to format manifest.json: {e}"))?;
+        manifest_bytes.push(b'\n');
+
+        let mut grab_summary_raw = render_grab_summary(
+            &archive_root,
+            &live,
+            &manifest_typed,
+            &table_rows,
+            sdc_incident_count,
+            newest_history_pattern.as_ref(),
+            &doc_warnings,
+            redact,
+        );
+        if let Some(ref ctx) = final_context {
+            let ctx_lines = render_context_summary_lines(ctx);
+            if !ctx_lines.is_empty() {
+                grab_summary_raw.push_str("\n=== BATCH CONTEXT ===\n");
+                for line in ctx_lines {
+                    grab_summary_raw.push_str(&line);
+                    grab_summary_raw.push('\n');
+                }
+            }
+        }
+        if let Some(ref tr) = manifest_typed.truncation_report {
+            if tr.truncated {
+                grab_summary_raw.push_str(&format!(
+                        "\n=== ARCHIVE BUDGET ===\nbudget_bytes={} final_archive_bytes={} dropped={} truncated={}\n",
+                        tr.budget_bytes, tr.final_archive_bytes, tr.dropped_count, tr.truncated_count
+                    ));
+            }
+        }
+        let mut grab_summary = if redact {
+            redact_text_lines(&grab_summary_raw, &redact_ctx)
+        } else {
+            grab_summary_raw
+        };
+        if is_neutral {
+            grab_summary = format!(
+                "{}\n{}",
+                neutral_summary_title(),
+                scrub_brand_tokens_for_neutral_mode(&grab_summary)
             );
         }
-    }
-    let manifest: GrabManifestV1 = serde_json::from_value(manifest_val.clone())
-        .map_err(|e| format!("failed to round-trip manifest.json: {e}"))?;
-    let mut manifest_bytes = serde_json::to_vec_pretty(&manifest_val)
-        .map_err(|e| format!("failed to format manifest.json: {e}"))?;
-    manifest_bytes.push(b'\n');
-    entries.push((format!("{archive_root}/manifest.json"), manifest_bytes));
-
-    // 7. `<root>/GRAB_SUMMARY.txt` (5-section unified summary)
-    let grab_summary_raw = render_grab_summary(
-        &archive_root,
-        &live,
-        &manifest,
-        &table_rows,
-        sdc_incident_count,
-        newest_history_pattern.as_ref(),
-        &doc_warnings,
-        redact,
-    );
-    let grab_summary = if redact {
-        redact_text_lines(&grab_summary_raw, &redact_ctx)
-    } else {
-        grab_summary_raw
+        Ok((manifest_typed, manifest_bytes, grab_summary.into_bytes()))
     };
-    entries.push((
-        format!("{archive_root}/GRAB_SUMMARY.txt"),
-        grab_summary.into_bytes(),
-    ));
 
-    // Build deterministic single-layer `.tar.gz` and write atomically.
-    let archive_bytes = build_deterministic_tar_gz(entries)?;
+    let (initial_manifest, initial_manifest_bytes, initial_summary_bytes) =
+        build_manifest_and_summary(None, full_ring_included)?;
+    let manifest_archive_path = format!("{archive_root}/manifest.json");
+    let summary_archive_path = format!("{archive_root}/GRAB_SUMMARY.txt");
+    let full_ring_archive_path = format!("{archive_root}/raw/blackbox_full.ring");
+    entries.push((manifest_archive_path.clone(), initial_manifest_bytes));
+    entries.push((summary_archive_path.clone(), initial_summary_bytes));
+
+    // Validate every archive member path before packing (anti-traversal defense-in-depth).
+    for (full_path, _) in &entries {
+        let rel = full_path
+            .strip_prefix(&format!("{archive_root}/"))
+            .ok_or_else(|| format!("archive entry outside root '{archive_root}': {full_path}"))?;
+        is_safe_archive_member_path(&archive_root, rel)?;
+    }
+
+    // Build deterministic single-layer `.tar.gz` (with optional `--max-archive-bytes` budget).
+    let (archive_bytes, manifest, truncation_report) = if let Some(max_bytes) =
+        opts.max_archive_bytes
+    {
+        let mut last_manifest = initial_manifest;
+        let enforced = enforce_archive_budget(
+                entries,
+                &archive_root,
+                max_bytes,
+                is_neutral,
+                |staged, report| {
+                    let has_full_ring = staged.iter().any(|(p, _)| p == &full_ring_archive_path);
+                    let (m_typed, m_bytes, s_bytes) =
+                        build_manifest_and_summary(Some(report.clone()), has_full_ring)?;
+                    last_manifest = m_typed;
+                    let summary_compacted = report
+                        .entries
+                        .iter()
+                        .any(|e| e.path == "GRAB_SUMMARY.txt");
+                    let mut pack_entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(staged.len() + 2);
+                    let mut has_manifest = false;
+                    let mut has_summary = false;
+                    for (path, payload) in staged {
+                        if path == &manifest_archive_path {
+                            pack_entries.push((path.clone(), m_bytes.clone()));
+                            has_manifest = true;
+                        } else if path == &summary_archive_path {
+                            // Keep budget-compacted summary ONLY when Tier 0 compaction explicitly
+                            // targeted `GRAB_SUMMARY.txt`; otherwise emit fresh `s_bytes` with the
+                            // up-to-date `=== ARCHIVE BUDGET ===` section.
+                            let chosen = if summary_compacted && payload.len() < s_bytes.len() {
+                                payload.clone()
+                            } else {
+                                s_bytes.clone()
+                            };
+                            pack_entries.push((path.clone(), chosen));
+                            has_summary = true;
+                        } else {
+                            pack_entries.push((path.clone(), payload.clone()));
+                        }
+                    }
+                    if !has_manifest {
+                        pack_entries.push((manifest_archive_path.clone(), m_bytes));
+                    }
+                    if !has_summary {
+                        pack_entries.push((summary_archive_path.clone(), s_bytes));
+                    }
+                    build_deterministic_tar_gz(pack_entries)
+                },
+            )
+            .map_err(|err| match err {
+                BudgetError::FloorExceeded {
+                    budget_bytes,
+                    minimum_core_bytes,
+                } => format!(
+                    "archive_budget_too_small: --max-archive-bytes ({budget_bytes}) is below minimum core payload ({minimum_core_bytes} bytes)"
+                ),
+                BudgetError::PackFailed(msg) => msg,
+            })?;
+        last_manifest.full_ring_included = enforced
+            .entries
+            .iter()
+            .any(|(p, _)| p == &full_ring_archive_path);
+        last_manifest.truncation_report = Some(enforced.report.clone());
+        (enforced.archive_bytes, last_manifest, Some(enforced.report))
+    } else {
+        let bytes = build_deterministic_tar_gz(entries)?;
+        (bytes, initial_manifest, None)
+    };
     let digest = sha256_hex(&archive_bytes);
     let size_bytes = archive_bytes.len() as u64;
 
@@ -1388,7 +1630,11 @@ pub fn execute_grab_with(
         explicit.clone()
     } else {
         let out_dir = resolve_default_output_dir(&cfg.bundle.default_output_dir);
-        let default_name = default_grab_filename(&live.snapshot.host.hostname, &ts_compact, redact);
+        let default_name = if let Some(ref nr) = validated_neutral_root {
+            neutral_default_filename(nr)
+        } else {
+            default_grab_filename(&live.snapshot.host.hostname, &ts_compact, redact)
+        };
         out_dir.join(default_name)
     };
     reject_symlink_output_and_parent(&out_path)?;
@@ -1414,6 +1660,7 @@ pub fn execute_grab_with(
             _ => {}
         }
     }
+    let duration_ms = u64::try_from(grab_started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     let result = GrabResultV1 {
         ok: true,
@@ -1424,7 +1671,7 @@ pub fn execute_grab_with(
         sha256: digest,
         redacted: redact,
         incident_count: manifest.incident_count,
-        full_ring_included,
+        full_ring_included: manifest.full_ring_included,
         live_included: true,
         latest_verdict,
         latest_attribution,
@@ -1432,6 +1679,13 @@ pub fn execute_grab_with(
         doctor_warn_count,
         doctor_fail_count,
         warnings: manifest.warnings.clone(),
+        neutral_root: validated_neutral_root,
+        duration_ms: None,
+        truncation_report,
+        requested_collectors,
+        skipped_collectors,
+        correlation_id,
+        context_included: context_included.filter(|&v| v),
     };
 
     let terminal_card = render_terminal_card(
@@ -1447,13 +1701,87 @@ pub fn execute_grab_with(
         result,
         manifest,
         terminal_card,
+        collectors: outcome_collectors,
+        duration_ms,
     })
+}
+
+const MAX_ZLIB_NEUTRALIZE_BYTES: usize = 4 * 1024 * 1024;
+
+fn neutralize_archive_entries(archive_root: &str, entries: &mut Vec<(String, Vec<u8>)>) {
+    let prefix = format!("{archive_root}/");
+    entries.retain_mut(|(path, payload)| {
+        let rel = path.strip_prefix(&prefix).unwrap_or(path.as_str());
+        let lower = rel.to_ascii_lowercase();
+        if lower.ends_with(".ring") || lower.ends_with(".bin") {
+            return true;
+        }
+        if lower.ends_with(".enc.z") || lower.ends_with(".z") {
+            let mut decoder =
+                ZlibDecoder::new(payload.as_slice()).take((MAX_ZLIB_NEUTRALIZE_BYTES as u64) + 1);
+            let mut decompressed = Vec::new();
+            if decoder.read_to_end(&mut decompressed).is_ok()
+                && decompressed.len() <= MAX_ZLIB_NEUTRALIZE_BYTES
+            {
+                let text = String::from_utf8_lossy(&decompressed);
+                let scrubbed = scrub_brand_tokens_for_neutral_mode(&text);
+                let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+                if enc.write_all(scrubbed.as_bytes()).is_ok() {
+                    if let Ok(recompressed) = enc.finish() {
+                        *payload = recompressed;
+                        return true;
+                    }
+                }
+            }
+            // Fail-closed: never emit corrupt or oversized compressed artifacts unscrubbed in neutral mode.
+            return false;
+        }
+        if rel == "config_redacted.toml" {
+            let text = String::from_utf8_lossy(payload);
+            let mut replaced = text.replacen(
+                "# Sanitized hwbox effective configuration (PSK/secret contents are NEVER bundled)",
+                neutral_config_header().trim_end_matches('\n'),
+                1,
+            );
+            replaced = scrub_brand_tokens_for_neutral_mode(&replaced);
+            *payload = replaced.into_bytes();
+            return true;
+        }
+        if lower.ends_with(".json") {
+            if let Ok(val) = serde_json::from_slice::<Value>(payload) {
+                let scrubbed = scrub_json_for_neutral_mode(val);
+                if let Ok(mut out) = serde_json::to_vec_pretty(&scrubbed) {
+                    out.push(b'\n');
+                    *payload = out;
+                }
+            }
+            return true;
+        }
+        let is_pstore_text = lower.contains("/raw/pstore/") || lower.starts_with("raw/pstore/");
+        if lower.ends_with(".txt")
+            || lower.ends_with(".log")
+            || lower.ends_with(".toml")
+            || is_pstore_text
+        {
+            let text = String::from_utf8_lossy(payload);
+            *payload = scrub_brand_tokens_for_neutral_mode(&text).into_bytes();
+            return true;
+        }
+        // Defense-in-depth: scrub any remaining extensionless UTF-8 text file (zero NUL bytes).
+        if !payload.contains(&0) {
+            if let Ok(text) = std::str::from_utf8(payload) {
+                *payload = scrub_brand_tokens_for_neutral_mode(text).into_bytes();
+            }
+        }
+        true
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Read;
+    use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use flate2::read::GzDecoder;

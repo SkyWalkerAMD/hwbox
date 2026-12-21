@@ -7,14 +7,17 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::cmd_exec::{
-    fixture_cmd_override, fixture_cmd_override_sysfs, is_sandbox_root, run_command_bounded,
-    CommandOutput,
+    fixture_cmd_override_isolated, fixture_cmd_override_sysfs_isolated, is_sandbox_root,
+    run_command_isolated, CommandOutput, IsolatedExecError,
 };
 use crate::sysfs::ENV_SYSFS_ROOT;
 use crate::traits::{OsError, SysfsAccess};
 
 /// Hard upper bound (512 KiB) on `journalctl --list-boots` stdout.
 pub const MAX_JOURNAL_BOOTS_STDOUT_BYTES: usize = 512 * 1024;
+
+/// Default hard upper bound (2 MiB) on captured `journalctl -b <offset>` stdout bytes.
+pub const DEFAULT_MAX_JOURNAL_BOOT_STDOUT_BYTES: usize = 2 * 1024 * 1024;
 
 /// Result of probing `journalctl --list-boots` alongside `/var/log/journal` persistence check.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,25 +66,29 @@ fn classify_journalctl_failure(label: &str, out: &CommandOutput) -> OsError {
 }
 
 /// Probe boot history via `journalctl --list-boots --no-pager` (bounded, EL7 compatible, and
-/// fixture-overridable via `hwbox_fixture/cmd/journalctl_list_boots.{json,txt}`).
-pub fn probe_journal_list_boots(
+/// fixture-overridable via `hwbox_fixture/cmd/journalctl_list_boots.{json,txt}`) preserving
+/// [`IsolatedExecError`] timeout-isolation metadata.
+pub fn probe_journal_list_boots_isolated(
     sysfs: &dyn SysfsAccess,
     timeout: Duration,
-) -> Result<JournalBootListResult, OsError> {
+) -> Result<JournalBootListResult, IsolatedExecError> {
     if timeout.is_zero() {
-        return Err(OsError::Timeout("journalctl"));
+        return Err(IsolatedExecError::Os(OsError::Timeout("journalctl")));
     }
 
     let persistent_journal_dir_present = has_persistent_journal_dir(sysfs);
 
-    let out = if let Some(res) = fixture_cmd_override_sysfs(sysfs, "journalctl_list_boots") {
+    let out = if let Some(res) = fixture_cmd_override_sysfs_isolated(sysfs, "journalctl_list_boots")
+    {
         res?
-    } else if let Some(res) = fixture_cmd_override(None, "journalctl_list_boots") {
+    } else if let Some(res) = fixture_cmd_override_isolated(None, "journalctl_list_boots") {
         res?
     } else if sysfs.is_custom_root() || is_sandbox_root(None) {
-        return Err(OsError::NotFound("journalctl_list_boots".to_string()));
+        return Err(IsolatedExecError::Os(OsError::NotFound(
+            "journalctl_list_boots".to_string(),
+        )));
     } else {
-        run_command_bounded(
+        run_command_isolated(
             "journalctl",
             &["--list-boots", "--no-pager"],
             timeout,
@@ -90,7 +97,10 @@ pub fn probe_journal_list_boots(
     };
 
     if !out.success() {
-        return Err(classify_journalctl_failure("journalctl --list-boots", &out));
+        return Err(IsolatedExecError::Os(classify_journalctl_failure(
+            "journalctl --list-boots",
+            &out,
+        )));
     }
 
     let mut stdout_bytes = out.stdout;
@@ -105,33 +115,94 @@ pub fn probe_journal_list_boots(
     })
 }
 
+/// Probe boot history via `journalctl --list-boots --no-pager` (bounded, EL7 compatible, and
+/// fixture-overridable via `hwbox_fixture/cmd/journalctl_list_boots.{json,txt}`).
+pub fn probe_journal_list_boots(
+    sysfs: &dyn SysfsAccess,
+    timeout: Duration,
+) -> Result<JournalBootListResult, OsError> {
+    probe_journal_list_boots_isolated(sysfs, timeout).map_err(IsolatedExecError::into_os_error)
+}
+
+/// Format Unix epoch seconds into an EL7 `systemd 219`-compatible `journalctl` UTC timestamp
+/// (`YYYY-MM-DD HH:MM:SS UTC`) using pure calendar math.
+pub fn format_epoch_journalctl_utc(epoch_s: i64) -> String {
+    let days = epoch_s.div_euclid(86_400);
+    let secs_of_day = epoch_s.rem_euclid(86_400) as u32;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = y + i64::from(month <= 2);
+
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
+}
+
+/// Format a `journalctl --since` UTC timestamp (`YYYY-MM-DD HH:MM:SS UTC`) computed by
+/// subtracting `since_days` whole days from an explicit `now_utc_s` epoch timestamp.
+///
+/// Clamps at Unix epoch `0` (`1970-01-01 00:00:00 UTC`) when `since_days` exceeds `now_utc_s`.
+pub fn format_since_days_utc_at(now_utc_s: i64, since_days: u32) -> String {
+    let delta_s = i64::from(since_days).saturating_mul(86_400);
+    let cutoff_s = now_utc_s.saturating_sub(delta_s).max(0);
+    format_epoch_journalctl_utc(cutoff_s)
+}
+
 fn format_since_days_utc(since_days: u32) -> Option<String> {
     if since_days == 0 {
         return None;
     }
     let now_s = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-    let delta_s = u64::from(since_days).saturating_mul(86_400);
-    let cutoff_s = now_s.saturating_sub(delta_s);
-    let cutoff_i64 = i64::try_from(cutoff_s).ok()?;
-    let iso = hwbox_proto::report::format_utc_iso8601(cutoff_i64);
-    let trimmed = iso.strip_suffix('Z').unwrap_or(&iso);
-    Some(format!("{} UTC", trimmed.replace('T', " ")))
+    let now_i64 = i64::try_from(now_s).ok()?;
+    Some(format_since_days_utc_at(now_i64, since_days))
 }
 
-/// Read warning-and-above logs for a specific journald boot offset (`0`, `-1`, `-2`, ...).
-///
-/// Uses EL7 `systemd 219`-safe arguments (`-b <boot_offset> --no-pager -o short-unix -p 0..4 -n <max_lines>`
-/// plus optional `--since "<YYYY-MM-DD HH:MM:SS> UTC"`), strictly avoiding `--grep` (systemd 237+).
-/// Supports fixture keys `journalctl_boot_<boot_offset>` (e.g. `journalctl_boot_-1`) and
-/// `journalctl_b_<boot_offset>`.
-pub fn probe_journal_boot_logs(
+fn build_journal_boot_args(
+    boot_offset: i32,
+    since_str: Option<&str>,
+    until_str: Option<&str>,
+    max_lines: usize,
+) -> Vec<String> {
+    let mut args = vec![
+        "-b".to_string(),
+        boot_offset.to_string(),
+        "--no-pager".to_string(),
+        "-o".to_string(),
+        "short-unix".to_string(),
+    ];
+    if let Some(since) = since_str {
+        args.push("--since".to_string());
+        args.push(since.to_string());
+    }
+    if let Some(until) = until_str {
+        args.push("--until".to_string());
+        args.push(until.to_string());
+    }
+    args.push("-p".to_string());
+    args.push("0..4".to_string());
+    args.push("-n".to_string());
+    args.push(max_lines.to_string());
+    args
+}
+
+fn probe_journal_boot_logs_with_bounds_isolated(
     sysfs_root: Option<&Path>,
     boot_offset: i32,
-    since_days: u32,
+    since_str: Option<String>,
+    until_str: Option<String>,
     max_lines: usize,
     timeout: Duration,
     max_bytes: usize,
-) -> Result<CommandOutput, OsError> {
+) -> Result<CommandOutput, IsolatedExecError> {
     if max_lines == 0 || max_bytes == 0 {
         return Ok(CommandOutput {
             stdout: Vec::new(),
@@ -142,36 +213,42 @@ pub fn probe_journal_boot_logs(
         });
     }
     if timeout.is_zero() {
-        return Err(OsError::Timeout("journalctl"));
+        return Err(IsolatedExecError::Os(OsError::Timeout("journalctl")));
     }
 
     let primary_key = format!("journalctl_boot_{boot_offset}");
     let alt_key = format!("journalctl_b_{boot_offset}");
 
-    let raw_out = if let Some(res) = fixture_cmd_override(sysfs_root, &primary_key) {
-        res?
-    } else if let Some(res) = fixture_cmd_override(sysfs_root, &alt_key) {
+    let fixture_res = fixture_cmd_override_isolated(sysfs_root, &primary_key)
+        .or_else(|| {
+            if boot_offset == 0 {
+                fixture_cmd_override_isolated(sysfs_root, "journalctl_boot_current")
+            } else {
+                None
+            }
+        })
+        .or_else(|| fixture_cmd_override_isolated(sysfs_root, &alt_key));
+
+    let raw_out = if let Some(res) = fixture_res {
         res?
     } else if is_sandbox_root(sysfs_root) {
-        return Err(OsError::NotFound(primary_key));
+        return Err(IsolatedExecError::Os(OsError::NotFound(primary_key)));
     } else {
-        let boot_str = boot_offset.to_string();
-        let lines_str = max_lines.to_string();
-        let since_str = format_since_days_utc(since_days);
-        let mut args: Vec<&str> = vec!["-b", &boot_str, "--no-pager", "-o", "short-unix"];
-        if let Some(ref since) = since_str {
-            args.push("--since");
-            args.push(since.as_str());
-        }
-        args.extend_from_slice(&["-p", "0..4", "-n", &lines_str]);
-        run_command_bounded("journalctl", &args, timeout, max_bytes)?
+        let owned_args = build_journal_boot_args(
+            boot_offset,
+            since_str.as_deref(),
+            until_str.as_deref(),
+            max_lines,
+        );
+        let args: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+        run_command_isolated("journalctl", &args, timeout, max_bytes)?
     };
 
     if !raw_out.success() {
-        return Err(classify_journalctl_failure(
+        return Err(IsolatedExecError::Os(classify_journalctl_failure(
             &format!("journalctl -b {boot_offset}"),
             &raw_out,
-        ));
+        )));
     }
 
     let mut out = raw_out;
@@ -180,6 +257,106 @@ pub fn probe_journal_boot_logs(
         out.truncated = true;
     }
     Ok(out)
+}
+
+fn probe_journal_boot_logs_with_bounds(
+    sysfs_root: Option<&Path>,
+    boot_offset: i32,
+    since_str: Option<String>,
+    until_str: Option<String>,
+    max_lines: usize,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<CommandOutput, OsError> {
+    probe_journal_boot_logs_with_bounds_isolated(
+        sysfs_root,
+        boot_offset,
+        since_str,
+        until_str,
+        max_lines,
+        timeout,
+        max_bytes,
+    )
+    .map_err(IsolatedExecError::into_os_error)
+}
+
+/// Read warning-and-above logs for a specific journald boot offset constrained by explicit UTC
+/// epoch bounds (`since_utc_s`, `until_utc_s`), preserving [`IsolatedExecError`] timeout-isolation
+/// metadata.
+pub fn probe_journal_boot_logs_windowed_isolated(
+    root: Option<&Path>,
+    boot_offset: i32,
+    since_utc_s: Option<i64>,
+    until_utc_s: Option<i64>,
+    max_lines: usize,
+    timeout: Duration,
+) -> Result<CommandOutput, IsolatedExecError> {
+    let since_str = since_utc_s.map(|s| format_epoch_journalctl_utc(s.max(0)));
+    let until_str = until_utc_s.map(|u| format_epoch_journalctl_utc(u.max(0)));
+    probe_journal_boot_logs_with_bounds_isolated(
+        root,
+        boot_offset,
+        since_str,
+        until_str,
+        max_lines,
+        timeout,
+        DEFAULT_MAX_JOURNAL_BOOT_STDOUT_BYTES,
+    )
+}
+
+/// Read warning-and-above logs for a specific journald boot offset (`0`, `-1`, `-2`, ...).
+///
+/// Uses EL7 `systemd 219`-safe arguments (`-b <boot_offset> --no-pager -o short-unix -p 0..4 -n <max_lines>`
+/// plus optional `--since "<YYYY-MM-DD HH:MM:SS> UTC"`), strictly avoiding `--grep` (systemd 237+).
+/// Supports fixture keys `journalctl_boot_<boot_offset>` (e.g. `journalctl_boot_-1`),
+/// `journalctl_boot_current` (for offset `0`), and `journalctl_b_<boot_offset>`.
+pub fn probe_journal_boot_logs(
+    sysfs_root: Option<&Path>,
+    boot_offset: i32,
+    since_days: u32,
+    max_lines: usize,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<CommandOutput, OsError> {
+    let since_str = format_since_days_utc(since_days);
+    probe_journal_boot_logs_with_bounds(
+        sysfs_root,
+        boot_offset,
+        since_str,
+        None,
+        max_lines,
+        timeout,
+        max_bytes,
+    )
+}
+
+/// Read warning-and-above logs for a specific journald boot offset constrained by explicit UTC
+/// epoch bounds (`since_utc_s`, `until_utc_s`).
+///
+/// Passes `--since <YYYY-MM-DD HH:MM:SS UTC>` when `since_utc_s.is_some()` and
+/// `--until <YYYY-MM-DD HH:MM:SS UTC>` when `until_utc_s.is_some()`, using EL7 `systemd 219`-safe
+/// flags (`-b`, `--no-pager`, `-o short-unix`, `-p 0..4`, `-n`, never `--grep`) and preserving
+/// fixture override compatibility (`journalctl_boot_{offset}` / `journalctl_boot_current` /
+/// `journalctl_b_{offset}`).
+pub fn probe_journal_boot_logs_windowed(
+    root: Option<&Path>,
+    boot_offset: i32,
+    since_utc_s: Option<i64>,
+    until_utc_s: Option<i64>,
+    max_lines: usize,
+    timeout: Duration,
+) -> Result<CommandOutput, OsError> {
+    let since_str = since_utc_s.map(|s| format_epoch_journalctl_utc(s.max(0)));
+    let until_str = until_utc_s.map(|u| format_epoch_journalctl_utc(u.max(0)));
+    probe_journal_boot_logs_with_bounds(
+        root,
+        boot_offset,
+        since_str,
+        until_str,
+        max_lines,
+        timeout,
+        DEFAULT_MAX_JOURNAL_BOOT_STDOUT_BYTES,
+    )
 }
 
 /// Bounded read result for one rotated OS log file under `/var/log`.
@@ -644,6 +821,154 @@ mod tests {
                 Err(OsError::SecurityViolation(_))
             ));
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn format_epoch_journalctl_utc_handles_epoch_midnight_and_leap_year() {
+        assert_eq!(format_epoch_journalctl_utc(0), "1970-01-01 00:00:00 UTC");
+        // Leap day 2024-02-29 midnight -> 23:59:59 -> 2024-03-01 midnight
+        assert_eq!(
+            format_epoch_journalctl_utc(1_709_164_800),
+            "2024-02-29 00:00:00 UTC"
+        );
+        assert_eq!(
+            format_epoch_journalctl_utc(1_709_251_199),
+            "2024-02-29 23:59:59 UTC"
+        );
+        assert_eq!(
+            format_epoch_journalctl_utc(1_709_251_200),
+            "2024-03-01 00:00:00 UTC"
+        );
+        // Year-end rollover 2026-12-31 23:59:59 -> 2027-01-01 00:00:00
+        assert_eq!(
+            format_epoch_journalctl_utc(1_798_761_599),
+            "2026-12-31 23:59:59 UTC"
+        );
+        assert_eq!(
+            format_epoch_journalctl_utc(1_798_761_600),
+            "2027-01-01 00:00:00 UTC"
+        );
+
+        // Deterministic format_since_days_utc_at + epoch floor clamping
+        assert_eq!(
+            format_since_days_utc_at(1_709_251_200, 1),
+            "2024-02-29 00:00:00 UTC"
+        );
+        assert_eq!(
+            format_since_days_utc_at(1_709_251_200, 30),
+            "2024-01-31 00:00:00 UTC"
+        );
+        assert_eq!(
+            format_since_days_utc_at(1_000, 10),
+            "1970-01-01 00:00:00 UTC"
+        );
+    }
+
+    #[test]
+    fn probe_journal_boot_logs_windowed_builds_el7_safe_args_and_reads_fixtures() {
+        let args = build_journal_boot_args(
+            -1,
+            Some("2026-12-10 00:00:00 UTC"),
+            Some("2026-12-15 23:59:59 UTC"),
+            500,
+        );
+        assert_eq!(
+            args,
+            vec![
+                "-b",
+                "-1",
+                "--no-pager",
+                "-o",
+                "short-unix",
+                "--since",
+                "2026-12-10 00:00:00 UTC",
+                "--until",
+                "2026-12-15 23:59:59 UTC",
+                "-p",
+                "0..4",
+                "-n",
+                "500",
+            ]
+        );
+        assert!(!args.iter().any(|a| a.contains("--grep")));
+
+        let args_since_only =
+            build_journal_boot_args(0, Some("2026-12-10 00:00:00 UTC"), None, 100);
+        assert!(args_since_only.contains(&"--since".to_string()));
+        assert!(!args_since_only.contains(&"--until".to_string()));
+
+        let args_until_only =
+            build_journal_boot_args(0, None, Some("2026-12-15 00:00:00 UTC"), 100);
+        assert!(!args_until_only.contains(&"--since".to_string()));
+        assert!(args_until_only.contains(&"--until".to_string()));
+
+        let root = temp_root("journal-boot-windowed");
+        let cmd_dir = root.join("hwbox_fixture/cmd");
+        fs::create_dir_all(&cmd_dir).unwrap();
+
+        fs::write(
+            cmd_dir.join("journalctl_boot_-1.txt"),
+            "1765721701.000000 host kernel: mce: [Hardware Error]: Machine check events logged\n",
+        )
+        .unwrap();
+        fs::write(
+            cmd_dir.join("journalctl_boot_current.txt"),
+            "1765800000.000000 host kernel: pcieport 0000:00:01.0: AER: Corrected error received\n",
+        )
+        .unwrap();
+
+        let prev = probe_journal_boot_logs_windowed(
+            Some(&root),
+            -1,
+            Some(1_765_700_000),
+            Some(1_765_800_000),
+            500,
+            Duration::from_secs(2),
+        )
+        .expect("windowed boot -1 fixture");
+        assert!(String::from_utf8_lossy(&prev.stdout).contains("Machine check events logged"));
+
+        let cur = probe_journal_boot_logs_windowed(
+            Some(&root),
+            0,
+            None,
+            Some(1_765_810_000),
+            500,
+            Duration::from_secs(2),
+        )
+        .expect("windowed boot current fixture");
+        assert!(String::from_utf8_lossy(&cur.stdout).contains("AER: Corrected error received"));
+
+        // Missing boot fixture inside sandbox returns NotFound cleanly.
+        let missing = probe_journal_boot_logs_windowed(
+            Some(&root),
+            -3,
+            Some(1_765_700_000),
+            None,
+            500,
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert!(matches!(missing, OsError::NotFound(_)));
+
+        // Zero max_lines returns empty output; zero timeout returns Timeout.
+        let empty = probe_journal_boot_logs_windowed(
+            Some(&root),
+            -1,
+            None,
+            None,
+            0,
+            Duration::from_secs(2),
+        )
+        .expect("zero max_lines");
+        assert!(empty.stdout.is_empty());
+
+        let timed_out =
+            probe_journal_boot_logs_windowed(Some(&root), -1, None, None, 100, Duration::ZERO)
+                .unwrap_err();
+        assert!(matches!(timed_out, OsError::Timeout("journalctl")));
 
         let _ = fs::remove_dir_all(&root);
     }

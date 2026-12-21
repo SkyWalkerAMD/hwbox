@@ -31,7 +31,8 @@ use crate::commands::collect::{read_boot_id, run_collect_with_diagnostics, Colle
 use crate::commands::doctor::{run_doctor, DoctorCheck, DoctorReport};
 use crate::config::HwboxConfig;
 use crate::forensics::{
-    parse_since_boots, parse_since_days, parse_timeout_ms, run_diagnostics_with_clock,
+    parse_collectors_arg, parse_since_boots, parse_since_days, parse_since_utc, parse_timeout_ms,
+    parse_until_utc, run_diagnostics_with_clock, validate_time_window_bounds,
 };
 use crate::store::IncidentStore;
 
@@ -161,6 +162,30 @@ fn parse_triage_args(args: &[String]) -> Result<Option<ParsedTriageArgs>, String
                 .get(i)
                 .ok_or_else(|| "--since-days requires <1..365>".to_string())?;
             parsed.diagnostics.since_days = parse_since_days(val)?;
+        } else if let Some(val) = arg.strip_prefix("--since-utc=") {
+            parsed.diagnostics.since_utc_s = Some(parse_since_utc(val)?);
+        } else if arg == "--since-utc" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| "--since-utc requires an RFC3339 UTC timestamp".to_string())?;
+            parsed.diagnostics.since_utc_s = Some(parse_since_utc(val)?);
+        } else if let Some(val) = arg.strip_prefix("--until-utc=") {
+            parsed.diagnostics.until_utc_s = Some(parse_until_utc(val)?);
+        } else if arg == "--until-utc" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| "--until-utc requires an RFC3339 UTC timestamp".to_string())?;
+            parsed.diagnostics.until_utc_s = Some(parse_until_utc(val)?);
+        } else if let Some(val) = arg.strip_prefix("--collectors=") {
+            parsed.diagnostics.collector_filter = Some(parse_collectors_arg(val)?);
+        } else if arg == "--collectors" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| "--collectors requires a comma-separated list".to_string())?;
+            parsed.diagnostics.collector_filter = Some(parse_collectors_arg(val)?);
         } else if let Some(val) = arg.strip_prefix("--collector-timeout=") {
             parsed.diagnostics.collector_timeout_ms = parse_timeout_ms(
                 val,
@@ -268,6 +293,10 @@ fn parse_triage_args(args: &[String]) -> Result<Option<ParsedTriageArgs>, String
     if parsed.refresh && parsed.incident_id.is_some() {
         return Err("--refresh/--force cannot be combined with --incident <ID>".to_string());
     }
+    validate_time_window_bounds(
+        parsed.diagnostics.since_utc_s,
+        parsed.diagnostics.until_utc_s,
+    )?;
 
     Ok(Some(parsed))
 }

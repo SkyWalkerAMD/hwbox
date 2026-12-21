@@ -1745,6 +1745,155 @@ def run_self_tests() -> int:
     bad_api_diag_extra["data"]["unexpected_field"] = 123
     expect_invalid("hwbox-api-v1 action=diagnostics extra data property rejected", api_validator, bad_api_diag_extra)
 
+    # --- v0.8.0 additive diagnostics-v1, grab-manifest-v1, and hwbox-api-v1 action="grab" fixtures ---
+    valid_diag_v080 = copy.deepcopy(valid_diag)
+    valid_diag_v080["hwbox_version"] = "0.8.0"
+    valid_diag_v080["since_utc"] = "2026-12-21T01:00:00Z"
+    valid_diag_v080["until_utc"] = "2026-12-21T02:00:00Z"
+    valid_diag_v080["requested_collectors"] = ["amd_gpu", "edac_sysfs", "nvidia_gpu"]
+    valid_diag_v080["skipped_collectors"] = ["storage_smart"]
+    valid_diag_v080["correlation_id"] = "batch-20261221-step-03"
+    valid_diag_v080["context"] = {
+        "correlation_id": "batch-20261221-step-03",
+        "fields": {"batch_id": "b-101", "step_id": "stress-gpu", "workload": "gemm"},
+        "redacted_keys": ["fields.api_key"],
+    }
+    valid_diag_v080["collectors"]["nvidia_gpu"] = {
+        "status": "timeout",
+        "detail": "collector_status=timeout_isolated; op=nvidia-smi; pgid=4321; sigterm=true; sigkill=true; reaped=false; elapsed_ms=5450",
+        "duration_ms": 5450,
+        "records_found": 0,
+        "collector_status": "timeout_isolated",
+    }
+    valid_diag_v080["baseline_delta"] = {
+        "baseline_generated_at": "2026-12-21T01:00:00Z",
+        "baseline_boot_id": "11111111-2222-3333-4444-555555555555",
+        "current_boot_id": "11111111-2222-3333-4444-555555555555",
+        "reboot_detected": False,
+        "has_new_anomalies": True,
+        "new_critical_count": 1,
+        "new_warning_count": 0,
+        "new_info_count": 0,
+        "preexisting_fault_count": 1,
+        "counter_deltas": [
+            {
+                "metric": "edac_ue",
+                "baseline": 0,
+                "current": 2,
+                "delta": 2,
+                "status": "increased",
+            }
+        ],
+        "new_faults": [
+            {
+                "id": "flt_new_edac_ue_001",
+                "category": "hardware_error",
+                "severity": "critical",
+                "scope": "current_boot",
+                "source": "edac_sysfs",
+                "kind": "new_fault",
+                "baseline_count": 0,
+                "current_count": 2,
+                "delta_count": 2,
+                "summary": "EDAC uncorrectable memory errors increased",
+            }
+        ],
+        "preexisting_faults": [],
+        "resolved_fault_ids": [],
+        "collector_regressions": [
+            {
+                "collector": "nvidia_gpu",
+                "baseline_status": "ok",
+                "current_status": "timeout",
+                "detail": "collector_status=timeout_isolated",
+            }
+        ],
+    }
+    expect_valid("diagnostics-v1 v0.8.0 additive fields valid", diagnostics_validator, valid_diag_v080)
+
+    bad_diag_col_sub = copy.deepcopy(valid_diag_v080)
+    bad_diag_col_sub["collectors"]["nvidia_gpu"]["collector_status"] = "bogus"
+    expect_invalid("diagnostics-v1 invalid collector_status rejected", diagnostics_validator, bad_diag_col_sub)
+
+    valid_api_grab = {
+        "api": 1,
+        "action": "grab",
+        "ok": True,
+        "product": "hwbox",
+        "product_version": "0.8.0",
+        "request_id": "grab-req-01",
+        "mode": "rw",
+        "data": {
+            "ok": True,
+            "hwbox_version": "0.8.0",
+            "output_path": "/tmp/diag-bundle.tar.gz",
+            "archive_root": "diag-bundle",
+            "neutral_root": "diag-bundle",
+            "size_bytes": 12288,
+            "sha256": "a" * 64,
+            "redacted": True,
+            "incident_count": 0,
+            "full_ring_included": False,
+            "live_included": True,
+            "duration_ms": 88,
+            "doctor_warn_count": 0,
+            "doctor_fail_count": 0,
+            "warnings": [],
+            "degraded_collectors": [
+                {
+                    "collector": "nvidia_gpu",
+                    "status": "timeout",
+                    "detail": "collector_status=timeout_isolated",
+                    "collector_status": "timeout_isolated",
+                }
+            ],
+            "missing_collectors": [
+                {
+                    "collector": "amd_gpu",
+                    "status": "not_supported",
+                    "detail": "no discrete AMD GPU detected",
+                }
+            ],
+            "requested_collectors": ["amd_gpu", "nvidia_gpu"],
+            "skipped_collectors": ["storage_smart"],
+            "truncation_report": {
+                "budget_bytes": 16384,
+                "estimated_uncompressed_before_bytes": 65536,
+                "final_archive_bytes": 12288,
+                "truncated": True,
+                "dropped_count": 1,
+                "truncated_count": 1,
+                "entries": [
+                    {
+                        "path": "live/raw/live_kernel_tail.log",
+                        "action": "head_tail_truncated",
+                        "tier": 2,
+                        "original_bytes": 32768,
+                        "retained_bytes": 4096,
+                        "reason": "trimmed to fit max_archive_bytes",
+                    }
+                ],
+            },
+            "correlation_id": "batch-20261221-step-03",
+            "context_included": True,
+        },
+    }
+    expect_valid("hwbox-api-v1 action=grab valid envelope", api_validator, valid_api_grab)
+
+    bad_api_grab_root = copy.deepcopy(valid_api_grab)
+    bad_api_grab_root["data"]["neutral_root"] = "../escape"
+    expect_invalid("hwbox-api-v1 action=grab invalid neutral_root rejected", api_validator, bad_api_grab_root)
+
+    valid_manifest_v080 = copy.deepcopy(valid_grab_multi)
+    valid_manifest_v080["hwbox_version"] = "0.8.0"
+    valid_manifest_v080["neutral_root"] = "diag-bundle"
+    valid_manifest_v080["requested_collectors"] = ["amd_gpu", "edac_sysfs"]
+    valid_manifest_v080["skipped_collectors"] = ["storage_smart"]
+    valid_manifest_v080["correlation_id"] = "batch-20261221-step-03"
+    valid_manifest_v080["context"] = valid_diag_v080["context"]
+    valid_manifest_v080["truncation_report"] = valid_api_grab["data"]["truncation_report"]
+    expect_valid("grab-manifest-v1 v0.8.0 additive fields valid", grab_manifest_validator, valid_manifest_v080)
+
     if failures:
         for item in failures:
             sys.stderr.write(f"FAIL: {item}\n")

@@ -25,6 +25,7 @@ use hwbox_os::sysfs::{count_sysfs_pcie_aer_devices, has_acpi_hest, RealSysfs};
 use hwbox_os::{
     read_live_kmsg_tail, read_regular_file_bounded, Clock, MockClock, SysfsAccess, SystemClock,
 };
+use hwbox_proto::collector_filter::CollectorFilter;
 use hwbox_proto::fault::FaultEvent;
 use hwbox_proto::hash::{boot_id_hash, sha256_hex};
 use hwbox_proto::ingest::{
@@ -820,8 +821,22 @@ pub(crate) fn build_deterministic_tar_gz(
         .operating_system(3)
         .write(Vec::new(), Compression::default());
     let mut tar_builder = tar::Builder::new(gz_encoder);
+    tar_builder.follow_symlinks(false);
 
     for (archive_path, payload) in entries {
+        if archive_path.is_empty()
+            || archive_path.starts_with('/')
+            || archive_path.contains('\\')
+            || archive_path.bytes().any(|b| b <= 0x1F || b == 0x7F)
+            || archive_path
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return Err(format!(
+                "refusing unsafe tar archive member path: {archive_path:?}"
+            ));
+        }
+
         let mut header = tar::Header::new_gnu();
         header.set_entry_type(tar::EntryType::Regular);
         header.set_size(payload.len() as u64);
@@ -1351,6 +1366,19 @@ pub(crate) fn capture_live_bundle_data(
     captured_at_s: i64,
     full_ring: Option<&FullRingArtifacts>,
 ) -> LiveCaptureBundleData {
+    capture_live_bundle_data_filtered(cfg, sysfs, clock, captured_at_s, full_ring, None)
+}
+
+/// Capture a strictly read-only live-host snapshot honoring an optional [`CollectorFilter`] so
+/// slow live hardware probes (e.g. NVMe admin ioctls) are skipped when excluded by `--collectors`.
+pub(crate) fn capture_live_bundle_data_filtered(
+    cfg: &HwboxConfig,
+    sysfs: &RealSysfs,
+    clock: &dyn Clock,
+    captured_at_s: i64,
+    full_ring: Option<&FullRingArtifacts>,
+    collector_filter: Option<&CollectorFilter>,
+) -> LiveCaptureBundleData {
     let captured_at_utc = format_utc_iso8601(captured_at_s);
     let boot_id = read_boot_id(sysfs, clock);
 
@@ -1484,23 +1512,29 @@ pub(crate) fn capture_live_bundle_data(
         provider_meta,
     }));
 
-    // Read-only hardware health inspection (HEST/AER/EDAC/NVMe)
+    // Read-only hardware health inspection (HEST/AER/EDAC/NVMe), honoring `--collectors`.
     let mut live_events = Vec::new();
     let mut live_collectors = Vec::new();
     let mut nvme_raw_tmp = Vec::new();
-    collect_edac(
-        sysfs,
-        &smbios_table.dimms,
-        &mut live_events,
-        &mut live_collectors,
-    );
-    collect_pcie_aer(sysfs, &mut live_events, &mut live_collectors);
-    collect_nvme_and_block(
-        sysfs,
-        &mut live_events,
-        &mut nvme_raw_tmp,
-        &mut live_collectors,
-    );
+    if collector_filter.is_none_or(|f| f.allows("edac_sysfs")) {
+        collect_edac(
+            sysfs,
+            &smbios_table.dimms,
+            &mut live_events,
+            &mut live_collectors,
+        );
+    }
+    if collector_filter.is_none_or(|f| f.allows("pcie_aer_sysfs")) {
+        collect_pcie_aer(sysfs, &mut live_events, &mut live_collectors);
+    }
+    if collector_filter.is_none_or(|f| f.allows("storage_smart")) {
+        collect_nvme_and_block(
+            sysfs,
+            &mut live_events,
+            &mut nvme_raw_tmp,
+            &mut live_collectors,
+        );
+    }
 
     let has_acpi_hest_flag = has_acpi_hest(sysfs);
     let pcie_aer_sysfs_devices = Some(count_sysfs_pcie_aer_devices(sysfs));
@@ -1984,6 +2018,43 @@ pub(crate) fn reject_existing_symlink_output(path: &Path) -> Result<(), String> 
     Ok(())
 }
 
+pub(crate) fn reject_symlink_dir_and_ancestors(dir: &Path) -> Result<(), String> {
+    for anc in dir.ancestors() {
+        if anc.as_os_str().is_empty() || anc.parent().is_none() {
+            continue;
+        }
+        match fs::symlink_metadata(anc) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "refusing to write archive through symlink directory component: {}",
+                        anc.display()
+                    ));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(format!(
+                        "output parent path component is not a directory: {}",
+                        anc.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(_) => continue,
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn reject_symlink_output_and_parent(out_path: &Path) -> Result<(), String> {
+    reject_existing_symlink_output(out_path)?;
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            reject_symlink_dir_and_ancestors(parent)?;
+        }
+    }
+    Ok(())
+}
+
 fn write_bundle_archive_named(
     archive_bytes: &[u8],
     explicit_out: Option<&Path>,
@@ -1992,7 +2063,7 @@ fn write_bundle_archive_named(
 ) -> Result<PathBuf, String> {
     let explicit_mode = (!redact).then_some(0o600);
     if let Some(out_path) = explicit_out {
-        reject_existing_symlink_output(out_path)?;
+        reject_symlink_output_and_parent(out_path)?;
         if let Some(parent) = out_path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent).map_err(|e| {
@@ -2325,6 +2396,12 @@ fn is_protected_schema_key(key_lower: &str) -> bool {
             | "psu"
             | "subsystem"
             | "severity"
+            | "scope"
+            | "correlation_id"
+            | "collector_status"
+            | "neutral_root"
+            | "action"
+            | "metric"
     )
 }
 

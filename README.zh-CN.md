@@ -5,7 +5,7 @@
 [English](README.md) | 简体中文
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Version: 0.7.0](https://img.shields.io/badge/Version-0.7.0-brightgreen.svg)](CHANGELOG.md)
+[![Version: 0.8.0](https://img.shields.io/badge/Version-0.8.0-brightgreen.svg)](CHANGELOG.md)
 
 `hwbox` 是面向 Linux 服务器与工作站的单文件静态 Rust 二进制工具。它以极低开销常驻运行，将宕机前的功耗、温度、频率、电压与降频告警遥测持续写入固定大小的本地环形缓冲区（并支持加密认证的远程 UDP 实时镜像）；在机器异常重启后的下次启动早期自动汇聚固件、内核与 BMC 多源证据，按确定性的 **P0–P4** 优先级体系裁决重启根因，提供 **`hwbox api diagnostics --api 1`** 用于不因局部降级而失败的装前历史故障取证（`--history`），并为运维提供两大一键入口：**`hwbox check`**（装后一键只读健康总览）与 **`hwbox grab`**（一键统一平铺脱敏诊断包）。
 
@@ -31,7 +31,7 @@
 
 - **宕机前飞行记录仪（`hwbox watch`）**：将固定 `256` 字节、带 IEEE 802.3 CRC-32（`0xEDB88320`）校验的遥测帧（`IngestFrameV1`）写入预分配环形文件（`/var/lib/hwbox/blackbox.ring`，默认 `8 MiB` = 32,768 帧，1 Hz 采样可覆盖约 9.1 小时），彻底杜绝日志无限膨胀；可选开启 HMAC-SHA256 认证的远程 UDP 镜像（`364` 字节 `HwboxUdpPacketV1`），在瞬间断电或 VRM 保护跳闸时仍能完整保留临终帧。
 - **启动早期取证采集器（`hwbox collect`）**：每次开机自动运行一次（`hwbox-collect.service`），将固件、内核与 BMC 证据同上一次启动的黑匣子尾部遥测做时间关联，在 `/var/lib/hwbox/incidents/` 下落盘不可变 JSON 事件报告（`report.json`）及有界原始证据快照（单事件总预算 `<= 512 KiB`）。
-- **装前历史故障取证与统一诊断接口（`hwbox api diagnostics`，`v0.7.0+`）**：严格只读、局部采集器降级仍保证退出码 `0` 的单行 JSON 接口，输出精确的宿主机内存/磁盘资源（`/proc/meminfo` + `libc::statvfs`）、17 个标准采集器的 6 态能力/健康映射（`ok|disabled|not_supported|permission_denied|timeout|error`），以及按需开启的 `--history`（`--include-pre-install`）跨启动历史取证——覆盖持久化 `journald`、轮转 `.gz`/纯文本 `/var/log/*`、纯安全 Rust 只读 SQLite 3 + WAL `rasdaemon` 数据库、`/var/log/mcelog`、`/var/lib/systemd/pstore`、有界 `kdump` 首尾片段、ACPI BERT、BMC SEL、NVMe/SATA/SAS SMART、NVIDIA GPU 持久健康/Xid 关联与开关机历史，并去重归并为 6 大故障类别 / 4 大时间作用域的统一 `fault_timeline`（详见 [docs/INTEGRATION-CONTRACT-0.7.0.md](docs/INTEGRATION-CONTRACT-0.7.0.md)）。
+- **压测与装前历史故障取证与统一诊断接口（`hwbox api diagnostics` & `hwbox api grab`，`v0.7.0–v0.8.0`）**：局部采集器降级仍保证退出码 `0` 的单行 JSON 接口，输出精确的宿主机内存/磁盘资源（`/proc/meminfo` + `libc::statvfs`）、**18 个标准采集器**的 6 态能力/健康映射（新增只读 AMD `amdgpu` RAS/sysfs 与服务器 BMC 集显过滤，并加固 Unix 进程组隔离与 D 态防挂死 `collector_status=timeout_isolated`），以及 v0.8.0 新增的精确 RFC3339 UTC 时间窗（`--since-utc`/`--until-utc`）、定向快速采集组（`--collectors`）、增量基线差分引擎（`--since-baseline`）、批次上下文注入（`--context-json`/`--correlation-id`）、原生归档体积预算与确定性头尾截断（`--max-archive-bytes`）和原生中立根 API 打包（`api grab --api 1 --neutral-root`）（详见 [docs/INTEGRATION-CONTRACT-0.8.0.md](docs/INTEGRATION-CONTRACT-0.8.0.md)）。
 - **装后一键体检与统一打包（`hwbox check` & `hwbox grab`，`v0.6.0+`）**：一条严格只读、零子进程的命令即可一屏查看宿主机就绪度、黑匣子实时帧与最新事件（`hwbox check [--history] [--strict --json]`）；一条命令即可生成单层平铺脱敏诊断包（`hwbox grab`，零嵌套 `.tar.gz`），一次性打包在线快照、最近历史事件、完整黑匣子环形文件与纯 Rust `wtmp` 启动历史。
 - **深度诊断与定向打包（`hwbox triage` & `hwbox bundle`）**：宕机重启后直接输出裁决结论、启动连续性、硬件复位与 BMC 摘要、临终前 10 秒黑匣子指标和上次启动遗言日志，并支持按需导出单事件、多事件（`--last`）或仅在线（`--live`）的 `.tar.gz` 诊断包。
 

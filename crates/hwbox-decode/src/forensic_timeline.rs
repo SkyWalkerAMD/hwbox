@@ -19,6 +19,8 @@ use hwbox_proto::hash::sha256_hex;
 use hwbox_proto::report::format_utc_iso8601;
 use serde::{Deserialize, Serialize};
 
+use crate::time_window::TimeWindow;
+
 /// Default upper bound on retained [`DiagnosticFault`] entries in a synthesized timeline.
 pub const DEFAULT_MAX_TIMELINE_EVENTS: usize = 200;
 
@@ -979,6 +981,7 @@ fn should_replace_text(
 pub struct ForensicTimelineBuilder {
     max_events: usize,
     max_excerpt_bytes: usize,
+    time_window: Option<TimeWindow>,
     entries: BTreeMap<String, FaultAccumulator>,
 }
 
@@ -995,8 +998,16 @@ impl ForensicTimelineBuilder {
         Self {
             max_events,
             max_excerpt_bytes,
+            time_window: None,
             entries: BTreeMap::new(),
         }
+    }
+
+    /// Attach an active UTC [`TimeWindow`] that filters incoming raw signals *before* 1-minute
+    /// bucket deduplication, count accumulation, excerpt merging, or timeline event capping.
+    pub fn with_time_window(mut self, window: TimeWindow) -> Self {
+        self.time_window = window.is_active().then_some(window);
+        self
     }
 
     /// Number of unique deduplicated fault entries currently accumulated.
@@ -1012,6 +1023,23 @@ impl ForensicTimelineBuilder {
     /// Push one [`RawForensicSignal`], merging with any existing entry sharing the same
     /// cross-source deterministic fingerprint `id`.
     pub fn push(&mut self, signal: RawForensicSignal) {
+        let (norm_ts, parsed_ts) = normalize_timestamp(signal.timestamp.as_deref());
+
+        if let Some(window) = self.time_window {
+            if window.is_active() {
+                let allowed = match parsed_ts {
+                    Some(parsed) => window.contains_epoch(parsed.epoch_s),
+                    None => window.allows_raw_signal(
+                        norm_ts.as_deref().or(signal.timestamp.as_deref()),
+                        signal.scope,
+                    ),
+                };
+                if !allowed {
+                    return;
+                }
+            }
+        }
+
         let source = {
             let s = sanitize_and_truncate_utf8(&signal.source, 64);
             if s.is_empty() {
@@ -1023,7 +1051,6 @@ impl ForensicTimelineBuilder {
         let rank = source_authority_rank(&source);
         let count = signal.count.max(1);
 
-        let (norm_ts, parsed_ts) = normalize_timestamp(signal.timestamp.as_deref());
         let time_bucket = parsed_ts
             .and_then(|p| format_utc_iso8601(p.epoch_s).get(..16).map(str::to_string))
             .or_else(|| norm_ts.as_deref().and_then(timestamp_to_minute_bucket));
@@ -2384,5 +2411,108 @@ mod tests {
         let val = serde_json::to_value(&fw[0]).expect("serialize DiagnosticFault");
         assert!(val["boot_id"].is_null());
         assert!(val["boot_offset"].is_null());
+    }
+
+    #[test]
+    fn with_time_window_filters_before_same_minute_bucket_merge() {
+        let win =
+            TimeWindow::from_rfc3339(Some("2026-12-21T01:00:20Z"), Some("2026-12-21T01:00:40Z"))
+                .expect("valid window");
+        let mut builder = ForensicTimelineBuilder::default().with_time_window(win);
+
+        // Two out-of-window events straddling [01:00:20Z, 01:00:40Z] within the same minute 01:00
+        builder.push(RawForensicSignal {
+            category: DiagnosticCategory::HardwareError,
+            severity: DiagnosticSeverity::Critical,
+            scope: DiagnosticScope::CurrentBoot,
+            boot_id: Some("boot-0".to_string()),
+            boot_offset: Some(0),
+            source: "journald_current_boot".to_string(),
+            timestamp: Some("2026-12-21T01:00:10Z".to_string()),
+            count: 1,
+            dedup_domain: "nvidia:xid:79:0000:81:00.0".to_string(),
+            summary: "NVIDIA Xid 79".to_string(),
+            raw_excerpt: "before-window".to_string(),
+            probable_cause: None,
+            suggested_action: None,
+        });
+        builder.push(RawForensicSignal {
+            category: DiagnosticCategory::HardwareError,
+            severity: DiagnosticSeverity::Critical,
+            scope: DiagnosticScope::CurrentBoot,
+            boot_id: Some("boot-0".to_string()),
+            boot_offset: Some(0),
+            source: "journald_current_boot".to_string(),
+            timestamp: Some("2026-12-21T01:00:50Z".to_string()),
+            count: 1,
+            dedup_domain: "nvidia:xid:79:0000:81:00.0".to_string(),
+            summary: "NVIDIA Xid 79".to_string(),
+            raw_excerpt: "after-window".to_string(),
+            probable_cause: None,
+            suggested_action: None,
+        });
+        // One boundary-inclusive OOM + one out-of-window OOM in the same minute
+        builder.push(RawForensicSignal {
+            category: DiagnosticCategory::ResourceExhaustion,
+            severity: DiagnosticSeverity::Critical,
+            scope: DiagnosticScope::CurrentBoot,
+            boot_id: Some("boot-0".to_string()),
+            boot_offset: Some(0),
+            source: "journald_current_boot".to_string(),
+            timestamp: Some("2026-12-21T01:00:40Z".to_string()),
+            count: 1,
+            dedup_domain: "os:oom_killer".to_string(),
+            summary: "OOM inside window".to_string(),
+            raw_excerpt: "inside-excerpt".to_string(),
+            probable_cause: None,
+            suggested_action: None,
+        });
+        builder.push(RawForensicSignal {
+            category: DiagnosticCategory::ResourceExhaustion,
+            severity: DiagnosticSeverity::Critical,
+            scope: DiagnosticScope::CurrentBoot,
+            boot_id: Some("boot-0".to_string()),
+            boot_offset: Some(0),
+            source: "journald_current_boot".to_string(),
+            timestamp: Some("2026-12-21T01:00:41Z".to_string()),
+            count: 1,
+            dedup_domain: "os:oom_killer".to_string(),
+            summary: "OOM outside window longer summary that must not win".to_string(),
+            raw_excerpt: "outside-excerpt-that-is-longer-and-must-not-overwrite".to_string(),
+            probable_cause: None,
+            suggested_action: None,
+        });
+        // Untimed live CurrentBoot counter MUST survive active window
+        builder.push(RawForensicSignal {
+            category: DiagnosticCategory::HardwareError,
+            severity: DiagnosticSeverity::Critical,
+            scope: DiagnosticScope::CurrentBoot,
+            boot_id: Some("boot-0".to_string()),
+            boot_offset: Some(0),
+            source: "edac_sysfs".to_string(),
+            timestamp: None,
+            count: 2,
+            dedup_domain: "edac:ue:mc0".to_string(),
+            summary: "EDAC UE=2".to_string(),
+            raw_excerpt: "ue_count=2".to_string(),
+            probable_cause: None,
+            suggested_action: None,
+        });
+
+        let timeline = builder.build();
+        assert_eq!(
+            timeline.len(),
+            2,
+            "expected only in-window OOM + untimed CurrentBoot EDAC: {timeline:?}"
+        );
+        let oom = timeline
+            .iter()
+            .find(|f| f.category == DiagnosticCategory::ResourceExhaustion)
+            .expect("OOM present");
+        assert_eq!(oom.count, 1);
+        assert_eq!(oom.first_seen_at.as_deref(), Some("2026-12-21T01:00:40Z"));
+        assert_eq!(oom.last_seen_at.as_deref(), Some("2026-12-21T01:00:40Z"));
+        assert_eq!(oom.raw_excerpt, "inside-excerpt");
+        assert!(timeline.iter().any(|f| f.source == "edac_sysfs"));
     }
 }

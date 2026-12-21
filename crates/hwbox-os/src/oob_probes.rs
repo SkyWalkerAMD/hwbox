@@ -8,8 +8,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::cmd_exec::{
-    fixture_cmd_override, is_sandbox_root, run_command_bounded, run_command_with_fixture,
-    CommandOutput,
+    fixture_cmd_override, fixture_cmd_override_isolated, is_sandbox_root, run_command_bounded,
+    run_command_isolated, run_command_isolated_with_fixture, run_command_with_fixture,
+    CommandOutput, IsolatedExecError, TimeoutIsolationReport,
 };
 use crate::traits::{OsError, SysfsAccess};
 
@@ -443,6 +444,267 @@ fn run_probe_with_fixture_keys(
     }
 
     run_command_bounded(program, args, timeout, max_stdout_bytes)
+}
+
+fn run_probe_isolated_with_fixture_keys(
+    sysfs_root: Option<&Path>,
+    fixture_keys: &[String],
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    max_stdout_bytes: usize,
+) -> Result<CommandOutput, IsolatedExecError> {
+    if timeout.is_zero() {
+        return Err(IsolatedExecError::TimeoutIsolated(TimeoutIsolationReport {
+            op_name: crate::cmd_exec::static_program_label(program),
+            pgid: None,
+            sent_sigterm: false,
+            escalated_sigkill: false,
+            reaped: true,
+            elapsed_ms: 0,
+        }));
+    }
+
+    for key in fixture_keys {
+        if let Some(res) = fixture_cmd_override_isolated(sysfs_root, key) {
+            return res.map(|mut out| {
+                if out.stdout.len() > max_stdout_bytes {
+                    out.stdout.truncate(max_stdout_bytes);
+                    out.truncated = true;
+                }
+                out
+            });
+        }
+    }
+
+    if is_sandbox_root(sysfs_root) {
+        let primary = fixture_keys
+            .first()
+            .cloned()
+            .unwrap_or_else(|| program.to_string());
+        return Err(IsolatedExecError::Os(OsError::NotFound(primary)));
+    }
+
+    run_command_isolated(program, args, timeout, max_stdout_bytes)
+}
+
+/// Strictly read-only `ipmitool sel elist` probe preserving full process-group timeout isolation
+/// metadata ([`IsolatedExecError::TimeoutIsolated`]).
+pub fn probe_ipmitool_sel_elist_isolated(
+    sysfs_root: Option<&Path>,
+    timeout: Duration,
+) -> Result<CommandOutput, IsolatedExecError> {
+    let out = run_command_isolated_with_fixture(
+        sysfs_root,
+        "ipmitool_sel_elist",
+        "ipmitool",
+        &["sel", "elist"],
+        timeout,
+        MAX_IPMITOOL_STDOUT_BYTES,
+    )?;
+
+    if out.success() {
+        return Ok(out);
+    }
+
+    let stderr_text = String::from_utf8_lossy(&out.stderr);
+    let stdout_text = String::from_utf8_lossy(&out.stdout);
+    let combined_lower = format!("{stderr_text}\n{stdout_text}").to_ascii_lowercase();
+
+    if combined_lower.contains("permission denied")
+        || combined_lower.contains("operation not permitted")
+        || combined_lower.contains("eacces")
+    {
+        return Err(IsolatedExecError::Os(OsError::PermissionDenied(format!(
+            "ipmitool sel elist: {}",
+            first_nonempty_line(&stderr_text).unwrap_or("permission denied")
+        ))));
+    }
+    if combined_lower.contains("could not open device")
+        || combined_lower.contains("no such file")
+        || combined_lower.contains("unable to open")
+        || combined_lower.contains("bmc not found")
+    {
+        return Err(IsolatedExecError::Os(OsError::NotFound(format!(
+            "ipmitool sel elist: {}",
+            first_nonempty_line(&stderr_text).unwrap_or("IPMI device unavailable")
+        ))));
+    }
+    if stdout_text
+        .lines()
+        .any(|line| line.matches('|').count() >= 4)
+    {
+        return Ok(out);
+    }
+    let detail = first_nonempty_line(&stderr_text)
+        .or_else(|| first_nonempty_line(&stdout_text))
+        .unwrap_or("non-zero exit status");
+    Err(IsolatedExecError::Os(OsError::Io(format!(
+        "ipmitool sel elist failed (exit={:?}): {detail}",
+        out.exit_code
+    ))))
+}
+
+/// Strictly read-only `nvidia-smi` health query preserving full process-group timeout isolation
+/// metadata ([`IsolatedExecError::TimeoutIsolated`]).
+pub fn probe_nvidia_smi_health_isolated(
+    sysfs_root: Option<&Path>,
+    timeout: Duration,
+) -> Result<CommandOutput, IsolatedExecError> {
+    let keys = ["nvidia_smi_health".to_string(), "nvidia_smi".to_string()];
+    let args = [
+        "--query-gpu=index,pci.bus_id,name,temperature.gpu,ecc.errors.uncorrected.volatile.total,ecc.errors.uncorrected.aggregate.total,retired_pages.dbe,retired_pages.sbe",
+        "--format=csv,noheader,nounits",
+    ];
+    let out = run_probe_isolated_with_fixture_keys(
+        sysfs_root,
+        &keys,
+        "nvidia-smi",
+        &args,
+        timeout,
+        MAX_OOB_PROBE_STDOUT_BYTES,
+    )?;
+    classify_nvidia_smi_result(out, "nvidia-smi health").map_err(IsolatedExecError::Os)
+}
+
+/// Strictly read-only `nvidia-smi` remapped-rows query preserving full process-group timeout
+/// isolation metadata ([`IsolatedExecError::TimeoutIsolated`]).
+pub fn probe_nvidia_smi_remapped_isolated(
+    sysfs_root: Option<&Path>,
+    timeout: Duration,
+) -> Result<CommandOutput, IsolatedExecError> {
+    let keys = ["nvidia_smi_remapped".to_string()];
+    let args = [
+        "--query-gpu=pci.bus_id,remapped_rows.uncorrectable,remapped_rows.pending,remapped_rows.failure",
+        "--format=csv,noheader,nounits",
+    ];
+    let out = run_probe_isolated_with_fixture_keys(
+        sysfs_root,
+        &keys,
+        "nvidia-smi",
+        &args,
+        timeout,
+        MAX_OOB_PROBE_STDOUT_BYTES,
+    )?;
+    classify_nvidia_smi_result(out, "nvidia-smi remapped-rows").map_err(IsolatedExecError::Os)
+}
+
+/// Strictly read-only `smartctl` probe preserving full process-group timeout isolation metadata.
+pub fn probe_smartctl_device_isolated(
+    sysfs_root: Option<&Path>,
+    dev_path: &str,
+    timeout: Duration,
+) -> Result<CommandOutput, IsolatedExecError> {
+    let dev_name = validate_dev_path(dev_path).map_err(IsolatedExecError::Os)?;
+    let keys = [
+        format!("smartctl_{dev_name}"),
+        format!("smartctl_device_{dev_name}"),
+        "smartctl".to_string(),
+    ];
+    let out = run_probe_isolated_with_fixture_keys(
+        sysfs_root,
+        &keys,
+        "smartctl",
+        &["-H", "-A", "-l", "selftest", "-l", "error", dev_path],
+        timeout,
+        MAX_OOB_PROBE_STDOUT_BYTES,
+    )?;
+    if is_smartctl_recoverable_exit_code(out.exit_code) {
+        return Ok(out);
+    }
+    let stderr_text = String::from_utf8_lossy(&out.stderr);
+    let stdout_text = String::from_utf8_lossy(&out.stdout);
+    let combined_lower = format!("{stderr_text}\n{stdout_text}").to_ascii_lowercase();
+    if combined_lower.contains("permission denied")
+        || combined_lower.contains("operation not permitted")
+    {
+        return Err(IsolatedExecError::Os(OsError::PermissionDenied(format!(
+            "smartctl {dev_path}: {}",
+            first_nonempty_line(&stderr_text)
+                .or_else(|| first_nonempty_line(&stdout_text))
+                .unwrap_or("permission denied")
+        ))));
+    }
+    if out
+        .exit_code
+        .is_some_and(|code| (0..=255).contains(&code) && (code & 0xFC) != 0)
+        && (combined_lower.contains("smart overall-health")
+            || combined_lower.contains("smart health status")
+            || combined_lower.contains("reallocated_sector_ct")
+            || combined_lower.contains("elements in grown defect list")
+            || combined_lower.contains("smart/health information"))
+    {
+        return Ok(out);
+    }
+    if combined_lower.contains("no such file")
+        || combined_lower.contains("unable to detect device type")
+        || combined_lower.contains("smart support is: unavailable")
+        || combined_lower.contains("device lacks smart capability")
+    {
+        return Err(IsolatedExecError::Os(OsError::NotFound(format!(
+            "smartctl {dev_path}: {}",
+            first_nonempty_line(&stderr_text)
+                .or_else(|| first_nonempty_line(&stdout_text))
+                .unwrap_or("SMART unsupported or device missing")
+        ))));
+    }
+    let detail = first_nonempty_line(&stderr_text)
+        .or_else(|| first_nonempty_line(&stdout_text))
+        .unwrap_or("non-zero exit status");
+    Err(IsolatedExecError::Os(OsError::Io(format!(
+        "smartctl {dev_path} failed (exit={:?}): {detail}",
+        out.exit_code
+    ))))
+}
+
+/// Strictly read-only `nvme smart-log` probe preserving full process-group timeout isolation
+/// metadata.
+pub fn probe_nvme_smart_cli_isolated(
+    sysfs_root: Option<&Path>,
+    dev_path: &str,
+    timeout: Duration,
+) -> Result<CommandOutput, IsolatedExecError> {
+    let dev_name = validate_dev_path(dev_path).map_err(IsolatedExecError::Os)?;
+    let keys = [
+        format!("nvme_smart_log_{dev_name}"),
+        format!("nvme_{dev_name}"),
+        "nvme_smart_log".to_string(),
+    ];
+    let out = run_probe_isolated_with_fixture_keys(
+        sysfs_root,
+        &keys,
+        "nvme",
+        &["smart-log", dev_path],
+        timeout,
+        MAX_OOB_PROBE_STDOUT_BYTES,
+    )?;
+    if out.success() {
+        return Ok(out);
+    }
+    let stderr_text = String::from_utf8_lossy(&out.stderr);
+    let stdout_text = String::from_utf8_lossy(&out.stdout);
+    let combined_lower = format!("{stderr_text}\n{stdout_text}").to_ascii_lowercase();
+    if combined_lower.contains("permission denied")
+        || combined_lower.contains("operation not permitted")
+    {
+        return Err(IsolatedExecError::Os(OsError::PermissionDenied(format!(
+            "nvme smart-log {dev_path}: {}",
+            first_nonempty_line(&stderr_text).unwrap_or("permission denied")
+        ))));
+    }
+    if combined_lower.contains("no such file") || combined_lower.contains("inappropriate ioctl") {
+        return Err(IsolatedExecError::Os(OsError::NotFound(format!(
+            "nvme smart-log {dev_path}: {}",
+            first_nonempty_line(&stderr_text).unwrap_or("device unavailable")
+        ))));
+    }
+    let detail = first_nonempty_line(&stderr_text)
+        .or_else(|| first_nonempty_line(&stdout_text))
+        .unwrap_or("non-zero exit status");
+    Err(IsolatedExecError::Os(OsError::Io(format!(
+        "nvme smart-log {dev_path} failed (exit={:?}): {detail}",
+        out.exit_code
+    ))))
 }
 
 fn validate_dev_path(dev_path: &str) -> Result<&str, OsError> {
