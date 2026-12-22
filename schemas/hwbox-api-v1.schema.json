@@ -1128,6 +1128,10 @@
         },
         "context_included": {
           "type": "boolean"
+        },
+        "archive_format": {
+          "type": "string",
+          "enum": ["tar.gz", "zip"]
         }
       }
     }

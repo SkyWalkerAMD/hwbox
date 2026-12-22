@@ -1894,6 +1894,43 @@ def run_self_tests() -> int:
     valid_manifest_v080["truncation_report"] = valid_api_grab["data"]["truncation_report"]
     expect_valid("grab-manifest-v1 v0.8.0 additive fields valid", grab_manifest_validator, valid_manifest_v080)
 
+    # --- v0.9.0 optional archive_format fixtures (grab-manifest-v1 & hwbox-api-v1 action="grab") ---
+    valid_manifest_v090_zip = copy.deepcopy(valid_manifest_v080)
+    valid_manifest_v090_zip["hwbox_version"] = "0.9.0"
+    valid_manifest_v090_zip["archive_format"] = "zip"
+    expect_valid("grab-manifest-v1 v0.9.0 archive_format=zip valid", grab_manifest_validator, valid_manifest_v090_zip)
+
+    valid_manifest_v090_tgz = copy.deepcopy(valid_manifest_v080)
+    valid_manifest_v090_tgz["hwbox_version"] = "0.9.0"
+    valid_manifest_v090_tgz["archive_format"] = "tar.gz"
+    expect_valid("grab-manifest-v1 v0.9.0 archive_format=tar.gz valid", grab_manifest_validator, valid_manifest_v090_tgz)
+
+    valid_manifest_v090_omit = copy.deepcopy(valid_manifest_v080)
+    valid_manifest_v090_omit["hwbox_version"] = "0.9.0"
+    valid_manifest_v090_omit.pop("archive_format", None)
+    expect_valid("grab-manifest-v1 v0.9.0 omitting archive_format valid", grab_manifest_validator, valid_manifest_v090_omit)
+
+    bad_manifest_v090_fmt = copy.deepcopy(valid_manifest_v090_zip)
+    bad_manifest_v090_fmt["archive_format"] = "rar"
+    expect_invalid("grab-manifest-v1 v0.9.0 archive_format=rar rejected", grab_manifest_validator, bad_manifest_v090_fmt)
+
+    valid_api_grab_v090_zip = copy.deepcopy(valid_api_grab)
+    valid_api_grab_v090_zip["product_version"] = "0.9.0"
+    valid_api_grab_v090_zip["data"]["hwbox_version"] = "0.9.0"
+    valid_api_grab_v090_zip["data"]["output_path"] = "/tmp/diag-bundle.zip"
+    valid_api_grab_v090_zip["data"]["archive_format"] = "zip"
+    expect_valid("hwbox-api-v1 action=grab v0.9.0 archive_format=zip valid", api_validator, valid_api_grab_v090_zip)
+
+    valid_api_grab_v090_tgz = copy.deepcopy(valid_api_grab)
+    valid_api_grab_v090_tgz["product_version"] = "0.9.0"
+    valid_api_grab_v090_tgz["data"]["hwbox_version"] = "0.9.0"
+    valid_api_grab_v090_tgz["data"]["archive_format"] = "tar.gz"
+    expect_valid("hwbox-api-v1 action=grab v0.9.0 archive_format=tar.gz valid", api_validator, valid_api_grab_v090_tgz)
+
+    bad_api_grab_v090_fmt = copy.deepcopy(valid_api_grab_v090_zip)
+    bad_api_grab_v090_fmt["data"]["archive_format"] = "7z"
+    expect_invalid("hwbox-api-v1 action=grab v0.9.0 archive_format=7z rejected", api_validator, bad_api_grab_v090_fmt)
+
     if failures:
         for item in failures:
             sys.stderr.write(f"FAIL: {item}\n")

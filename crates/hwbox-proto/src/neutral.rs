@@ -174,9 +174,15 @@ pub fn is_safe_archive_member_path(root: &str, rel_path: &str) -> Result<String,
     Ok(full)
 }
 
+/// Format the default archive filename with the given extension (e.g. `"tar.gz"` or `"zip"`)
+/// for `--neutral-root <name>` mode.
+pub fn neutral_default_filename_ext(neutral_root: &str, ext: &str) -> String {
+    format!("{neutral_root}.{ext}")
+}
+
 /// Format the default `.tar.gz` archive filename for `--neutral-root <name>` mode.
 pub fn neutral_default_filename(neutral_root: &str) -> String {
-    format!("{neutral_root}.tar.gz")
+    neutral_default_filename_ext(neutral_root, "tar.gz")
 }
 
 /// Scrub product brand tokens from free-form text or serialized content for `--neutral-root`
@@ -314,6 +320,7 @@ fn is_protected_neutral_schema_key(key_lower: &str) -> bool {
             | "psu"
             | "subsystem"
             | "correlation_id"
+            | "archive_format"
     )
 }
 
@@ -490,6 +497,10 @@ mod tests {
     #[test]
     fn neutral_filename_and_headers_are_brand_free() {
         assert_eq!(neutral_default_filename("diag-01"), "diag-01.tar.gz");
+        assert_eq!(
+            neutral_default_filename_ext("diag-01", "zip"),
+            "diag-01.zip"
+        );
         for text in [
             neutral_redaction_notice_header(),
             neutral_summary_title(),

@@ -26,10 +26,11 @@ use hwbox_proto::diagnostics::{
     MIN_TOTAL_TIMEOUT_MS,
 };
 use hwbox_proto::ingest::{provider_kind_name, provider_state_name, FRAME_TYPE_TELEMETRY};
-use hwbox_proto::neutral::validate_neutral_root;
+use hwbox_proto::neutral::{scrub_brand_tokens_for_neutral_mode, validate_neutral_root};
 use hwbox_proto::truncation::parse_max_archive_bytes;
 use serde_json::json;
 
+use crate::archive_writer::ArchiveFormat;
 use crate::blackbox::ring::RingBuffer;
 use crate::commands::api_grab::{
     build_api_grab_ok_envelope, extract_collector_issues, map_grab_error_to_api_envelope,
@@ -322,6 +323,11 @@ pub fn execute_api(args: &[String]) -> (ApiEnvelope, i32) {
                 no_full_ring: parsed.no_full_ring,
                 no_collect: parsed.no_collect,
                 redact: parsed.redact,
+                yes: true,
+                format: parsed.format,
+                fast: false,
+                full: false,
+                no_history: !parsed.diagnostics.history_included,
                 quiet: true,
                 json: true,
                 diagnostics: parsed.diagnostics.clone(),
@@ -712,8 +718,16 @@ pub(crate) fn handle_grab(
 ) -> (ApiEnvelope, i32) {
     match execute_grab_with(cfg, sysfs, clock, opts) {
         Ok(outcome) => {
-            let (degraded_collectors, missing_collectors) =
+            let (mut degraded_collectors, mut missing_collectors) =
                 extract_collector_issues(&outcome.collectors);
+            if opts.neutral_root.is_some() {
+                for issue in degraded_collectors
+                    .iter_mut()
+                    .chain(missing_collectors.iter_mut())
+                {
+                    issue.detail = scrub_brand_tokens_for_neutral_mode(&issue.detail);
+                }
+            }
             let mut input =
                 ApiGrabBuildInput::from_grab_result(&outcome.result, outcome.duration_ms);
             input.degraded_collectors = degraded_collectors;
@@ -787,6 +801,7 @@ struct ParsedApiArgs {
     redact: Option<bool>,
     max_archive_bytes: Option<u64>,
     neutral_root: Option<String>,
+    format: Option<ArchiveFormat>,
 }
 
 fn prescan_request_id(args: &[String]) -> (Option<String>, bool) {
@@ -845,6 +860,7 @@ fn detect_candidate_action(tail: &[String]) -> Option<String> {
                 | "--since-baseline"
                 | "--max-archive-bytes"
                 | "--neutral-root"
+                | "--format"
                 | "-o"
                 | "--output"
                 | "--last"
@@ -882,6 +898,7 @@ fn parse_api_tail(
         redact: None,
         max_archive_bytes: None,
         neutral_root: None,
+        format: None,
     };
     let mut redact_flag = false;
     let mut raw_id_flag = false;
@@ -1224,6 +1241,24 @@ fn parse_api_tail(
                 Some(validate_neutral_root(val).map_err(|msg| {
                     ("invalid_neutral_root", msg, json!({ "neutral_root": val }))
                 })?);
+        } else if let Some(val) = arg.strip_prefix("--format=") {
+            out.format = Some(
+                ArchiveFormat::parse(val)
+                    .map_err(|msg| ("invalid_archive_format", msg, json!({ "format": val })))?,
+            );
+        } else if arg == "--format" {
+            i += 1;
+            let val = tail.get(i).ok_or_else(|| {
+                (
+                    "missing_flag_value",
+                    "--format requires one of tar.gz|tgz|zip".to_string(),
+                    json!({ "flag": "--format" }),
+                )
+            })?;
+            out.format = Some(
+                ArchiveFormat::parse(val)
+                    .map_err(|msg| ("invalid_archive_format", msg, json!({ "format": val })))?,
+            );
         } else if let Some(val) = arg.strip_prefix("--output=") {
             if val.trim().is_empty() {
                 return Err((

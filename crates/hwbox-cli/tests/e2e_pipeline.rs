@@ -14463,24 +14463,48 @@ fn e2e_72_check_json_strict_exit_codes_and_test_providers() {
 fn e2e_73_cli_help_quick_commands_and_backward_compat() {
     use hwbox_proto::report::BundleIndexV1;
 
-    // 1. `hwbox --help` puts QUICK COMMANDS (Recommended) before CORE & ADVANCED COMMANDS,
-    //    with both `grab` and `check` inside QUICK COMMANDS.
-    let help_out = Command::new(hwbox_bin())
+    // 1. `hwbox --help-all` puts QUICK COMMANDS (Recommended) before CORE & ADVANCED COMMANDS,
+    //    with both `grab` and `check` inside QUICK COMMANDS; compact `hwbox --help` stays concise.
+    let compact_out = Command::new(hwbox_bin())
         .arg("--help")
         .output()
         .expect("run hwbox --help");
     assert!(
-        help_out.status.success(),
+        compact_out.status.success(),
         "hwbox --help failed: {}",
+        String::from_utf8_lossy(&compact_out.stderr)
+    );
+    let compact_txt = String::from_utf8_lossy(&compact_out.stdout);
+    assert!(
+        compact_txt.contains("USAGE:")
+            && compact_txt.contains("COMMANDS:")
+            && compact_txt.contains("grab")
+            && compact_txt.contains("check")
+            && compact_txt.contains("--help-all"),
+        "unexpected compact hwbox --help:\n{compact_txt}"
+    );
+    assert!(
+        compact_txt.lines().count() <= 30,
+        "compact hwbox --help exceeded 30 lines ({}):\n{compact_txt}",
+        compact_txt.lines().count()
+    );
+
+    let help_out = Command::new(hwbox_bin())
+        .arg("--help-all")
+        .output()
+        .expect("run hwbox --help-all");
+    assert!(
+        help_out.status.success(),
+        "hwbox --help-all failed: {}",
         String::from_utf8_lossy(&help_out.stderr)
     );
     let help_txt = String::from_utf8_lossy(&help_out.stdout);
     let quick_pos = help_txt
         .find("QUICK COMMANDS (Recommended)")
-        .expect("missing QUICK COMMANDS (Recommended) in hwbox --help");
+        .expect("missing QUICK COMMANDS (Recommended) in hwbox --help-all");
     let core_pos = help_txt
         .find("CORE & ADVANCED COMMANDS")
-        .expect("missing CORE & ADVANCED COMMANDS in hwbox --help");
+        .expect("missing CORE & ADVANCED COMMANDS in hwbox --help-all");
     assert!(
         quick_pos < core_pos,
         "QUICK COMMANDS (Recommended) must appear BEFORE CORE & ADVANCED COMMANDS:\n{help_txt}"

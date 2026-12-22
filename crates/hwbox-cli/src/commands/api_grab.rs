@@ -86,6 +86,7 @@ pub struct ApiGrabBuildInput {
     pub output_path: String,
     pub archive_root: String,
     pub neutral_root: Option<String>,
+    pub archive_format: Option<String>,
     pub size_bytes: u64,
     pub sha256: String,
     pub redacted: bool,
@@ -116,6 +117,7 @@ impl ApiGrabBuildInput {
             output_path: result.output_path.clone(),
             archive_root: result.archive_root.clone(),
             neutral_root: result.neutral_root.clone(),
+            archive_format: result.archive_format.clone(),
             size_bytes: result.size_bytes,
             sha256: result.sha256.clone(),
             redacted: result.redacted,
@@ -146,8 +148,8 @@ impl ApiGrabBuildInput {
 /// Machine-readable `data` payload emitted by `hwbox api grab --api 1`.
 ///
 /// Superset of `GrabResultV1` adding `duration_ms`, collector issue summaries, optional
-/// collector filter lists, `truncation_report`, `neutral_root`, `correlation_id`, and
-/// `context_included`.
+/// collector filter lists, `truncation_report`, `neutral_root`, `archive_format`,
+/// `correlation_id`, and `context_included`.
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApiGrabSummaryData {
@@ -157,6 +159,8 @@ pub struct ApiGrabSummaryData {
     pub archive_root: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub neutral_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_format: Option<String>,
     pub size_bytes: u64,
     pub sha256: String,
     pub redacted: bool,
@@ -210,6 +214,7 @@ pub fn build_api_grab_ok_envelope(
         output_path: input.output_path,
         archive_root: input.archive_root,
         neutral_root: input.neutral_root,
+        archive_format: input.archive_format,
         size_bytes: input.size_bytes,
         sha256: input.sha256,
         redacted: input.redacted,
@@ -304,7 +309,8 @@ fn classify_grab_error(err_msg: &str) -> (ApiErrorCode, &'static str, &'static s
     }
 
     // 4. Archive byte budget failures.
-    if lower.contains("budget too small")
+    if lower.contains("archive_budget_too_small")
+        || lower.contains("budget too small")
         || lower.contains("cannot fit within")
         || lower.contains("exceeds max archive")
         || (lower.contains("max-archive-bytes") && lower.contains("small"))
@@ -318,6 +324,14 @@ fn classify_grab_error(err_msg: &str) -> (ApiErrorCode, &'static str, &'static s
         || lower.contains("archive budget")
     {
         return (ApiErrorCode::Usage, "invalid_archive_budget", "usage");
+    }
+
+    // 4b. Archive format validation failures.
+    if lower.contains("invalid_archive_format")
+        || lower.contains("invalid --format")
+        || lower.contains("--format requires")
+    {
+        return (ApiErrorCode::Usage, "invalid_archive_format", "usage");
     }
 
     // 5. Missing file / path / incident errors (checked before generic flag checks so missing
@@ -479,6 +493,7 @@ mod tests {
             output_path: "/tmp/diag-01.tar.gz".to_string(),
             archive_root: "diag-01".to_string(),
             neutral_root: Some("diag-01".to_string()),
+            archive_format: Some("tar.gz".to_string()),
             size_bytes: 98_765,
             sha256: "b".repeat(64),
             redacted: true,
@@ -545,6 +560,7 @@ mod tests {
         assert_eq!(d["output_path"], "/tmp/diag-01.tar.gz");
         assert_eq!(d["archive_root"], "diag-01");
         assert_eq!(d["neutral_root"], "diag-01");
+        assert_eq!(d["archive_format"], "tar.gz");
         assert_eq!(d["size_bytes"], 98_765);
         assert_eq!(d["sha256"], "b".repeat(64));
         assert_eq!(d["redacted"], true);
@@ -611,11 +627,32 @@ mod tests {
         assert_eq!(d["duration_ms"], 25);
 
         assert!(!d.contains_key("neutral_root"));
+        assert!(!d.contains_key("archive_format"));
         assert!(!d.contains_key("truncation_report"));
         assert!(!d.contains_key("requested_collectors"));
         assert!(!d.contains_key("skipped_collectors"));
         assert!(!d.contains_key("correlation_id"));
         assert!(!d.contains_key("latest_verdict"));
+    }
+
+    #[test]
+    fn build_api_grab_ok_envelope_serializes_zip_archive_format() {
+        let base = GrabResultV1 {
+            ok: true,
+            hwbox_version: PRODUCT_VERSION.to_string(),
+            output_path: "/tmp/diag-02.zip".to_string(),
+            archive_root: "diag-02".to_string(),
+            archive_format: Some("zip".to_string()),
+            size_bytes: 2048,
+            sha256: "d".repeat(64),
+            redacted: true,
+            ..GrabResultV1::default()
+        };
+        let input = ApiGrabBuildInput::from_grab_result(&base, 12);
+        let env = build_api_grab_ok_envelope(Some("req-zip".to_string()), input);
+        let d = env.data.as_ref().expect("data payload");
+        assert_eq!(d["archive_format"], "zip");
+        assert_eq!(d["output_path"], "/tmp/diag-02.zip");
     }
 
     #[test]
@@ -652,12 +689,37 @@ mod tests {
                 "archive_budget_too_small",
             ),
             (
+                "archive_budget_too_small: --max-archive-bytes (4096) is below minimum core payload (8192 bytes)",
+                ApiErrorCode::Usage,
+                "archive_budget_too_small",
+            ),
+            (
                 "invalid --max-archive-bytes value 'notanumber'",
                 ApiErrorCode::Usage,
                 "invalid_archive_budget",
             ),
             (
+                "invalid_archive_format: invalid --format '7z': expected one of tar.gz|tgz|zip",
+                ApiErrorCode::Usage,
+                "invalid_archive_format",
+            ),
+            (
+                "invalid --format 'tar': expected one of tar.gz|tgz|zip",
+                ApiErrorCode::Usage,
+                "invalid_archive_format",
+            ),
+            (
+                "--format requires <tar.gz|tgz|zip>",
+                ApiErrorCode::Usage,
+                "invalid_archive_format",
+            ),
+            (
                 "failed to read --context-json /tmp/missing.json: No such file or directory (os error 2)",
+                ApiErrorCode::NotFound,
+                "not_found",
+            ),
+            (
+                "failed to read --context-json /tmp/--format/missing.json: No such file or directory (os error 2)",
                 ApiErrorCode::NotFound,
                 "not_found",
             ),

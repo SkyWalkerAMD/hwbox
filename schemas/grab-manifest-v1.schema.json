@@ -118,6 +118,10 @@
         { "type": "null" },
         { "$ref": "#/definitions/BatchContextV1" }
       ]
+    },
+    "archive_format": {
+      "type": "string",
+      "enum": ["tar.gz", "zip"]
     }
   },
   "definitions": {

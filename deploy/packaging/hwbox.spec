@@ -1,5 +1,5 @@
 Name:           hwbox
-Version:        0.8.0
+Version:        0.9.0
 Release:        1%{?dist}
 Summary:        Read-only Linux hardware fault blackbox and reboot root-cause analyzer
 
@@ -149,6 +149,25 @@ fi
 %dir %attr(0750, root, root) %{_sharedstatedir}/hwbox/receiver
 
 %changelog
+* Tue Dec 22 2026 hwbox Maintainers <maintainers@example.invalid> - 0.9.0-1
+- Add interactive TTY wizard (`hwbox` / `hwbox menu`) with `HWBOX_NON_INTERACTIVE`
+  and `HWBOX_FORCE_INTERACTIVE` overrides, bounded stdin reading, and safe EOF
+  zero-write abort.
+- Add interactive `y/n` redaction prompt on `grab` (skipped cleanly under
+  non-TTY, `-y`/`--yes`, `--json`, `--quiet`, explicit `--redact`/`--raw`, and
+  `api grab`).
+- Upgrade `grab` defaults (4A: `--history` enabled by default and `16M` archive
+  cap via `[bundle].default_max_archive_bytes`) while adding `--fast`, `--full`,
+  `--raw`, `--no-history`, `-y`/`--yes`, and short aliases `pack`/`log`.
+- Add pure-Rust deterministic `.zip` dual-format output (`--format tar.gz|tgz|zip`,
+  output extension inference, `[bundle].default_format`, zero new external
+  crates, UTF-8 flag bit 11, Unix `0o100644` entry attrs, outer `0600` on
+  unredacted archives, and full `archive_budget` enforcement).
+- Tier CLI help into compact `--help` (`<= 30` lines) and full `--help-all` /
+  `help --all`, add optional `archive_format` to `grab-manifest-v1` and
+  `hwbox-api-v1` (`ApiGrabSummaryData`), extend `tests/distro_smoke.sh`, and
+  stabilize `grab.rs` tests with deterministic `statvfs.json` fixtures.
+
 * Mon Dec 21 2026 hwbox Maintainers <maintainers@example.invalid> - 0.8.0-1
 - Add RFC3339 UTC exact time-window filtering (`--since-utc`, `--until-utc`)
   across journald, rotated syslog, rasdaemon, IPMI SEL, and GPU Xid events,

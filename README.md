@@ -5,9 +5,27 @@
 English | [简体中文](README.zh-CN.md)
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Version: 0.8.0](https://img.shields.io/badge/Version-0.8.0-brightgreen.svg)](CHANGELOG.md)
+[![Version: 0.9.0](https://img.shields.io/badge/Version-0.9.0-brightgreen.svg)](CHANGELOG.md)
 
-`hwbox` is a single static Rust binary for Linux servers and workstations. It runs continuously with minimal overhead to record pre-crash power, thermal, clock, voltage, and throttle telemetry into a fixed-size local ring buffer (and optional remote authenticated UDP mirrors), automatically harvests multi-source firmware and kernel evidence on the next boot, classifies why a machine rebooted across a deterministic **P0–P4** hierarchy, provides **`hwbox api diagnostics --api 1`** for non-failing pre-install historical fault forensics (`--history`), and gives operators two one-command entry points: **`hwbox check`** (instant read-only health dashboard) and **`hwbox grab`** (unified single-layer redacted support bundle).
+`hwbox` is a single static Rust binary for Linux servers and workstations. It runs continuously with minimal overhead to record pre-crash power, thermal, clock, voltage, and throttle telemetry into a fixed-size local ring buffer (and optional remote authenticated UDP mirrors), automatically harvests multi-source firmware and kernel evidence on the next boot, classifies why a machine rebooted across a deterministic **P0–P4** hierarchy, provides **`hwbox api diagnostics --api 1`** for non-failing pre-install historical fault forensics (`--history`), and gives operators one-command onboarding: an interactive wizard (**`hwbox`** / **`hwbox menu`**), **`hwbox check`** (instant read-only health check), and **`hwbox grab`** (aliases **`pack`**, **`log`** — unified single-layer `.tar.gz` or `.zip` support bundle).
+
+## 30-Second Quick Start
+
+```bash
+# Interactive wizard menu (TTY only; non-TTY prints compact help and exits 0)
+sudo hwbox
+
+# Full diagnostic bundle (18 collectors, history on by default, 16M cap, redacted)
+sudo hwbox grab
+
+# Fast Windows-friendly ZIP archive (skips 6 slow/external collectors; also: `hwbox pack` / `hwbox log`)
+sudo hwbox grab --fast --format zip
+
+# Instant read-only node health check (0 subprocesses by default)
+sudo hwbox check
+```
+
+> Run `hwbox --help` for the compact daily reference or `hwbox --help-all` (`hwbox help --all`) for all daemon, forensic, and `api` commands.
 
 ---
 
@@ -151,9 +169,9 @@ For deeper internals, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs
 ## 3. Installation
 
 Pre-built release assets are published for `x86_64` Linux along with `SHA256SUMS`:
-- RPM: `hwbox-0.7.0-1.x86_64.rpm` (CentOS 7.9, Rocky Linux 8/9/10, RHEL 7–10, AlmaLinux)
-- DEB: `hwbox_0.7.0-1_amd64.deb` (Debian 12+, Ubuntu 22.04 / 24.04 / 26.04)
-- Static tarball: `hwbox-0.7.0-x86_64-unknown-linux-musl.tar.gz` (any Linux `x86_64` kernel, zero glibc dependency)
+- RPM: `hwbox-0.9.0-1.x86_64.rpm` (CentOS 7.9, Rocky Linux 8/9/10, RHEL 7–10, AlmaLinux)
+- DEB: `hwbox_0.9.0-1_amd64.deb` (Debian 12+, Ubuntu 22.04 / 24.04 / 26.04)
+- Static tarball: `hwbox-0.9.0-x86_64-unknown-linux-musl.tar.gz` (any Linux `x86_64` kernel, zero glibc dependency)
 
 Always verify checksums first:
 
@@ -165,25 +183,25 @@ sha256sum -c SHA256SUMS --ignore-missing
 
 ```bash
 # Rocky Linux 8/9/10 or RHEL 8+
-sudo dnf install ./hwbox-0.7.0-1.x86_64.rpm
+sudo dnf install ./hwbox-0.9.0-1.x86_64.rpm
 
 # CentOS 7.9
-sudo yum localinstall ./hwbox-0.7.0-1.x86_64.rpm
+sudo yum localinstall ./hwbox-0.9.0-1.x86_64.rpm
 ```
 
 ### Option B: DEB Package (Debian 12 / Ubuntu 22.04–26.04)
 
 ```bash
-sudo apt install ./hwbox_0.7.0-1_amd64.deb
+sudo apt install ./hwbox_0.9.0-1_amd64.deb
 # Or with dpkg directly (zero external runtime dependencies):
-sudo dpkg -i ./hwbox_0.7.0-1_amd64.deb
+sudo dpkg -i ./hwbox_0.9.0-1_amd64.deb
 ```
 
 ### Option C: Static musl Tarball (`install.sh` / `uninstall.sh`)
 
 ```bash
-tar -xzf hwbox-0.7.0-x86_64-unknown-linux-musl.tar.gz
-cd hwbox-0.7.0-x86_64-unknown-linux-musl
+tar -xzf hwbox-0.9.0-x86_64-unknown-linux-musl.tar.gz
+cd hwbox-0.9.0-x86_64-unknown-linux-musl
 
 # Install /usr/bin/hwbox, /etc/hwbox examples, state dirs, systemd units,
 # version-conditional hardening drop-ins, and 85-hwbox.preset.
@@ -294,7 +312,7 @@ sudo hwbox api diagnostics --api 1 --history --since-boots 5 --since-days 30
 
 ## 5. Complete Command Manual
 
-All subcommands accept `-h` / `--help`. Top-level `hwbox --help` showcases **`QUICK COMMANDS (Recommended)`** (`grab`, `check`) above **`CORE & ADVANCED COMMANDS`**, and `hwbox --version` (`-V`) prints the package version.
+All subcommands accept `-h` / `--help`. Starting in `v0.9.0`, top-level `hwbox --help` renders a compact daily view (`grab` with aliases `pack`/`log`, `check`, and `menu`), `hwbox --help-all` (`hwbox help --all`) lists every advanced, daemon, and `api` command, and `hwbox --version` (`-V`) prints the package version.
 
 ### 5.1 `hwbox check` — One-Command Read-Only Health Dashboard (`v0.6.0+`)
 
@@ -305,7 +323,7 @@ sudo hwbox check [-n|--frames <0..20>] [--history|--include-pre-install] [--sinc
 | Option | Description |
 | :--- | :--- |
 | `-n`, `--frames <0..20>` | Number of newest frames from the active boot in `blackbox.ring` to display in the tail table (default `5`; `0` hides the table; values `> 20` are rejected). |
-| `--history`, `--include-pre-install` | *(v0.7.0+)* Opt-in pre-install historical fault forensics (`journald`, rotated `.gz` logs, pure-Rust `rasdaemon` SQLite+WAL, `mcelog`, `pstore`, `kdump` head+tail, BERT, BMC SEL, SMART, NVIDIA GPU, boot history), populating `boot_history` and `fault_timeline`. Without `--history`, `check` still attaches zero-subprocess `host_resources` and the 17-key `collectors` capability map. |
+| `--history`, `--include-pre-install` | *(v0.7.0+)* Opt-in pre-install historical fault forensics (`journald`, rotated `.gz` logs, pure-Rust `rasdaemon` SQLite+WAL, `mcelog`, `pstore`, `kdump` head+tail, BERT, BMC SEL, SMART, NVIDIA GPU, boot history), populating `boot_history` and `fault_timeline`. Without `--history`, `check` still attaches zero-subprocess `host_resources` and the 18-key `collectors` capability map (`amd_gpu` added in `v0.8.0`). |
 | `--since-boots <1..50>`, `--since-days <1..365>` | *(v0.7.0+)* Historical lookback window for `--history` (defaults: `5` boots, `30` days). |
 | `--collector-timeout <DUR>`, `--total-timeout <DUR>` | *(v0.7.0+)* Per-collector (`500ms..=60s`, default `5` s) and total (`1s..=300s`, default `20` s) deadline budgets (bare integers are seconds; `Ns`/`Nms` suffixes supported). |
 | `--test-providers` | Opt-in live execution of enabled drop-in `providers.d/*.toml` probes (default `false`: **strictly 0 subprocesses** when `--history` is also omitted). |
@@ -329,34 +347,40 @@ sudo hwbox check [-n|--frames <0..20>] [--history|--include-pre-install] [--sinc
 
 ---
 
-### 5.2 `hwbox grab` — One-Command Unified Support Bundle (`v0.6.0+`)
+### 5.2 `hwbox grab` (aliases: `pack`, `log`) — One-Command Unified Support Bundle (`v0.6.0+` / `v0.9.0+`)
 
 ```bash
-sudo hwbox grab [-o PATH] [--last <0..10>] [--no-full-ring] [--no-collect] [--redact|--raw-id] [-q|--quiet] [--json] [--config PATH] [--state-dir DIR]
+sudo hwbox grab [-o PATH] [--format tar.gz|tgz|zip] [--fast|--full] [--no-history|--history] [--last <0..10>] [--no-full-ring] [--no-collect] [--redact|--raw|--raw-id] [-y|--yes] [-q|--quiet] [--json] [--config PATH] [--state-dir DIR]
 ```
 
 | Option | Description |
 | :--- | :--- |
-| `-o`, `--output <PATH>` | Explicit destination `.tar.gz` path (rejects existing symlinks and symlinked parent ancestors). When omitted, writes `<default_output_dir>/hwbox-grab-<YYYYMMDDTHHMMSSZ>.tar.gz` by default (redacted, no hostname in filename), or `<default_output_dir>/hwbox-grab-<host>-<YYYYMMDDTHHMMSSZ>.tar.gz` (`0600` on Unix) under `--raw-id` (default directory `/tmp/`). |
+| `-o`, `--output <PATH>` | Explicit destination `.tar.gz` or `.zip` path (infers format when `--format` is omitted; rejects existing symlinks and symlinked parent ancestors). When omitted, writes `<default_output_dir>/hwbox-grab-<YYYYMMDDTHHMMSSZ>.<ext>` by default (redacted, no hostname in filename), or `<default_output_dir>/hwbox-grab-<host>-<YYYYMMDDTHHMMSSZ>.<ext>` (`0600` on Unix) under `--raw`/`--raw-id` (default directory `/tmp/`). |
+| `--format <tar.gz\|tgz\|zip>` | *(v0.9.0+)* Deterministic pure-Rust archive format (`tgz` normalizes to `tar.gz`; defaults to `[bundle].default_format = "tar.gz"` or inferred `-o` extension; explicit `--format` wins on mismatch). |
+| `--fast` / `--full` | *(v0.9.0+)* `--fast` selects the fast collector group (skips 6 slow/external collectors: `storage_smart`, `journald_history`, `syslog_rotated`, `rasdaemon_db`, `bmc_sel`, `nvidia_gpu`) for rapid capture; `--full` explicitly enables all 18 collectors, history, and full ring (mutually exclusive with `--fast` and `--collectors`). |
+| `--no-history` / `--history` | *(v0.9.0+)* `grab` enables pre-install historical forensics by default (4A). Pass `--no-history` to opt out (`--history` and `--no-history` are mutually exclusive). |
 | `--last <0..10>` | Number of newest valid stored incidents to embed (`0` skips historical incidents; max `10`; defaults to `[bundle].default_last = 3`). |
 | `--no-full-ring` | Omit `raw/blackbox_full.ring` and `raw/blackbox_boots.txt` (overrides `[bundle].default_full_ring = true`). |
 | `--no-collect` | Strict read-only mode: never triggers auto-collect and never modifies `incidents/`, `last_boot_id`, `prev_boot_id`, or `kdump_ownership.json`. |
-| `--redact` | **Default** (via `[bundle].default_redact = true`). Scrubs hostnames (`REDACTED-HOST`), serial numbers, `ut_host` entries in `boot_history.txt`, and binary serial dumps (`REDACTION_NOTICE.txt`). Mutually exclusive with `--raw-id`. |
-| `--raw-id` | Preserve hostnames and hardware serial numbers for internal debugging and enforce Unix `0600` permissions on the output `.tar.gz` archive. Mutually exclusive with `--redact`. |
+| `--redact` | **Default** (via `[bundle].default_redact = true`). Scrubs hostnames (`REDACTED-HOST`), serial numbers, `ut_host` entries in `boot_history.txt`, and binary serial dumps (`REDACTION_NOTICE.txt`). Mutually exclusive with `--raw` / `--raw-id`. |
+| `--raw`, `--raw-id` | Preserve hostnames and hardware serial numbers for internal debugging and enforce Unix `0600` permissions on the output archive (`.tar.gz` or `.zip`). Mutually exclusive with `--redact`. |
+| `-y`, `--yes` | *(v0.9.0+)* Skip the interactive `y/n` redaction prompt (also skipped automatically under non-TTY, `HWBOX_NON_INTERACTIVE=1`, `--json`, `--quiet`, explicit `--redact`/`--raw`/`--raw-id`, and `api grab`). |
 | `-q`, `--quiet` | Suppress the compact terminal diagnostic card on stdout while still printing the concise path / size / `sha256` summary (exits non-zero with error on stderr if archive creation fails). |
-| `--json` | Emit a single-line compact `GrabResultV1` JSON summary (`ok`, `output_path`, `archive_root`, `size_bytes`, `sha256`, `incident_count`, `latest_verdict`, `active_provider`, `warnings`, etc.) to `stdout` with 0-byte stderr on success. |
+| `--json` | Emit a single-line compact `GrabResultV1` JSON summary (`ok`, `output_path`, `archive_root`, `archive_format`, `size_bytes`, `sha256`, `incident_count`, `latest_verdict`, `active_provider`, `warnings`, etc.) to `stdout` with 0-byte stderr on success. |
 | `--config <PATH>` | Override `/etc/hwbox/hwbox.toml`. |
 | `--state-dir <DIR>` | Override `/var/lib/hwbox`. |
-| `--history`, `--include-pre-install`, `--since-boots`, `--since-days`, `--collector-timeout`, `--total-timeout` | *(v0.7.0+)* Optional pre-install historical forensics and timeout controls embedded into `live/live_report.json` (see [docs/INTEGRATION-CONTRACT-0.7.0.md](docs/INTEGRATION-CONTRACT-0.7.0.md)). |
+| `--max-archive-bytes`, `--neutral-root`, `--collectors`, `--context-json`, `--correlation-id`, `--since-utc`, `--until-utc`, `--since-boots`, `--since-days`, `--collector-timeout`, `--total-timeout` | Optional forensics, budget, neutrality, and timeout controls (see [docs/INTEGRATION-CONTRACT-0.8.0.md](docs/INTEGRATION-CONTRACT-0.8.0.md); default cap is `[bundle].default_max_archive_bytes = "16M"`). |
 
 #### `[bundle]` Configuration Defaults (`/etc/hwbox/hwbox.toml`)
 
 ```toml
 [bundle]
-default_last = 3            # 0..=10 newest stored incidents
-default_full_ring = true    # include raw/blackbox_full.ring (<= 16 MiB) + blackbox_boots.txt
-default_redact = true       # safe-by-default hostname/serial redaction
-default_output_dir = "/tmp" # auto-named archive directory (must not be empty or contain '..')
+default_last = 3                  # 0..=10 newest stored incidents
+default_full_ring = true          # include raw/blackbox_full.ring (<= 16 MiB) + blackbox_boots.txt
+default_redact = true             # safe-by-default hostname/serial redaction
+default_output_dir = "/tmp"       # auto-named archive directory (must not be empty or contain '..')
+default_format = "tar.gz"         # "tar.gz", "tgz", or "zip" (normalized to "tar.gz" / "zip")
+default_max_archive_bytes = "16M" # positive integer bytes or size string ("16M", "512K", "1G")
 ```
 
 #### Flat Single-Layer Archive Structure (ZERO Nested `.tar.gz`)
@@ -577,10 +601,10 @@ sudo hwbox events --subsystem memory_edac --severity error --limit 20
 ### 5.9 `hwbox api` — Stable Single-Line JSON Automation API
 
 ```bash
-sudo hwbox api <version|status|diagnostics|latest|list|report> --api <V> [OPTIONS]
+sudo hwbox api <version|status|diagnostics|grab|latest|list|report> --api <V> [OPTIONS]
 ```
 
-Designed for monitoring agents, orchestration tools, and fleet dashboards (full contract in [docs/API.md](docs/API.md), [docs/INTEGRATION-CONTRACT-0.7.0.md](docs/INTEGRATION-CONTRACT-0.7.0.md), [schemas/hwbox-api-v1.schema.json](schemas/hwbox-api-v1.schema.json), and [schemas/diagnostics-v1.schema.json](schemas/diagnostics-v1.schema.json)):
+Designed for monitoring agents, orchestration tools, and fleet dashboards (full contract in [docs/API.md](docs/API.md), [docs/INTEGRATION-CONTRACT-0.8.0.md](docs/INTEGRATION-CONTRACT-0.8.0.md), [schemas/hwbox-api-v1.schema.json](schemas/hwbox-api-v1.schema.json), and [schemas/diagnostics-v1.schema.json](schemas/diagnostics-v1.schema.json)):
 - **Strictly 0 stderr** on every code path (including invalid flags, bad arguments, missing incidents, or unsupported API versions).
 - **Single-line JSON envelope** on stdout with `"ok"`, `"api"`, `"action"`, `"request_id"`, `"data"` / `"error"`.
 
@@ -588,7 +612,8 @@ Designed for monitoring agents, orchestration tools, and fleet dashboards (full 
 | :--- | :--- | :--- |
 | `version` | `--api <V>` (accepts any positive int) | Supported API versions (`{"api_versions":[1]}`). |
 | `status` | `--api 1` | `state_dir`, `incident_count`, `latest_incident_id`, `ring_exists`, `ring_valid_frames`, `last_seq`, `last_frame_age_s`, `active_provider_kind`, `provider_state` (`v0.4.1+`: skips trailing marker frames when resolving provider), plus optional `latest_attribution` (`v0.4.0+`, omitted when unset). |
-| `diagnostics` *(v0.7.0+)* | `--api 1 [--history\|--include-pre-install] [--since-boots <1..50>] [--since-days <1..365>] [--collector-timeout <DUR>] [--total-timeout <DUR>]` | Read-only `DiagnosticsSummaryV1` (`diagnostics-v1`): accurate `host_resources` (`/proc/meminfo` + `statvfs`), 17-collector 6-state health map, `boot_history`, and deduplicated 6-category / 4-scope `fault_timeline`. Always exits **`0`** (`ok: true`) even when individual collectors degrade (`partial_degraded: true`). |
+| `diagnostics` *(v0.7.0+ / v0.8.0+)* | `--api 1 [--history\|--include-pre-install] [--since-boots <1..50>] [--since-days <1..365>] [--since-utc <TS>] [--until-utc <TS>] [--collectors <LIST>] [--since-baseline <FILE>] [--collector-timeout <DUR>] [--total-timeout <DUR>]` | Read-only `DiagnosticsSummaryV1` (`diagnostics-v1`): accurate `host_resources` (`/proc/meminfo` + `statvfs`), 18-collector 6-state health map, `boot_history`, optional `baseline_delta`, and deduplicated 6-category / 4-scope `fault_timeline`. Always exits **`0`** (`ok: true`) even when individual collectors degrade (`partial_degraded: true`). |
+| `grab` *(v0.8.0+ / v0.9.0+)* | `--api 1 [--format tar.gz\|tgz\|zip] [--max-archive-bytes <SIZE>] [--neutral-root <NAME>] [--collectors <LIST>] [--context-json <PATH\|JSON>] [--correlation-id <ID>] [-o <PATH>] [--last <0..10>] [--no-full-ring] [--no-collect] [--redact\|--raw-id]` | Machine-readable support capture (`mode: "rw"`, 0 stderr) returning `ApiGrabSummaryData` (`output_path`, `archive_root`, optional `archive_format`, `size_bytes`, `sha256`, `truncation_report`, collector health summaries). |
 | `latest` | `--api 1` | Summary/verdict of the most recent incident. |
 | `list` | `--api 1 [--limit N]` | Chronological list (newest first) of stored incident IDs. |
 | `report` | `--api 1 --incident <ID\|latest>` | Full stored `IncidentReport` JSON payload. |
@@ -935,7 +960,8 @@ python3 tests/validate_schemas.py
 
 ### Documentation & Schema Reference
 
-- [docs/INTEGRATION-CONTRACT-0.7.0.md](docs/INTEGRATION-CONTRACT-0.7.0.md) — Downstream node integration contract for `hwbox v0.7.0` (`api diagnostics`, `--history`, timeout/degradation semantics, 17-collector example, EL7 notes)
+- [docs/INTEGRATION-CONTRACT-0.8.0.md](docs/INTEGRATION-CONTRACT-0.8.0.md) — Downstream node integration contract for `hwbox v0.8.0+` (`api diagnostics`, `api grab`, 18 collectors, budgets, neutral root, baseline deltas)
+- [docs/INTEGRATION-CONTRACT-0.7.0.md](docs/INTEGRATION-CONTRACT-0.7.0.md) — Baseline `hwbox v0.7.0` downstream node integration contract (17 collectors, `--history`, timeout/degradation semantics, EL7 notes)
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Internal crate layout, ring format, pure-Rust SQLite 3 + WAL reader, correlation rules, and P0–P4 classifier design
 - [docs/BIOS-GUIDE.md](docs/BIOS-GUIDE.md) — Recommended server BIOS/UEFI RAS, WHEA/APEI BERT, pstore, watchdog, BMC SEL, and optional `--history` host readiness settings
 - [docs/API.md](docs/API.md) — Automation CLI API v1 specification and error codes

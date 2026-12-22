@@ -777,6 +777,8 @@ pub struct GrabManifestV1 {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub neutral_root: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truncation_report: Option<TruncationReportV1>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requested_collectors: Vec<String>,
@@ -813,6 +815,8 @@ pub struct GrabResultV1 {
     pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub neutral_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_format: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

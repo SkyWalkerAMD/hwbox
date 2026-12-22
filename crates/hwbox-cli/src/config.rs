@@ -4,8 +4,13 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use hwbox_proto::truncation::{
+    parse_max_archive_bytes, MAX_ARCHIVE_BUDGET_BYTES, MIN_ARCHIVE_BUDGET_BYTES,
+};
 use hwbox_proto::udp::UDP_MIN_PSK_LEN;
+use serde::de::{self, Visitor};
 use serde::{Deserialize, Serialize};
+use std::fmt;
 
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/hwbox/hwbox.toml";
 /// Default timeout (ms) for drop-in `exec-json` telemetry commands (gives headroom for
@@ -21,6 +26,84 @@ pub const MAX_PSK_FILE_BYTES: usize = 4096;
 pub const MAX_DROPIN_TOML_BYTES: usize = 65_536;
 /// Maximum allowed value for `[bundle] default_last`.
 pub const MAX_BUNDLE_DEFAULT_LAST: usize = 10;
+/// Default archive format for `[bundle] default_format`.
+pub const DEFAULT_BUNDLE_FORMAT: &str = "tar.gz";
+/// Default compressed archive byte budget for `[bundle] default_max_archive_bytes` (16 MiB).
+pub const DEFAULT_BUNDLE_MAX_ARCHIVE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Validate and normalize `[bundle] default_format` case-insensitively.
+pub(crate) fn normalize_bundle_format(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "tar.gz" | "tgz" => Ok("tar.gz"),
+        "zip" => Ok("zip"),
+        _ => Err(format!(
+            "[bundle] default_format must be \"tar.gz\", \"tgz\", or \"zip\" (got '{raw}')"
+        )),
+    }
+}
+
+fn validate_bundle_max_archive_bytes(bytes: u64) -> Result<u64, String> {
+    if bytes == 0 {
+        return Err("[bundle] default_max_archive_bytes must be greater than 0".to_string());
+    }
+    if bytes < MIN_ARCHIVE_BUDGET_BYTES {
+        return Err(format!(
+            "[bundle] default_max_archive_bytes must be at least {MIN_ARCHIVE_BUDGET_BYTES} bytes (4 KiB), got {bytes}"
+        ));
+    }
+    if bytes > MAX_ARCHIVE_BUDGET_BYTES {
+        return Err(format!(
+            "[bundle] default_max_archive_bytes must not exceed {MAX_ARCHIVE_BUDGET_BYTES} bytes (16 GiB), got {bytes}"
+        ));
+    }
+    Ok(bytes)
+}
+
+fn deserialize_max_archive_bytes<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct MaxArchiveBytesVisitor;
+
+    impl Visitor<'_> for MaxArchiveBytesVisitor {
+        type Value = u64;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str(
+                "a positive integer byte count or size string such as \"16M\", \"512K\", or \"1G\"",
+            )
+        }
+
+        fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            validate_bundle_max_archive_bytes(value).map_err(E::custom)
+        }
+
+        fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            if value <= 0 {
+                return Err(E::custom(format!(
+                    "[bundle] default_max_archive_bytes must be greater than 0 (got {value})"
+                )));
+            }
+            validate_bundle_max_archive_bytes(value as u64).map_err(E::custom)
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            parse_max_archive_bytes(value)
+                .map_err(|msg| E::custom(format!("[bundle] default_max_archive_bytes: {msg}")))
+        }
+    }
+
+    deserializer.deserialize_any(MaxArchiveBytesVisitor)
+}
 
 /// Optional authenticated remote UDP blackbox mirroring configuration (`[remote_udp]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +151,9 @@ pub struct BundleConfig {
     pub default_full_ring: bool,
     pub default_redact: bool,
     pub default_output_dir: String,
+    pub default_format: String,
+    #[serde(deserialize_with = "deserialize_max_archive_bytes")]
+    pub default_max_archive_bytes: u64,
 }
 
 impl Default for BundleConfig {
@@ -77,12 +163,14 @@ impl Default for BundleConfig {
             default_full_ring: true,
             default_redact: true,
             default_output_dir: "/tmp".to_string(),
+            default_format: DEFAULT_BUNDLE_FORMAT.to_string(),
+            default_max_archive_bytes: DEFAULT_BUNDLE_MAX_ARCHIVE_BYTES,
         }
     }
 }
 
 impl BundleConfig {
-    /// Validate `[bundle]` bounds and output directory safety invariants.
+    /// Validate `[bundle]` bounds, format, archive byte cap, and output directory safety invariants.
     pub fn validate(&self) -> Result<(), String> {
         if self.default_last > MAX_BUNDLE_DEFAULT_LAST {
             return Err(format!(
@@ -106,6 +194,8 @@ impl BundleConfig {
                 "[bundle] default_output_dir must not contain parent directory traversal ('..'): {trimmed}"
             ));
         }
+        let _ = normalize_bundle_format(&self.default_format)?;
+        let _ = validate_bundle_max_archive_bytes(self.default_max_archive_bytes)?;
         Ok(())
     }
 }
@@ -259,11 +349,14 @@ impl HwboxConfig {
     fn load_from_file(path: &Path) -> Result<Self, String> {
         let raw = fs::read_to_string(path)
             .map_err(|e| format!("failed to read config {}: {e}", path.display()))?;
-        let cfg = toml::from_str::<Self>(&raw)
+        let mut cfg = toml::from_str::<Self>(&raw)
             .map_err(|e| format!("failed to parse config {}: {e}", path.display()))?;
         cfg.bundle
             .validate()
             .map_err(|e| format!("invalid config {}: {e}", path.display()))?;
+        cfg.bundle.default_format = normalize_bundle_format(&cfg.bundle.default_format)
+            .map_err(|e| format!("invalid config {}: {e}", path.display()))?
+            .to_string();
         Ok(cfg)
     }
 }
@@ -584,6 +677,8 @@ mod tests {
         assert!(cfg.bundle.default_full_ring);
         assert!(cfg.bundle.default_redact);
         assert_eq!(cfg.bundle.default_output_dir, "/tmp");
+        assert_eq!(cfg.bundle.default_format, "tar.gz");
+        assert_eq!(cfg.bundle.default_max_archive_bytes, 16 * 1024 * 1024);
         assert!(cfg.enable_turbostat);
         assert!(cfg.enable_sensors);
     }
@@ -1121,6 +1216,8 @@ fclk_mhz = ["max:/data/sockets/*/fclk_mhz", "/data/oc/fclk_mhz"]
         assert!(legacy.bundle.default_full_ring);
         assert!(legacy.bundle.default_redact);
         assert_eq!(legacy.bundle.default_output_dir, "/tmp");
+        assert_eq!(legacy.bundle.default_format, "tar.gz");
+        assert_eq!(legacy.bundle.default_max_archive_bytes, 16 * 1024 * 1024);
 
         // 2. Valid explicit [bundle] section
         let valid_path = dir.join("valid-bundle.toml");
@@ -1132,6 +1229,8 @@ default_last = 5
 default_full_ring = false
 default_redact = false
 default_output_dir = "/var/tmp/hwbox-out"
+default_format = "zip"
+default_max_archive_bytes = "512K"
 "#,
         )
         .unwrap();
@@ -1140,6 +1239,8 @@ default_output_dir = "/var/tmp/hwbox-out"
         assert!(!valid.bundle.default_full_ring);
         assert!(!valid.bundle.default_redact);
         assert_eq!(valid.bundle.default_output_dir, "/var/tmp/hwbox-out");
+        assert_eq!(valid.bundle.default_format, "zip");
+        assert_eq!(valid.bundle.default_max_archive_bytes, 512 * 1024);
 
         // 3. Boundary values: default_last = 0 and 10 are valid; 11 is rejected
         let zero_path = dir.join("zero-last.toml");
@@ -1192,6 +1293,149 @@ default_output_dir = "/var/tmp/hwbox-out"
         };
         let nul_err = nul_cfg.validate().expect_err("NUL byte must be rejected");
         assert!(nul_err.contains("NUL"), "unexpected NUL error: {nul_err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundle_config_v090_format_and_max_archive_bytes_parsing_and_rejections() {
+        let dir = temp_test_dir("bundle-v090");
+
+        // 1. Old [bundle] section missing both v0.9.0 fields stays backward compatible
+        let old_bundle_path = dir.join("old-bundle.toml");
+        fs::write(
+            &old_bundle_path,
+            "[bundle]\ndefault_last = 2\ndefault_full_ring = true\ndefault_redact = true\ndefault_output_dir = \"/tmp\"\n",
+        )
+        .unwrap();
+        let old_bundle = HwboxConfig::load(Some(&old_bundle_path)).expect("old [bundle] valid");
+        assert_eq!(old_bundle.bundle.default_last, 2);
+        assert_eq!(old_bundle.bundle.default_format, "tar.gz");
+        assert_eq!(
+            old_bundle.bundle.default_max_archive_bytes,
+            16 * 1024 * 1024
+        );
+
+        // Partial [bundle] missing only one new field
+        let only_fmt_path = dir.join("only-fmt.toml");
+        fs::write(&only_fmt_path, "[bundle]\ndefault_format = \"TGZ\"\n").unwrap();
+        let only_fmt = HwboxConfig::load(Some(&only_fmt_path)).expect("only default_format valid");
+        assert_eq!(only_fmt.bundle.default_format, "tar.gz");
+        assert_eq!(only_fmt.bundle.default_max_archive_bytes, 16 * 1024 * 1024);
+
+        let only_cap_path = dir.join("only-cap.toml");
+        fs::write(
+            &only_cap_path,
+            "[bundle]\ndefault_max_archive_bytes = 1048576\n",
+        )
+        .unwrap();
+        let only_cap =
+            HwboxConfig::load(Some(&only_cap_path)).expect("only max_archive_bytes valid");
+        assert_eq!(only_cap.bundle.default_format, "tar.gz");
+        assert_eq!(only_cap.bundle.default_max_archive_bytes, 1_048_576);
+
+        // 2. Case-insensitive format normalization via load()
+        for (raw, expected) in [
+            ("tar.gz", "tar.gz"),
+            ("TAR.GZ", "tar.gz"),
+            ("tgz", "tar.gz"),
+            (" TGZ ", "tar.gz"),
+            ("zip", "zip"),
+            ("ZIP", "zip"),
+            (" Zip ", "zip"),
+        ] {
+            let p = dir.join(format!("fmt-{}.toml", raw.trim().replace('.', "_")));
+            fs::write(&p, format!("[bundle]\ndefault_format = \"{raw}\"\n")).unwrap();
+            let cfg = HwboxConfig::load(Some(&p)).expect("valid default_format");
+            assert_eq!(cfg.bundle.default_format, expected, "raw={raw:?}");
+        }
+
+        // 3. Valid integer bytes and size strings
+        for (tag, toml_val, expected) in [
+            ("int-min", "4096", 4_096u64),
+            ("int-1m", "1048576", 1_048_576u64),
+            ("int-16m", "16777216", 16 * 1024 * 1024u64),
+            ("str-plain", "\"1048576\"", 1_048_576u64),
+            ("str-b", "\"4096B\"", 4_096u64),
+            ("str-512k", "\"512K\"", 512 * 1024u64),
+            ("str-16m", "\"16M\"", 16 * 1024 * 1024u64),
+            ("str-16mib", "\"16MiB\"", 16 * 1024 * 1024u64),
+            ("str-1g", "\"1G\"", 1024 * 1024 * 1024u64),
+            ("str-16gib", "\"16GiB\"", MAX_ARCHIVE_BUDGET_BYTES),
+        ] {
+            let p = dir.join(format!("size-{tag}.toml"));
+            fs::write(
+                &p,
+                format!("[bundle]\ndefault_max_archive_bytes = {toml_val}\n"),
+            )
+            .unwrap();
+            let cfg = HwboxConfig::load(Some(&p)).expect("valid default_max_archive_bytes");
+            assert_eq!(cfg.bundle.default_max_archive_bytes, expected, "tag={tag}");
+        }
+
+        // 4. Reject invalid formats
+        for (tag, raw) in [
+            ("empty", ""),
+            ("spaces", "   "),
+            ("tar", "tar"),
+            ("rar", "rar"),
+            ("7z", "7z"),
+        ] {
+            let p = dir.join(format!("bad-fmt-{tag}.toml"));
+            fs::write(&p, format!("[bundle]\ndefault_format = \"{raw}\"\n")).unwrap();
+            let err = HwboxConfig::load(Some(&p)).expect_err("invalid format must fail");
+            assert!(
+                err.contains("default_format"),
+                "unexpected error for format {raw:?}: {err}"
+            );
+        }
+
+        // 5. Reject zero, empty, negative, invalid suffixes, under-floor, over-ceiling, overflow, wrong types
+        for (tag, toml_val) in [
+            ("int-zero", "0"),
+            ("int-neg", "-1"),
+            ("int-neg-16m", "-16777216"),
+            ("int-under-floor", "4095"),
+            ("int-over-ceil", "17179869185"),
+            ("str-empty", "\"\""),
+            ("str-spaces", "\"   \""),
+            ("str-zero", "\"0\""),
+            ("str-zero-m", "\"0M\""),
+            ("str-neg", "\"-16M\""),
+            ("str-bad-suffix", "\"16T\""),
+            ("str-garbage", "\"16MBx\""),
+            ("str-float", "\"1.5M\""),
+            ("str-under-floor", "\"3K\""),
+            ("str-over-ceil", "\"17GiB\""),
+            ("str-overflow-digits", "\"999999999999999999999999999\""),
+            ("str-overflow-mul", "\"17179869184G\""),
+            ("float", "16.5"),
+            ("bool", "true"),
+        ] {
+            let p = dir.join(format!("bad-size-{tag}.toml"));
+            fs::write(
+                &p,
+                format!("[bundle]\ndefault_max_archive_bytes = {toml_val}\n"),
+            )
+            .unwrap();
+            assert!(
+                HwboxConfig::load(Some(&p)).is_err(),
+                "expected rejection for default_max_archive_bytes = {toml_val} ({tag})"
+            );
+        }
+
+        // Direct validate() also rejects invalid programmatic BundleConfig
+        let bad_prog_fmt = BundleConfig {
+            default_format: "rar".to_string(),
+            ..BundleConfig::default()
+        };
+        assert!(bad_prog_fmt.validate().is_err());
+
+        let bad_prog_zero = BundleConfig {
+            default_max_archive_bytes: 0,
+            ..BundleConfig::default()
+        };
+        assert!(bad_prog_zero.validate().is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

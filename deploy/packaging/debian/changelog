@@ -1,3 +1,27 @@
+hwbox (0.9.0-1) unstable; urgency=medium
+
+  * Release v0.9.0:
+    - Add interactive TTY wizard (`hwbox` / `hwbox menu`) with
+      `HWBOX_NON_INTERACTIVE` / `HWBOX_FORCE_INTERACTIVE` controls, bounded
+      stdin reading, and safe EOF zero-write abort.
+    - Add interactive `y/n` redaction prompt on `grab` with strict non-TTY,
+      `-y`/`--yes`, `--json`, `--quiet`, explicit `--redact`/`--raw`, and
+      `api grab` bypass guarantees.
+    - Upgrade `grab` zero-arg defaults (4A: `--history` enabled by default and
+      `16M` archive cap via `[bundle].default_max_archive_bytes`) and add
+      `--fast`, `--full`, `--raw`, `--no-history`, `-y`/`--yes`, plus short
+      aliases `pack` and `log`.
+    - Add pure-Rust deterministic `.zip` dual-format output (`--format
+      tar.gz|tgz|zip`, path extension inference, `[bundle].default_format`,
+      zero new external crates, UTF-8 bit 11, Unix `0o100644` entry attrs,
+      outer `0600` on unredacted archives, and full byte-budget parity).
+    - Split CLI help into compact `--help` (`<= 30` lines) and full
+      `--help-all` / `help --all`, add optional `archive_format` to
+      `grab-manifest-v1` and `hwbox-api-v1`, extend `tests/distro_smoke.sh`,
+      and fix the `grab.rs` `statvfs.json` test flake.
+
+ -- hwbox Maintainers <maintainers@example.invalid>  Tue, 22 Dec 2026 15:07:30 +0900
+
 hwbox (0.8.0-1) unstable; urgency=medium
 
   * Release v0.8.0:

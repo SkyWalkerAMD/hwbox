@@ -1,5 +1,5 @@
-//! Deterministic archive byte-budget enforcement, bounded head+tail file reader,
-//! and priority-tiered truncation engine for support bundles.
+//! Deterministic format-agnostic archive byte-budget enforcement (`.tar.gz` and `.zip`),
+//! bounded head+tail file reader, and priority-tiered truncation engine for support bundles.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -1083,13 +1083,17 @@ fn compact_tier0_step(
     changed
 }
 
-/// Enforce a hard compressed `.tar.gz` byte budget (`max_archive_bytes`) via deterministic
-/// pre-pack uncompressed capping and priority-tiered iterative reduction.
+/// Enforce a hard compressed byte budget (`max_archive_bytes`) for any deterministic archive
+/// format (`.tar.gz` or `.zip`) via pre-pack uncompressed capping and priority-tiered iterative
+/// reduction.
 ///
 /// Guarantees:
 /// - Terminates in strictly bounded pack iterations (`<= 64`).
 /// - Returns `Ok` ONLY when `archive_bytes.len() as u64 <= max_archive_bytes` and
-///   `report.final_archive_bytes == archive_bytes.len() as u64`.
+///   `report.final_archive_bytes == archive_bytes.len() as u64`. (Note: the copy of
+///   `truncation_report.final_archive_bytes` embedded inside `manifest.json` is a bounded
+///   fixed-point estimate that may differ by a few bytes on DEFLATE/Huffman 2-cycles; the
+///   outer `size_bytes` / file stat is authoritative.)
 /// - Never drops Tier 0 protected files (`manifest.json`, `context.json`, `live/live_report.json`,
 ///   `GRAB_SUMMARY.txt`, `REDACTION_NOTICE.txt`); returns [`BudgetError::FloorExceeded`] when
 ///   even the minimal compacted core exceeds `max_archive_bytes`.
@@ -1135,10 +1139,11 @@ where
 
         let current_len = archive_bytes.len() as u64;
         if current_len <= max_archive_bytes {
-            // Try fixed-point refinement right inside the budget loop so that a 1-3 byte gzip
-            // Huffman shift when updating `final_archive_bytes` triggers one extra trim step
-            // whenever more reducible data exists, while keeping `archive_bytes` (with non-zero
-            // `max_archive_bytes`) as a guaranteed fallback at the hard Tier 0 floor.
+            // Try fixed-point refinement right inside the budget loop so that a 1-3 byte
+            // compression/framing shift (gzip Huffman or DEFLATE/ZIP) when updating
+            // `final_archive_bytes` triggers one extra trim step whenever more reducible data
+            // exists, while keeping `archive_bytes` (with non-zero `max_archive_bytes`) as a
+            // guaranteed fallback at the hard Tier 0 floor.
             let mut best = archive_bytes;
             let mut refined_exact = false;
             let mut refinement_overshoot: Option<u64> = None;

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod archive_budget;
+mod archive_writer;
 mod blackbox;
 mod commands;
 mod config;
