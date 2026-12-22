@@ -44,16 +44,20 @@ enable_sensors = true
 [telemetry]
 backfill_from_native_linux = true
 
-# Unified one-command support capture (`hwbox grab`) defaults (v0.6.0+):
+# Unified one-command support capture (`hwbox grab`) defaults (v0.6.0+ / v0.9.0+):
 # - default_last: newest N stored incidents to embed (0..=10; 0 skips historical incidents)
 # - default_full_ring: embed full <state_dir>/blackbox.ring (<= 16 MiB) + blackbox_boots.txt
-# - default_redact: scrub hostnames/serials by default (override per-run with --raw-id)
-# - default_output_dir: directory for auto-named hwbox-grab-*.tar.gz archives
+# - default_redact: scrub hostnames/serials by default (override per-run with --raw / --raw-id)
+# - default_output_dir: directory for auto-named hwbox-grab-*.tar.gz / .zip archives
+# - default_format: default archive format ("tar.gz", "tgz", or "zip"; normalized to "tar.gz" or "zip")
+# - default_max_archive_bytes: default compressed byte cap (positive integer bytes or size string such as "16M", "512K", "1G")
 [bundle]
 default_last = 3
 default_full_ring = true
 default_redact = true
 default_output_dir = "/tmp"
+default_format = "tar.gz"
+default_max_archive_bytes = "16M"
 
 # Remote authenticated 364-byte UDP blackbox mirroring (`hwbox-udp-v1`, v0.2.0+).
 # Survives instantaneous PSU/VRM OCP trips before local storage flushes.

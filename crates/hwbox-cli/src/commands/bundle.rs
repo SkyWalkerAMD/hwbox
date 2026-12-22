@@ -655,7 +655,7 @@ pub(crate) struct AppendIncidentOutcome {
 
 pub(crate) fn is_nested_tarball_artifact(rel_slash: &str) -> bool {
     let lower = rel_slash.to_ascii_lowercase();
-    lower.ends_with(".tar.gz") || lower.ends_with(".tgz")
+    lower.ends_with(".tar.gz") || lower.ends_with(".tgz") || lower.ends_with(".zip")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2402,6 +2402,7 @@ fn is_protected_schema_key(key_lower: &str) -> bool {
             | "neutral_root"
             | "action"
             | "metric"
+            | "archive_format"
     )
 }
 

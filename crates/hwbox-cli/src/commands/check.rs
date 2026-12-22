@@ -116,7 +116,22 @@ fn parse_non_empty_path(flag: &str, raw: &str) -> Result<PathBuf, String> {
     Ok(PathBuf::from(raw))
 }
 
+const CHECK_USAGE: &str = "Usage: hwbox check [-n|--frames <0..20>] [--test-providers] [-v|--verbose]\n\
+                           \x20                  [--strict] [--json] [--history|--include-pre-install]\n\
+                           \x20                  [--since-boots <1..50>] [--since-days <1..365>]\n\
+                           \x20                  [--collector-timeout <sec|Ns|Nms>] [--total-timeout <sec|Ns|Nms>]\n\
+                           \x20                  [--config PATH] [--state-dir DIR]\n";
+
+#[cfg(test)]
 fn parse_check_args(args: &[String]) -> Result<Option<ParsedCheckArgs>, String> {
+    let mut stdout = io::stdout().lock();
+    parse_check_args_with_stdout(args, &mut stdout)
+}
+
+fn parse_check_args_with_stdout<W: Write>(
+    args: &[String],
+    stdout: &mut W,
+) -> Result<Option<ParsedCheckArgs>, String> {
     let mut opts = CheckOptions::default();
     let mut config_path: Option<PathBuf> = None;
     let mut state_dir: Option<PathBuf> = None;
@@ -127,15 +142,7 @@ fn parse_check_args(args: &[String]) -> Result<Option<ParsedCheckArgs>, String> 
     while i < args.len() {
         let arg = args[i].as_str();
         if arg == "-h" || arg == "--help" {
-            let mut stdout = io::stdout().lock();
-            if let Err(e) = writeln!(
-                stdout,
-                "Usage: hwbox check [-n|--frames <0..20>] [--test-providers] [-v|--verbose]\n\
-                 \x20                  [--strict] [--json] [--history|--include-pre-install]\n\
-                 \x20                  [--since-boots <1..50>] [--since-days <1..365>]\n\
-                 \x20                  [--collector-timeout <sec|Ns|Nms>] [--total-timeout <sec|Ns|Nms>]\n\
-                 \x20                  [--config PATH] [--state-dir DIR]"
-            ) {
+            if let Err(e) = write!(stdout, "{CHECK_USAGE}") {
                 if e.kind() != ErrorKind::BrokenPipe {
                     return Err(format!("failed to write help output: {e}"));
                 }
@@ -289,11 +296,18 @@ fn parse_check_args(args: &[String]) -> Result<Option<ParsedCheckArgs>, String> 
 }
 
 pub fn run(args: &[String]) -> i32 {
-    let parsed = match parse_check_args(args) {
+    let mut stdout = io::stdout().lock();
+    let mut stderr = io::stderr().lock();
+    run_with_io(args, &mut stdout, &mut stderr)
+}
+
+/// Public writer-injected entry point matching `wizard.rs` and `grab::run_with_io`.
+pub fn run_with_io<W1: Write, W2: Write>(args: &[String], stdout: &mut W1, stderr: &mut W2) -> i32 {
+    let parsed = match parse_check_args_with_stdout(args, stdout) {
         Ok(Some(p)) => p,
         Ok(None) => return 0,
         Err(msg) => {
-            eprintln!("error: {msg}");
+            let _ = writeln!(stderr, "error: {msg}");
             return 1;
         }
     };
@@ -301,7 +315,7 @@ pub fn run(args: &[String]) -> i32 {
     let mut cfg = match HwboxConfig::load(parsed.config_path.as_deref()) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("error: failed to load config: {e}");
+            let _ = writeln!(stderr, "error: failed to load config: {e}");
             return 1;
         }
     };
@@ -315,25 +329,23 @@ pub fn run(args: &[String]) -> i32 {
     if parsed.opts.json {
         match serde_json::to_string(&exec.report) {
             Ok(line) => {
-                let mut stdout = io::stdout().lock();
                 if let Err(e) = writeln!(stdout, "{line}") {
                     if e.kind() != ErrorKind::BrokenPipe {
-                        eprintln!("error: failed to write check JSON: {e}");
+                        let _ = writeln!(stderr, "error: failed to write check JSON: {e}");
                         return 1;
                     }
                 }
             }
             Err(e) => {
-                eprintln!("error: failed to serialize check report: {e}");
+                let _ = writeln!(stderr, "error: failed to serialize check report: {e}");
                 return 1;
             }
         }
     } else {
         let rendered = render_check_human(&exec, &parsed.opts);
-        let mut stdout = io::stdout().lock();
         if let Err(e) = write!(stdout, "{rendered}") {
             if e.kind() != ErrorKind::BrokenPipe {
-                eprintln!("error: failed to write check dashboard: {e}");
+                let _ = writeln!(stderr, "error: failed to write check dashboard: {e}");
                 return 1;
             }
         }

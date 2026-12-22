@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, BufRead, ErrorKind, Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -18,6 +18,7 @@ use hwbox_os::fs_atomic::write_file_atomic_mode;
 use hwbox_os::pstore_kdump::read_wtmp_bytes;
 use hwbox_os::sysfs::RealSysfs;
 use hwbox_os::{Clock, SysfsAccess, SystemClock};
+use hwbox_proto::collector_filter::CollectorFilter;
 use hwbox_proto::context::{redact_batch_context, BatchContextV1};
 use hwbox_proto::diagnostics::{
     CollectorHealth, DiagnosticsOptions, MAX_COLLECTOR_TIMEOUT_MS, MAX_TOTAL_TIMEOUT_MS,
@@ -25,7 +26,7 @@ use hwbox_proto::diagnostics::{
 };
 use hwbox_proto::hash::sha256_hex;
 use hwbox_proto::neutral::{
-    is_safe_archive_member_path, neutral_config_header, neutral_default_filename,
+    is_safe_archive_member_path, neutral_config_header, neutral_default_filename_ext,
     neutral_redaction_notice_header, neutral_summary_title, scrub_brand_tokens_for_neutral_mode,
     scrub_json_for_neutral_mode, validate_neutral_root,
 };
@@ -37,21 +38,23 @@ use hwbox_proto::PRODUCT_VERSION;
 use serde_json::Value;
 
 use crate::archive_budget::{enforce_archive_budget, BudgetError};
+use crate::archive_writer::{build_deterministic_archive, ArchiveFormat};
 use crate::commands::analyze::{
     format_duration_human, format_kernel_cmdline_flags, format_software_fault_line,
     format_userspace_crashes_line,
 };
 use crate::commands::bundle::{
     append_common_support_entries, append_full_ring_entries, append_incident_entries,
-    build_deterministic_tar_gz, capture_live_bundle_data_filtered, collect_doctor_warnings,
-    extra_hostnames_for_redaction, format_blackbox_tail_block, harvest_incident_binary_serials,
-    incident_sdc_label, load_full_ring_if_requested, load_incident_bundle_input,
-    redact_json_recursive, redact_text_lines, reject_symlink_dir_and_ancestors,
-    reject_symlink_output_and_parent, render_live_summary, sanitize_single_line,
-    LiveCaptureBundleData, LoadedIncidentBundleInput, RedactionContext, MAX_LAST_N,
+    capture_live_bundle_data_filtered, collect_doctor_warnings, extra_hostnames_for_redaction,
+    format_blackbox_tail_block, harvest_incident_binary_serials, incident_sdc_label,
+    load_full_ring_if_requested, load_incident_bundle_input, redact_json_recursive,
+    redact_text_lines, reject_symlink_dir_and_ancestors, reject_symlink_output_and_parent,
+    render_live_summary, sanitize_single_line, LiveCaptureBundleData, LoadedIncidentBundleInput,
+    RedactionContext, MAX_LAST_N,
 };
 use crate::commands::collect::{read_boot_id, run_collect_with_diagnostics, CollectOutcome};
 use crate::commands::doctor::DoctorCheck;
+use crate::commands::wizard;
 use crate::config::HwboxConfig;
 use crate::context_ingest::{
     load_context_from_arg, render_context_json_bytes, render_context_summary_lines,
@@ -77,13 +80,27 @@ pub struct GrabOptions {
     pub no_full_ring: bool,
     /// Strict read-only mode: never triggers `collect` or mutates `state_dir`.
     pub no_collect: bool,
-    /// Explicit `--redact` (`Some(true)`) or `--raw-id` (`Some(false)`); when `None`,
-    /// falls back to `cfg.bundle.default_redact`.
+    /// Explicit `--redact` (`Some(true)`) or `--raw-id` / `--raw` (`Some(false)`); when `None`,
+    /// prompts interactively on TTY (unless `--yes`/`--json`/`--quiet`), else falls back to
+    /// `cfg.bundle.default_redact`.
     pub redact: Option<bool>,
+    /// Skip interactive redact prompt (`-y`, `--yes`).
+    pub yes: bool,
+    /// Explicit archive format (`--format <tar.gz|tgz|zip>`). When `None`, inferred from
+    /// `-o` extension, else `cfg.bundle.default_format`.
+    pub format: Option<ArchiveFormat>,
+    /// Fast triage capture (`--fast`): selects the built-in `fast` collector group.
+    pub fast: bool,
+    /// Explicit full 18-collector capture (`--full`) with `history_included = true` and
+    /// `full_ring = true` (unless overridden by `--no-full-ring` / `--no-history`).
+    pub full: bool,
+    /// Explicit opt-out of 4A default history (`--no-history`).
+    pub no_history: bool,
     pub quiet: bool,
     pub json: bool,
     pub diagnostics: DiagnosticsOptions,
     /// Optional compressed archive byte ceiling (`--max-archive-bytes`).
+    /// When `None`, falls back to `cfg.bundle.default_max_archive_bytes` (default 16 MiB).
     pub max_archive_bytes: Option<u64>,
     /// Optional validated single-segment neutral root directory (`--neutral-root <name>`).
     pub neutral_root: Option<String>,
@@ -110,8 +127,10 @@ struct ParsedGrabArgs {
 }
 
 const GRAB_USAGE: &str =
-    "Usage: hwbox grab [-o <out.tar.gz>] [--last <0..10>] [--no-full-ring] [--no-collect]\n\
-                          \x20                 [--redact | --raw-id] [--history | --include-pre-install]\n\
+    "Usage: hwbox grab (aliases: pack, log) [-o|--out <out.tar.gz|out.zip>] [--format <tar.gz|tgz|zip>]\n\
+                          \x20                 [--fast | --full] [--last <0..10>] [--no-full-ring] [--no-collect]\n\
+                          \x20                 [--redact | --raw-id | --raw] [-y | --yes]\n\
+                          \x20                 [--history | --include-pre-install | --no-history]\n\
                           \x20                 [--since-boots <1..50>] [--since-days <1..365>]\n\
                           \x20                 [--since-utc <RFC3339>] [--until-utc <RFC3339>]\n\
                           \x20                 [--collectors <LIST>] [--max-archive-bytes <SIZE>]\n\
@@ -140,6 +159,15 @@ fn parse_grab_args(args: &[String]) -> Result<Option<ParsedGrabArgs>, String> {
     let mut no_collect = false;
     let mut redact_flag = false;
     let mut raw_id_flag = false;
+    let mut raw_id_explicit = false;
+    let mut raw_alias_used = false;
+    let mut yes = false;
+    let mut format: Option<ArchiveFormat> = None;
+    let mut fast = false;
+    let mut full = false;
+    let mut history_flag = false;
+    let mut no_history = false;
+    let mut explicit_collectors = false;
     let mut quiet = false;
     let mut json = false;
     let mut config_path: Option<PathBuf> = None;
@@ -164,12 +192,33 @@ fn parse_grab_args(args: &[String]) -> Result<Option<ParsedGrabArgs>, String> {
             redact_flag = true;
         } else if arg == "--raw-id" {
             raw_id_flag = true;
+            raw_id_explicit = true;
+        } else if arg == "--raw" {
+            raw_id_flag = true;
+            raw_alias_used = true;
+        } else if arg == "-y" || arg == "--yes" {
+            yes = true;
+        } else if arg == "--fast" {
+            fast = true;
+        } else if arg == "--full" {
+            full = true;
+        } else if let Some(val) = arg.strip_prefix("--format=") {
+            format = Some(ArchiveFormat::parse(val)?);
+        } else if arg == "--format" {
+            i += 1;
+            let val = args.get(i).ok_or_else(|| {
+                "invalid --format: invalid_archive_format: --format requires <tar.gz|tgz|zip>"
+                    .to_string()
+            })?;
+            format = Some(ArchiveFormat::parse(val)?);
         } else if arg == "-q" || arg == "--quiet" {
             quiet = true;
         } else if arg == "--json" {
             json = true;
         } else if arg == "--history" || arg == "--include-pre-install" {
-            diagnostics.history_included = true;
+            history_flag = true;
+        } else if arg == "--no-history" {
+            no_history = true;
         } else if let Some(val) = arg.strip_prefix("--since-boots=") {
             diagnostics.since_boots = parse_since_boots(val)?;
         } else if arg == "--since-boots" {
@@ -204,12 +253,14 @@ fn parse_grab_args(args: &[String]) -> Result<Option<ParsedGrabArgs>, String> {
             diagnostics.until_utc_s = Some(parse_until_utc(val)?);
         } else if let Some(val) = arg.strip_prefix("--collectors=") {
             diagnostics.collector_filter = Some(parse_collectors_arg(val)?);
+            explicit_collectors = true;
         } else if arg == "--collectors" {
             i += 1;
             let val = args
                 .get(i)
                 .ok_or_else(|| "--collectors requires a comma-separated list".to_string())?;
             diagnostics.collector_filter = Some(parse_collectors_arg(val)?);
+            explicit_collectors = true;
         } else if let Some(val) = arg.strip_prefix("--max-archive-bytes=") {
             max_archive_bytes = Some(parse_max_archive_bytes(val)?);
         } else if arg == "--max-archive-bytes" {
@@ -283,7 +334,12 @@ fn parse_grab_args(args: &[String]) -> Result<Option<ParsedGrabArgs>, String> {
                 return Err("--output requires a non-empty <PATH>".to_string());
             }
             out_path = Some(PathBuf::from(val));
-        } else if arg == "-o" || arg == "--output" {
+        } else if let Some(val) = arg.strip_prefix("--out=") {
+            if val.trim().is_empty() {
+                return Err("--out requires a non-empty <PATH>".to_string());
+            }
+            out_path = Some(PathBuf::from(val));
+        } else if arg == "-o" || arg == "--out" || arg == "--output" {
             i += 1;
             let val = args
                 .get(i)
@@ -337,7 +393,29 @@ fn parse_grab_args(args: &[String]) -> Result<Option<ParsedGrabArgs>, String> {
     }
 
     if redact_flag && raw_id_flag {
+        if raw_alias_used && !raw_id_explicit {
+            return Err("--redact and --raw are mutually exclusive".to_string());
+        }
         return Err("--redact and --raw-id are mutually exclusive".to_string());
+    }
+    if fast && full {
+        return Err("--fast and --full are mutually exclusive".to_string());
+    }
+    if fast && explicit_collectors {
+        return Err("--fast and --collectors are mutually exclusive".to_string());
+    }
+    if full && explicit_collectors {
+        return Err("--full and --collectors are mutually exclusive".to_string());
+    }
+    if history_flag && no_history {
+        return Err("--history and --no-history are mutually exclusive".to_string());
+    }
+
+    // 4A default: history is enabled unless `--no-history` is explicitly supplied.
+    diagnostics.history_included = !no_history;
+    if fast {
+        // Reuses `BUILTIN_COLLECTOR_GROUPS` entry `("fast", FAST_GROUP_COLLECTORS)`.
+        diagnostics.collector_filter = Some(CollectorFilter::parse("fast")?);
     }
 
     validate_time_window_bounds(diagnostics.since_utc_s, diagnostics.until_utc_s)?;
@@ -360,6 +438,11 @@ fn parse_grab_args(args: &[String]) -> Result<Option<ParsedGrabArgs>, String> {
             no_full_ring,
             no_collect,
             redact,
+            yes,
+            format,
+            fast,
+            full,
+            no_history,
             quiet,
             json,
             diagnostics,
@@ -378,7 +461,36 @@ pub fn run(args: &[String]) -> i32 {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
-    run_with_io(args, &sysfs, clock, &mut stdout, &mut stderr)
+    let mut stdin = io::stdin().lock();
+    run_with_deps(
+        args,
+        &sysfs,
+        clock,
+        &mut stdout,
+        &mut stderr,
+        Some(&mut stdin),
+        None,
+    )
+}
+
+/// Public writer-injected entry point for `wizard.rs` and tests; never reads stdin unexpectedly.
+pub fn run_with_io<W1: Write, W2: Write>(args: &[String], stdout: &mut W1, stderr: &mut W2) -> i32 {
+    let sysfs = RealSysfs::from_env();
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    run_with_deps(args, &sysfs, clock, stdout, stderr, None, None)
+}
+
+/// Writer- and reader-injected entry point allowing deterministic prompt testing.
+#[allow(dead_code)]
+pub fn run_with_io_and_input<R: BufRead, W1: Write, W2: Write>(
+    args: &[String],
+    reader: &mut R,
+    stdout: &mut W1,
+    stderr: &mut W2,
+) -> i32 {
+    let sysfs = RealSysfs::from_env();
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    run_with_deps(args, &sysfs, clock, stdout, stderr, Some(reader), None)
 }
 
 fn write_stdout_ignoring_epipe(stdout: &mut dyn Write, text: &str) -> i32 {
@@ -390,14 +502,16 @@ fn write_stdout_ignoring_epipe(stdout: &mut dyn Write, text: &str) -> i32 {
     0
 }
 
-fn run_with_io(
+fn run_with_deps(
     args: &[String],
     sysfs: &RealSysfs,
     clock: Arc<dyn Clock>,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
+    prompt_reader: Option<&mut dyn BufRead>,
+    interactive_override: Option<bool>,
 ) -> i32 {
-    let parsed = match parse_grab_args(args) {
+    let mut parsed = match parse_grab_args(args) {
         Ok(Some(p)) => p,
         Ok(None) => return write_stdout_ignoring_epipe(stdout, GRAB_USAGE),
         Err(msg) => {
@@ -417,8 +531,53 @@ fn run_with_io(
         cfg.state_dir = dir;
     }
 
+    if let Some(reader) = prompt_reader {
+        let should_prompt = parsed.opts.redact.is_none()
+            && !parsed.opts.yes
+            && !parsed.opts.json
+            && !parsed.opts.quiet
+            && interactive_override.unwrap_or_else(wizard::is_interactive);
+        if should_prompt {
+            match wizard::prompt_redact_choice(reader, stderr, cfg.bundle.default_redact) {
+                Ok(Some(choice)) => {
+                    parsed.opts.redact = Some(choice);
+                }
+                Ok(None) => {
+                    let _ = writeln!(stderr, "aborted: no archive written");
+                    return 0;
+                }
+                Err(msg) => {
+                    if msg.to_ascii_lowercase().contains("interrupted") {
+                        let _ = writeln!(stderr, "aborted: interrupted (no archive written)");
+                        return 130;
+                    }
+                    let _ = writeln!(stderr, "error: {msg}");
+                    return 1;
+                }
+            }
+        }
+    }
+
+    let cfg_default_format =
+        ArchiveFormat::parse(&cfg.bundle.default_format).unwrap_or(ArchiveFormat::TarGz);
+    let (resolved_format, format_conflict) = ArchiveFormat::resolve(
+        parsed.opts.format,
+        parsed.opts.out_path.as_deref(),
+        cfg_default_format,
+    );
+
     match execute_grab_with(&cfg, sysfs, clock, &parsed.opts) {
         Ok(outcome) => {
+            if format_conflict && !parsed.opts.json && !parsed.opts.quiet {
+                if let Some(ref out_p) = parsed.opts.out_path {
+                    let _ = writeln!(
+                        stderr,
+                        "warning: --format {} overrides output extension on {}",
+                        resolved_format.as_str(),
+                        out_p.display()
+                    );
+                }
+            }
             if parsed.opts.json {
                 let line = match format_grab_result_json(&outcome.result) {
                     Ok(s) => s,
@@ -478,12 +637,12 @@ fn sanitize_grab_hostname(raw: &str) -> String {
     }
 }
 
-fn default_grab_filename(hostname: &str, ts_compact: &str, redact: bool) -> String {
+fn default_grab_filename(hostname: &str, ts_compact: &str, redact: bool, ext: &str) -> String {
     if redact {
-        format!("hwbox-grab-{ts_compact}.tar.gz")
+        format!("hwbox-grab-{ts_compact}.{ext}")
     } else {
         let safe_host = sanitize_grab_hostname(hostname);
-        format!("hwbox-grab-{safe_host}-{ts_compact}.tar.gz")
+        format!("hwbox-grab-{safe_host}-{ts_compact}.{ext}")
     }
 }
 
@@ -838,12 +997,15 @@ fn render_grab_summary(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_terminal_card(
     live: &LiveCaptureBundleData,
     manifest: &GrabManifestV1,
     result: &GrabResultV1,
     doc_warnings: &[&DoctorCheck],
+    archive_format: ArchiveFormat,
     redact: bool,
+    is_neutral: bool,
     redact_ctx: &RedactionContext,
 ) -> String {
     let mut body = String::new();
@@ -858,7 +1020,11 @@ fn render_terminal_card(
         .map(|u| format_duration_human(u as i64))
         .unwrap_or_else(|| "unknown".to_string());
 
-    body.push_str(&format!("=== HWBOX GRAB (v{PRODUCT_VERSION}) ===\n"));
+    if is_neutral {
+        body.push_str(&format!("=== DIAGNOSTIC BUNDLE (v{PRODUCT_VERSION}) ===\n"));
+    } else {
+        body.push_str(&format!("=== HWBOX GRAB (v{PRODUCT_VERSION}) ===\n"));
+    }
     body.push_str(&format!(
         "Host:             {display_host} (kernel={}, uptime={uptime_str})\n",
         live.snapshot.host.kernel
@@ -956,14 +1122,20 @@ fn render_terminal_card(
     } else {
         body.push_str("  Live Tail:      unavailable (no current-boot frames)\n");
     }
+    let sw_cnt = live.snapshot.software_faults.len();
+    let mca_cnt = live.snapshot.mca_faults.len();
+    let crash_cnt = live
+        .snapshot
+        .userspace_crashes
+        .as_ref()
+        .map_or(0, |u| u.total_crashes);
+    let fault_state = if sw_cnt == 0 && mca_cnt == 0 && crash_cnt == 0 {
+        "clean (no new hardware errors)"
+    } else {
+        "errors detected"
+    };
     body.push_str(&format!(
-        "  Live Faults:    software={} mca={} userspace_crashes={}\n",
-        live.snapshot.software_faults.len(),
-        live.snapshot.mca_faults.len(),
-        live.snapshot
-            .userspace_crashes
-            .as_ref()
-            .map_or(0, |u| u.total_crashes)
+        "  Live Faults:    {fault_state} (software={sw_cnt} mca={mca_cnt} userspace_crashes={crash_cnt})\n"
     ));
 
     let notes_str = if manifest.warnings.is_empty() {
@@ -995,15 +1167,42 @@ fn render_terminal_card(
     } else {
         body
     };
+    if is_neutral {
+        out = scrub_brand_tokens_for_neutral_mode(&out);
+    }
 
     // Append Archive block after redaction so caller-specified output paths stay verbatim.
     out.push_str("Archive:\n");
-    out.push_str(&format!("  Path:           {}\n", result.output_path));
-    out.push_str(&format!("  Size:           {} bytes\n", result.size_bytes));
+    if result.output_path.starts_with("/tmp/") {
+        out.push_str(&format!(
+            "  Path:           {} (in /tmp; copy out before reboot)\n",
+            result.output_path
+        ));
+    } else {
+        out.push_str(&format!("  Path:           {}\n", result.output_path));
+    }
+    let trunc_status = match result.truncation_report.as_ref() {
+        Some(tr) if tr.truncated => {
+            format!(
+                "truncated (dropped={}, trimmed={})",
+                tr.dropped_count, tr.truncated_count
+            )
+        }
+        _ => "complete".to_string(),
+    };
+    out.push_str(&format!(
+        "  Size:           {} bytes | Format: {} | Status: {trunc_status}\n",
+        result.size_bytes,
+        archive_format.as_str()
+    ));
     out.push_str(&format!("  SHA-256:        {}\n", result.sha256));
     out.push_str(&format!(
-        "  Inspect:        tar -tzf '{}' && tar -xOzf '{}' '{}/GRAB_SUMMARY.txt'\n",
-        result.output_path, result.output_path, result.archive_root
+        "  Inspect:        {}\n",
+        archive_format.inspect_cmd(
+            &result.output_path,
+            &result.archive_root,
+            "GRAB_SUMMARY.txt"
+        )
     ));
 
     out
@@ -1019,7 +1218,36 @@ pub fn execute_grab_with(
 ) -> Result<GrabOutcome, String> {
     let grab_started = Instant::now();
     cfg.bundle.validate()?;
-    validate_time_window_bounds(opts.diagnostics.since_utc_s, opts.diagnostics.until_utc_s)?;
+    if opts.fast && opts.full {
+        return Err("--fast and --full are mutually exclusive".to_string());
+    }
+    let mut effective_diagnostics = opts.diagnostics.clone();
+    if opts.fast {
+        let fast_filter = CollectorFilter::parse("fast")?;
+        match effective_diagnostics.collector_filter {
+            Some(ref existing) if existing != &fast_filter => {
+                return Err("--fast and --collectors are mutually exclusive".to_string());
+            }
+            None => {
+                effective_diagnostics.collector_filter = Some(fast_filter);
+            }
+            Some(_) => {}
+        }
+    }
+    if opts.full && effective_diagnostics.collector_filter.is_some() {
+        return Err("--full and --collectors are mutually exclusive".to_string());
+    }
+    // 4A default: history is enabled unless `--no-history` is explicitly set.
+    effective_diagnostics.history_included = !opts.no_history;
+    validate_time_window_bounds(
+        effective_diagnostics.since_utc_s,
+        effective_diagnostics.until_utc_s,
+    )?;
+
+    let cfg_default_format =
+        ArchiveFormat::parse(&cfg.bundle.default_format).unwrap_or(ArchiveFormat::TarGz);
+    let (archive_format, _format_conflict) =
+        ArchiveFormat::resolve(opts.format, opts.out_path.as_deref(), cfg_default_format);
 
     let validated_neutral_root = match opts.neutral_root {
         Some(ref raw) => Some(validate_neutral_root(raw)?),
@@ -1034,7 +1262,7 @@ pub fn execute_grab_with(
         ));
     }
     let redact = opts.redact.unwrap_or(cfg.bundle.default_redact);
-    let full_ring_requested = !opts.no_full_ring && cfg.bundle.default_full_ring;
+    let full_ring_requested = !opts.no_full_ring && (opts.full || cfg.bundle.default_full_ring);
 
     // Early guard for explicit -o OR resolved default_output_dir before any state mutation.
     if let Some(ref explicit_out) = opts.out_path {
@@ -1061,7 +1289,7 @@ pub fn execute_grab_with(
                 clock.clone(),
                 false,
                 false,
-                &opts.diagnostics,
+                &effective_diagnostics,
             ) {
                 Ok(
                     CollectOutcome::Saved { .. } | CollectOutcome::SkippedAlreadyCollected { .. },
@@ -1086,14 +1314,14 @@ pub fn execute_grab_with(
         .clone()
         .unwrap_or_else(|| format!("hwbox-grab-{ts_compact}"));
 
-    // Strictly read-only live capture (zero subprocesses when --history is off, zero psk_file open/read).
+    // Strictly read-only live capture (zero psk_file open/read).
     let mut live = capture_live_bundle_data_filtered(
         cfg,
         sysfs,
         clock.as_ref(),
         now_s,
         full_ring.as_ref(),
-        opts.diagnostics.collector_filter.as_ref(),
+        effective_diagnostics.collector_filter.as_ref(),
     );
     let sysfs_root = sysfs.is_custom_root().then(|| sysfs.root());
     let mut diag = run_diagnostics_with_clock(
@@ -1101,19 +1329,19 @@ pub fn execute_grab_with(
         sysfs_root,
         Some(&cfg.state_dir),
         clock.as_ref(),
-        &opts.diagnostics,
+        &effective_diagnostics,
     );
     let outcome_collectors = diag.collectors.clone();
     let requested_collectors = diag.requested_collectors.clone();
     let skipped_collectors = diag.skipped_collectors.clone();
     // Normalize per-collector wall-clock duration_ms inside deterministic archives so identical
-    // clock/fixture inputs always yield byte-for-byte identical `.tar.gz` SHA-256 digests.
+    // clock/fixture inputs always yield byte-for-byte identical archive SHA-256 digests.
     for health in diag.collectors.values_mut() {
         health.duration_ms = 0;
     }
     live.snapshot.host_resources = Some(diag.host_resources);
     live.snapshot.collectors = diag.collectors;
-    if opts.diagnostics.history_included {
+    if effective_diagnostics.history_included {
         live.snapshot.boot_history = diag.boot_history;
         live.snapshot.fault_timeline = diag.fault_timeline;
     }
@@ -1298,7 +1526,7 @@ pub fn execute_grab_with(
     let mut final_context = opts
         .context
         .clone()
-        .or_else(|| opts.diagnostics.context.clone());
+        .or_else(|| effective_diagnostics.context.clone());
     if let Some(ref mut ctx) = final_context {
         if redact {
             redact_batch_context(ctx, |s| redact_ctx.scrub_text(s));
@@ -1462,6 +1690,7 @@ pub fn execute_grab_with(
         incidents: index_entries,
         warnings: warnings.clone(),
         neutral_root: validated_neutral_root.clone(),
+        archive_format: Some(archive_format.as_str().to_string()),
         truncation_report: None,
         requested_collectors: requested_collectors.clone(),
         skipped_collectors: skipped_collectors.clone(),
@@ -1554,15 +1783,33 @@ pub fn execute_grab_with(
         is_safe_archive_member_path(&archive_root, rel)?;
     }
 
-    // Build deterministic single-layer `.tar.gz` (with optional `--max-archive-bytes` budget).
-    let (archive_bytes, manifest, truncation_report) = if let Some(max_bytes) =
-        opts.max_archive_bytes
-    {
+    // Build deterministic single-layer archive (`.tar.gz` or `.zip`) enforcing either explicit
+    // `--max-archive-bytes` or `cfg.bundle.default_max_archive_bytes` (default 16 MiB).
+    let explicit_max_archive_bytes = opts.max_archive_bytes.is_some();
+    let effective_max_archive_bytes = opts
+        .max_archive_bytes
+        .unwrap_or(cfg.bundle.default_max_archive_bytes);
+    // Keep default runs that already fit under the configured ceiling free of `truncation_report`
+    // so v0.7.0/v0.8.0 compat JSON output omits optional budget metadata when no truncation occurs.
+    let fast_pack = if !explicit_max_archive_bytes {
+        let candidate = build_deterministic_archive(entries.clone(), archive_format)?;
+        if (candidate.len() as u64) <= effective_max_archive_bytes {
+            Some(candidate)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let (archive_bytes, manifest, truncation_report) = if let Some(bytes) = fast_pack {
+        (bytes, initial_manifest, None)
+    } else {
         let mut last_manifest = initial_manifest;
         let enforced = enforce_archive_budget(
                 entries,
                 &archive_root,
-                max_bytes,
+                effective_max_archive_bytes,
                 is_neutral,
                 |staged, report| {
                     let has_full_ring = staged.iter().any(|(p, _)| p == &full_ring_archive_path);
@@ -1601,7 +1848,7 @@ pub fn execute_grab_with(
                     if !has_summary {
                         pack_entries.push((summary_archive_path.clone(), s_bytes));
                     }
-                    build_deterministic_tar_gz(pack_entries)
+                    build_deterministic_archive(pack_entries, archive_format)
                 },
             )
             .map_err(|err| match err {
@@ -1617,11 +1864,13 @@ pub fn execute_grab_with(
             .entries
             .iter()
             .any(|(p, _)| p == &full_ring_archive_path);
-        last_manifest.truncation_report = Some(enforced.report.clone());
-        (enforced.archive_bytes, last_manifest, Some(enforced.report))
-    } else {
-        let bytes = build_deterministic_tar_gz(entries)?;
-        (bytes, initial_manifest, None)
+        let exposed_report = if explicit_max_archive_bytes || enforced.report.truncated {
+            Some(enforced.report)
+        } else {
+            None
+        };
+        last_manifest.truncation_report = exposed_report.clone();
+        (enforced.archive_bytes, last_manifest, exposed_report)
     };
     let digest = sha256_hex(&archive_bytes);
     let size_bytes = archive_bytes.len() as u64;
@@ -1631,9 +1880,14 @@ pub fn execute_grab_with(
     } else {
         let out_dir = resolve_default_output_dir(&cfg.bundle.default_output_dir);
         let default_name = if let Some(ref nr) = validated_neutral_root {
-            neutral_default_filename(nr)
+            neutral_default_filename_ext(nr, archive_format.extension())
         } else {
-            default_grab_filename(&live.snapshot.host.hostname, &ts_compact, redact)
+            default_grab_filename(
+                &live.snapshot.host.hostname,
+                &ts_compact,
+                redact,
+                archive_format.extension(),
+            )
         };
         out_dir.join(default_name)
     };
@@ -1680,6 +1934,7 @@ pub fn execute_grab_with(
         doctor_fail_count,
         warnings: manifest.warnings.clone(),
         neutral_root: validated_neutral_root,
+        archive_format: Some(archive_format.as_str().to_string()),
         duration_ms: None,
         truncation_report,
         requested_collectors,
@@ -1693,7 +1948,9 @@ pub fn execute_grab_with(
         &manifest,
         &result,
         &doc_warnings,
+        archive_format,
         redact,
+        is_neutral,
         &redact_ctx,
     );
 
@@ -1906,6 +2163,7 @@ mod tests {
 
     fn setup_basic_sysroot(sysroot: &Path, boot_id: &str, hostname: &str) {
         fs::create_dir_all(sysroot.join("proc/sys/kernel/random")).expect("mkdir proc");
+        fs::create_dir_all(sysroot.join("hwbox_fixture")).expect("mkdir hwbox_fixture");
         fs::write(
             sysroot.join("proc/sys/kernel/random/boot_id"),
             format!("{boot_id}\n"),
@@ -1918,6 +2176,12 @@ mod tests {
         .expect("hostname");
         fs::write(sysroot.join("proc/sys/kernel/osrelease"), "6.8.0-sim\n").expect("osrelease");
         fs::write(sysroot.join("proc/uptime"), "7200.50 14400.00\n").expect("uptime");
+        // Deterministic statvfs fixture eliminates host /tmp free-space jitter in repeat checks.
+        fs::write(
+            sysroot.join("hwbox_fixture/statvfs.json"),
+            r#"{"root":{"path":"/","total_mib":256000,"avail_mib":128000}}"#,
+        )
+        .expect("statvfs fixture");
     }
 
     fn read_tar_entries(path: &Path) -> Vec<(String, Vec<u8>)> {
@@ -1965,6 +2229,12 @@ mod tests {
         assert_eq!(parsed.opts.redact, Some(false));
         assert!(parsed.opts.quiet);
         assert!(parsed.opts.json);
+        assert!(parsed.opts.diagnostics.history_included);
+        assert!(!parsed.opts.no_history);
+        assert!(!parsed.opts.yes);
+        assert!(!parsed.opts.fast);
+        assert!(!parsed.opts.full);
+        assert_eq!(parsed.opts.format, None);
         assert_eq!(parsed.state_dir, Some(PathBuf::from("/tmp/s")));
         assert_eq!(parsed.config_path, Some(PathBuf::from("/tmp/c.toml")));
 
@@ -2013,6 +2283,7 @@ mod tests {
                 default_full_ring: true,
                 default_redact: true,
                 default_output_dir: out_dir.to_string_lossy().to_string(),
+                ..BundleConfig::default()
             },
             enable_turbostat: false,
             enable_sensors: false,
@@ -2479,6 +2750,7 @@ mod tests {
                 default_full_ring: false,
                 default_redact: false,
                 default_output_dir: custom_out.to_string_lossy().to_string(),
+                ..BundleConfig::default()
             },
             enable_turbostat: false,
             enable_sensors: false,
@@ -2716,7 +2988,7 @@ mod tests {
         let out_json = dir.join("cli-json.tar.gz");
         let mut stdout_buf = Vec::new();
         let mut stderr_buf = Vec::new();
-        let rc = run_with_io(
+        let rc = run_with_deps(
             &[
                 "--no-collect".to_string(),
                 "--json".to_string(),
@@ -2729,6 +3001,8 @@ mod tests {
             clock.clone(),
             &mut stdout_buf,
             &mut stderr_buf,
+            None,
+            None,
         );
         assert_eq!(rc, 0, "stderr={}", String::from_utf8_lossy(&stderr_buf));
         assert!(
@@ -2746,13 +3020,15 @@ mod tests {
         let res: GrabResultV1 = serde_json::from_str(lines[0]).expect("parse GrabResultV1");
         assert!(res.ok);
         assert_eq!(res.hwbox_version, PRODUCT_VERSION);
+        assert_eq!(res.archive_format.as_deref(), Some("tar.gz"));
+        assert!(res.truncation_report.is_none());
         assert!(out_json.is_file());
 
         // 2. --quiet: concise bundle created / size / sha256 only, 0-byte stderr
         let out_quiet = dir.join("cli-quiet.tar.gz");
         let mut q_out = Vec::new();
         let mut q_err = Vec::new();
-        let q_rc = run_with_io(
+        let q_rc = run_with_deps(
             &[
                 "--no-collect".to_string(),
                 "--quiet".to_string(),
@@ -2765,6 +3041,8 @@ mod tests {
             clock.clone(),
             &mut q_out,
             &mut q_err,
+            None,
+            None,
         );
         assert_eq!(q_rc, 0);
         assert!(q_err.is_empty());
@@ -2778,12 +3056,14 @@ mod tests {
         let mut h_out = Vec::new();
         let mut h_err = Vec::new();
         assert_eq!(
-            run_with_io(
+            run_with_deps(
                 &["--help".to_string()],
                 &sysfs,
                 clock.clone(),
                 &mut h_out,
                 &mut h_err,
+                None,
+                None,
             ),
             0
         );
@@ -2794,12 +3074,14 @@ mod tests {
         let mut e_out = Vec::new();
         let mut e_err = Vec::new();
         assert_eq!(
-            run_with_io(
+            run_with_deps(
                 &["--redact".to_string(), "--raw-id".to_string()],
                 &sysfs,
                 clock,
                 &mut e_out,
                 &mut e_err,
+                None,
+                None,
             ),
             1
         );
@@ -3070,5 +3352,421 @@ mod tests {
         assert_eq!(parsed.opts.diagnostics.since_days, 15);
         assert_eq!(parsed.opts.diagnostics.collector_timeout_ms, 7_000);
         assert_eq!(parsed.opts.diagnostics.total_timeout_ms, 40_000);
+    }
+
+    #[test]
+    fn parse_grab_args_v090_flags_aliases_defaults_and_exclusivity() {
+        let args =
+            |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_string()).collect() };
+
+        // 4A default: history enabled unless --no-history is given.
+        let bare = parse_grab_args(&args(&[])).unwrap().unwrap();
+        assert!(bare.opts.diagnostics.history_included);
+        assert!(!bare.opts.no_history);
+        assert!(!bare.opts.yes);
+        assert!(!bare.opts.fast);
+        assert!(!bare.opts.full);
+        assert_eq!(bare.opts.format, None);
+        assert_eq!(bare.opts.redact, None);
+
+        // --no-history opts out of 4A default history.
+        let no_hist = parse_grab_args(&args(&["--no-history"])).unwrap().unwrap();
+        assert!(!no_hist.opts.diagnostics.history_included);
+        assert!(no_hist.opts.no_history);
+
+        // --raw alias, -y/--yes, --out=, --format, --fast.
+        let fast = parse_grab_args(&args(&[
+            "--fast",
+            "--raw",
+            "-y",
+            "--format=zip",
+            "--out=/tmp/fast-out.zip",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert!(fast.opts.fast);
+        assert!(!fast.opts.full);
+        assert_eq!(fast.opts.redact, Some(false));
+        assert!(fast.opts.yes);
+        assert_eq!(fast.opts.format, Some(ArchiveFormat::Zip));
+        assert_eq!(fast.opts.out_path, Some(PathBuf::from("/tmp/fast-out.zip")));
+        assert!(fast
+            .opts
+            .diagnostics
+            .collector_filter
+            .as_ref()
+            .expect("fast filter")
+            .is_filtered());
+        assert_eq!(
+            fast.opts.diagnostics.collector_filter.as_ref().unwrap(),
+            &CollectorFilter::parse("fast").unwrap()
+        );
+
+        // --full, --yes, --format tgz, --out.
+        let full = parse_grab_args(&args(&[
+            "--full",
+            "--yes",
+            "--format",
+            "tgz",
+            "--out",
+            "/tmp/full-out.tgz",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert!(full.opts.full);
+        assert!(!full.opts.fast);
+        assert!(full.opts.yes);
+        assert_eq!(full.opts.format, Some(ArchiveFormat::TarGz));
+        assert!(full.opts.diagnostics.history_included);
+
+        // Invalid --format values contain both tokens expected by api_grab and tests.
+        for bad in [
+            args(&["--format", "tar"]),
+            args(&["--format=7z"]),
+            args(&["--format"]),
+        ] {
+            let err = parse_grab_args(&bad).expect_err("invalid --format must fail");
+            assert!(
+                err.contains("invalid --format") && err.contains("invalid_archive_format"),
+                "unexpected error for {bad:?}: {err}"
+            );
+        }
+
+        // Mutual exclusivity checks in all flag orders.
+        for conflict in [
+            args(&["--redact", "--raw"]),
+            args(&["--fast", "--full"]),
+            args(&["--full", "--fast"]),
+            args(&["--fast", "--collectors", "gpu"]),
+            args(&["--collectors=gpu", "--fast"]),
+            args(&["--history", "--no-history"]),
+            args(&["--no-history", "--include-pre-install"]),
+        ] {
+            let err = parse_grab_args(&conflict).expect_err("conflict must fail");
+            assert!(
+                err.contains("mutually exclusive"),
+                "expected 'mutually exclusive' for {conflict:?}, got: {err}"
+            );
+        }
+
+        // Usage mentions new flags and aliases.
+        assert!(GRAB_USAGE.contains("pack, log"));
+        assert!(GRAB_USAGE.contains("--format"));
+        assert!(GRAB_USAGE.contains("--fast"));
+        assert!(GRAB_USAGE.contains("--full"));
+        assert!(GRAB_USAGE.contains("--no-history"));
+        assert!(GRAB_USAGE.contains("--raw"));
+        assert!(GRAB_USAGE.contains("--yes"));
+    }
+
+    #[test]
+    fn grab_zip_mode_default_budget_conflict_warning_and_prompt_flows() {
+        let dir = temp_dir("v090-zip-prompt");
+        let sysroot = dir.join("sysroot");
+        let state_dir = dir.join("state");
+        let out_dir = dir.join("out");
+        setup_basic_sysroot(
+            &sysroot,
+            "dddd1111-2222-3333-4444-555566667777",
+            "node-sim-zip",
+        );
+        fs::create_dir_all(&state_dir).expect("mkdir state");
+        fs::create_dir_all(&out_dir).expect("mkdir out");
+
+        let cfg = HwboxConfig {
+            state_dir: state_dir.clone(),
+            providers_dirs: Vec::new(),
+            bundle: BundleConfig {
+                default_output_dir: out_dir.to_string_lossy().to_string(),
+                ..BundleConfig::default()
+            },
+            enable_turbostat: false,
+            enable_sensors: false,
+            ..HwboxConfig::default()
+        };
+        let cfg_path = dir.join("hwbox.toml");
+        fs::write(
+            &cfg_path,
+            format!(
+                "state_dir = \"{}\"\nenable_turbostat = false\nenable_sensors = false\n[bundle]\ndefault_output_dir = \"{}\"\n",
+                state_dir.to_string_lossy().replace('\\', "\\\\"),
+                out_dir.to_string_lossy().replace('\\', "\\\\"),
+            ),
+        )
+        .expect("write cfg");
+        let sysfs = RealSysfs::with_root(&sysroot);
+        let clock: Arc<dyn Clock> = Arc::new(MockClock::from_secs(1_796_559_000, 0));
+
+        // 1. Default filename with --format zip, --neutral-root, and determinism.
+        let z1 = execute_grab_with(
+            &cfg,
+            &sysfs,
+            clock.clone(),
+            &GrabOptions {
+                no_collect: true,
+                format: Some(ArchiveFormat::Zip),
+                redact: Some(true),
+                ..GrabOptions::default()
+            },
+        )
+        .expect("zip redacted grab");
+        assert_eq!(z1.result.archive_format.as_deref(), Some("zip"));
+        assert_eq!(z1.manifest.archive_format.as_deref(), Some("zip"));
+        assert!(z1.result.truncation_report.is_none());
+        let z1_path = PathBuf::from(&z1.result.output_path);
+        assert!(z1_path.extension().and_then(|s| s.to_str()) == Some("zip"));
+        assert!(!z1_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains("node-sim-zip"));
+        let z1_bytes = fs::read(&z1_path).expect("read zip");
+        assert_eq!(z1_bytes.len() as u64, z1.result.size_bytes);
+        let z1_entries =
+            crate::archive_writer::verify_and_extract_zip(&z1_bytes).expect("verify extracted zip");
+        assert!(z1_entries
+            .iter()
+            .any(|(p, _)| p.ends_with("/GRAB_SUMMARY.txt")));
+        assert!(z1_entries
+            .iter()
+            .any(|(p, _)| p.ends_with("/manifest.json")));
+        assert!(z1.terminal_card.contains("Format: zip"));
+        assert!(z1.terminal_card.contains("unzip -l"));
+        let z1_lines = z1.terminal_card.lines().count();
+        assert!((15..=30).contains(&z1_lines), "card lines={z1_lines}");
+
+        // Neutral root zip filename.
+        let zn = execute_grab_with(
+            &cfg,
+            &sysfs,
+            clock.clone(),
+            &GrabOptions {
+                no_collect: true,
+                format: Some(ArchiveFormat::Zip),
+                neutral_root: Some("diag-zip-01".to_string()),
+                ..GrabOptions::default()
+            },
+        )
+        .expect("neutral zip grab");
+        assert_eq!(
+            PathBuf::from(&zn.result.output_path)
+                .file_name()
+                .unwrap()
+                .to_string_lossy(),
+            "diag-zip-01.zip"
+        );
+
+        // --raw-id zip applies 0o600 on Unix.
+        let zraw_path = dir.join("raw-mode.zip");
+        let _zraw = execute_grab_with(
+            &cfg,
+            &sysfs,
+            clock.clone(),
+            &GrabOptions {
+                no_collect: true,
+                out_path: Some(zraw_path.clone()),
+                redact: Some(false),
+                ..GrabOptions::default()
+            },
+        )
+        .expect("raw zip grab");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::symlink_metadata(&zraw_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "--raw zip archive must have mode 0600");
+        }
+
+        // 2. Explicit tiny --max-archive-bytes fails before writing file (zero residue).
+        let tiny_path = dir.join("tiny-never-created.zip");
+        let tiny_err = execute_grab_with(
+            &cfg,
+            &sysfs,
+            clock.clone(),
+            &GrabOptions {
+                no_collect: true,
+                out_path: Some(tiny_path.clone()),
+                max_archive_bytes: Some(128),
+                ..GrabOptions::default()
+            },
+        )
+        .expect_err("tiny budget must fail");
+        assert!(tiny_err.contains("archive_budget_too_small"));
+        assert!(!tiny_path.exists());
+
+        // 3. Explicit --format disagreeing with -o extension warns on stderr in normal mode only.
+        let conflict_out = dir.join("actually-zip.tar.gz");
+        let mut c_stdout = Vec::new();
+        let mut c_stderr = Vec::new();
+        let c_rc = run_with_deps(
+            &[
+                "--no-collect".to_string(),
+                "--yes".to_string(),
+                "--format".to_string(),
+                "zip".to_string(),
+                "--config".to_string(),
+                cfg_path.to_string_lossy().to_string(),
+                "-o".to_string(),
+                conflict_out.to_string_lossy().to_string(),
+            ],
+            &sysfs,
+            clock.clone(),
+            &mut c_stdout,
+            &mut c_stderr,
+            None,
+            Some(true),
+        );
+        assert_eq!(c_rc, 0);
+        assert!(String::from_utf8_lossy(&c_stderr).contains("overrides output extension"));
+        assert!(
+            crate::archive_writer::verify_and_extract_zip(&fs::read(&conflict_out).unwrap())
+                .is_ok()
+        );
+
+        // Same conflict under --json emits zero stderr.
+        let conflict_json_out = dir.join("actually-zip-json.tar.gz");
+        let mut cj_stdout = Vec::new();
+        let mut cj_stderr = Vec::new();
+        let cj_rc = run_with_deps(
+            &[
+                "--no-collect".to_string(),
+                "--json".to_string(),
+                "--format".to_string(),
+                "zip".to_string(),
+                "--config".to_string(),
+                cfg_path.to_string_lossy().to_string(),
+                "-o".to_string(),
+                conflict_json_out.to_string_lossy().to_string(),
+            ],
+            &sysfs,
+            clock.clone(),
+            &mut cj_stdout,
+            &mut cj_stderr,
+            None,
+            Some(true),
+        );
+        assert_eq!(cj_rc, 0);
+        assert!(cj_stderr.is_empty());
+
+        // 4. Interactive redact prompt: EOF aborts with exit 0 and zero files written.
+        let eof_out = dir.join("eof-never-written.zip");
+        let mut eof_cursor = io::Cursor::new(b"" as &[u8]);
+        let mut eof_stdout = Vec::new();
+        let mut eof_stderr = Vec::new();
+        let eof_rc = run_with_deps(
+            &[
+                "--no-collect".to_string(),
+                "--config".to_string(),
+                cfg_path.to_string_lossy().to_string(),
+                "-o".to_string(),
+                eof_out.to_string_lossy().to_string(),
+            ],
+            &sysfs,
+            clock.clone(),
+            &mut eof_stdout,
+            &mut eof_stderr,
+            Some(&mut eof_cursor),
+            Some(true),
+        );
+        assert_eq!(eof_rc, 0);
+        assert!(!eof_out.exists());
+
+        // Interactive redact prompt: "n" writes unredacted archive.
+        let raw_prompt_out = dir.join("prompt-raw.zip");
+        let mut n_cursor = io::Cursor::new(b"n\n" as &[u8]);
+        let mut n_stdout = Vec::new();
+        let mut n_stderr = Vec::new();
+        let n_rc = run_with_deps(
+            &[
+                "--no-collect".to_string(),
+                "--config".to_string(),
+                cfg_path.to_string_lossy().to_string(),
+                "-o".to_string(),
+                raw_prompt_out.to_string_lossy().to_string(),
+            ],
+            &sysfs,
+            clock,
+            &mut n_stdout,
+            &mut n_stderr,
+            Some(&mut n_cursor),
+            Some(true),
+        );
+        assert_eq!(n_rc, 0);
+        assert!(raw_prompt_out.is_file());
+        let raw_entries =
+            crate::archive_writer::verify_and_extract_zip(&fs::read(&raw_prompt_out).unwrap())
+                .unwrap();
+        let manifest_raw = raw_entries
+            .iter()
+            .find(|(p, _)| p.ends_with("/manifest.json"))
+            .map(|(_, d)| serde_json::from_slice::<GrabManifestV1>(d).unwrap())
+            .unwrap();
+        assert!(!manifest_raw.redacted);
+
+        // 5. Neutral-mode terminal card contains zero `hwbox` brand tokens (case-insensitive)
+        //    and stays within 15..=30 lines.
+        let neutral_out = dir.join("diag-neutral-card.zip");
+        let n_card = execute_grab_with(
+            &cfg,
+            &sysfs,
+            Arc::new(MockClock::from_secs(1_796_559_000, 0)),
+            &GrabOptions {
+                no_collect: true,
+                format: Some(ArchiveFormat::Zip),
+                neutral_root: Some("diag-neutral-01".to_string()),
+                out_path: Some(neutral_out),
+                redact: Some(true),
+                ..GrabOptions::default()
+            },
+        )
+        .expect("neutral zip grab");
+        let n_lines = n_card.terminal_card.lines().count();
+        assert!((15..=30).contains(&n_lines), "neutral card lines={n_lines}");
+        assert!(
+            n_card.terminal_card.contains("=== DIAGNOSTIC BUNDLE (v"),
+            "neutral card missing neutral banner:\n{}",
+            n_card.terminal_card
+        );
+        let n_body = n_card
+            .terminal_card
+            .split("\nArchive:\n")
+            .next()
+            .unwrap_or(&n_card.terminal_card);
+        assert!(
+            !n_body.to_ascii_lowercase().contains("hwbox"),
+            "neutral card body leaked hwbox brand:\n{n_body}"
+        );
+
+        // 6. --full and --collectors are mutually exclusive in both CLI parser and core execution.
+        let full_col_err = parse_grab_args(&[
+            "--full".to_string(),
+            "--collectors".to_string(),
+            "edac".to_string(),
+        ])
+        .expect_err("--full + --collectors must fail parse");
+        assert!(full_col_err.contains("mutually exclusive"));
+
+        let full_col_exec_err = execute_grab_with(
+            &cfg,
+            &sysfs,
+            Arc::new(MockClock::from_secs(1_796_559_000, 0)),
+            &GrabOptions {
+                no_collect: true,
+                full: true,
+                diagnostics: hwbox_proto::diagnostics::DiagnosticsOptions {
+                    collector_filter: Some(CollectorFilter::parse("edac").unwrap()),
+                    ..hwbox_proto::diagnostics::DiagnosticsOptions::default()
+                },
+                ..GrabOptions::default()
+            },
+        )
+        .expect_err("--full + collector_filter must fail execute_grab_with");
+        assert!(full_col_exec_err.contains("mutually exclusive"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
