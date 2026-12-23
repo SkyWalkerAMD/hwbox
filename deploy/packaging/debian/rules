@@ -24,6 +24,7 @@ override_dh_auto_install:
 	install -m 0644 deploy/systemd/hwbox-collect.hardening.conf debian/hwbox/usr/share/hwbox/systemd/hwbox-collect.hardening.conf
 	install -m 0644 deploy/systemd/hwbox-receiver.hardening.conf debian/hwbox/usr/share/hwbox/systemd/hwbox-receiver.hardening.conf
 	install -m 0644 deploy/systemd/hwbox-receiver.el7.conf debian/hwbox/usr/share/hwbox/systemd/hwbox-receiver.el7.conf
+	install -m 0644 deploy/systemd/60-hwbox-persistent.conf debian/hwbox/usr/share/hwbox/systemd/60-hwbox-persistent.conf
 	install -D -m 0644 deploy/systemd/85-hwbox.preset debian/hwbox/usr/lib/systemd/system-preset/85-hwbox.preset
 	install -D -m 0644 deploy/hwbox.toml.example debian/hwbox/etc/hwbox/hwbox.toml.example
 	install -d -m 0755 debian/hwbox/etc/hwbox/providers.d

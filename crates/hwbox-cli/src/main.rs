@@ -6,10 +6,12 @@ mod blackbox;
 mod commands;
 mod config;
 mod context_ingest;
+mod diagnosis_export;
 mod forensics;
 mod history;
 mod kdump_ownership;
 mod oc_baseline;
+mod report_html;
 mod store;
 mod telemetry;
 

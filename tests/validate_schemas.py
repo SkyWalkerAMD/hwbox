@@ -926,6 +926,92 @@ def make_valid_api_diagnostics() -> dict[str, Any]:
     }
 
 
+def make_valid_live_report_minimal() -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "hwbox_version": "0.9.1",
+        "captured_at_utc": "2026-12-23T02:52:34Z",
+        "host": {
+            "hostname": "REDACTED-HOST",
+            "kernel": "4.18.0-553.el8_10.x86_64",
+            "arch": "x86_64",
+            "lockdown": "none",
+            "secure_boot": False,
+        },
+        "boot_id": "11111111-2222-3333-4444-555555555555",
+    }
+
+
+def make_valid_live_report_full() -> dict[str, Any]:
+    doc = make_valid_live_report_minimal()
+    doc["uptime_s"] = 86400
+    doc["kernel_cmdline_flags"] = {
+        "idle_poll": False,
+        "mce_ignore_ce": False,
+        "nmi_watchdog_disabled": False,
+        "nosoftlockup": False,
+        "noht": False,
+        "flags": [],
+    }
+    doc["oc_posture"] = {
+        "status": "stock",
+        "signals": ["power_within_spec"],
+        "spec_tdp_w": 350.0,
+        "pl1_w": 350.0,
+        "pl2_w": 420.0,
+        "peak_observed_pkg_w": 310.5,
+        "mem_rated_mts": 4800,
+        "mem_configured_mts": 4800,
+        "base_freq_mhz": 3700,
+        "peak_observed_freq_mhz": 4800,
+        "provider_meta": None,
+        "power_baseline_observed": True,
+    }
+    doc["hardware_health"] = {
+        "ecc": "clean",
+        "nvme": "clean",
+        "pcie_aer": "firmware_first",
+        "psu": "redundant",
+        "thermal_margin_c": 24.5,
+        "summary_line": "ECC=clean | NVMe=clean | PCIe=firmware_first | PSU=redundant | ThermalMargin=+24.5C",
+    }
+    doc["blackbox_tail"] = {
+        "boot_id_hash": 6914551598431754489,
+        "matched_frames": 120,
+        "window_sec": 10,
+        "window_frames": 10,
+        "tail_wall_utc": "2026-12-23T02:52:33Z",
+        "tail_mono_ns": 86400000000000,
+        "provider_kind": "turbostat",
+        "provider_state": "ok",
+        "pkg_power_w": 210.0,
+        "psu_input_w": 380.0,
+        "cpu_temp_c": 65.5,
+        "dimm_temp_c": 41.0,
+        "vrm_temp_c": 52.0,
+        "core_freq_mhz": 4500,
+        "min_vcore_mv": 1090,
+        "delta_pkg_power_w": 4.2,
+        "delta_cpu_busy_pct": 1.5,
+        "throttle_flags": 0,
+        "throttle_reported": True,
+        "missing_metrics": [],
+        "precursor_soft_errors_5m": [],
+        "slope_window_s": 4,
+        "load_waveform": "normal",
+    }
+    doc["warnings"] = []
+    doc["summary_lines"] = [
+        "host=REDACTED-HOST kernel=4.18.0-553.el8_10.x86_64 uptime_s=86400",
+        "oc_posture=stock",
+    ]
+    doc["host_resources"] = make_valid_host_resources_v1()
+    doc["collectors"] = make_valid_collectors_map_v1()
+    doc["boot_history"] = make_valid_boot_history_v1()
+    doc["fault_timeline"] = make_valid_fault_timeline_v1()
+    return doc
+
+
 def run_self_tests() -> int:
     failures: list[str] = []
 
@@ -935,6 +1021,7 @@ def run_self_tests() -> int:
     grab_manifest_validator = load_validator(SCHEMAS_DIR / "grab-manifest-v1.schema.json")
     check_report_validator = load_validator(SCHEMAS_DIR / "check-report-v1.schema.json")
     diagnostics_validator = load_validator(SCHEMAS_DIR / "diagnostics-v1.schema.json")
+    live_report_validator = load_validator(SCHEMAS_DIR / "live-report-v1.schema.json")
 
     def expect_valid(name: str, validator: Draft7Validator, doc: Any) -> None:
         errs = format_errors(validator, doc)
@@ -1931,12 +2018,69 @@ def run_self_tests() -> int:
     bad_api_grab_v090_fmt["data"]["archive_format"] = "7z"
     expect_invalid("hwbox-api-v1 action=grab v0.9.0 archive_format=7z rejected", api_validator, bad_api_grab_v090_fmt)
 
+    # --- live-report-v1 positive & negative fixtures ---
+    valid_live_min = make_valid_live_report_minimal()
+    expect_valid("live-report-v1 minimal required fields", live_report_validator, valid_live_min)
+
+    valid_live_full = make_valid_live_report_full()
+    expect_valid(
+        "live-report-v1 full realistic shape with fault_timeline nullable boot fields",
+        live_report_validator,
+        valid_live_full,
+    )
+
+    valid_live_all_19 = copy.deepcopy(valid_live_full)
+    valid_live_all_19["software_faults"] = [
+        {
+            "kind": "oom_killer",
+            "source": "live_kmsg",
+            "raw_excerpt": "Out of memory: Killed process 1234 (worker-sim)",
+        }
+    ]
+    valid_live_all_19["mca_faults"] = [
+        {
+            "vendor": "intel",
+            "uncorrected": False,
+            "domain": "memory_channel",
+            "source": "mcelog",
+            "raw_excerpt": "mce: corrected memory error",
+            "pcie_bdf": None,
+        }
+    ]
+    valid_live_all_19["userspace_crashes"] = {
+        "total_crashes": 0,
+        "sigsegv_count": 0,
+        "sigill_count": 0,
+        "sigbus_count": 0,
+        "pointer_anomaly_count": 0,
+        "distinct_binaries": [],
+        "suspected_hw_storm": False,
+        "samples": [],
+    }
+    expect_valid("live-report-v1 all 19 fields populated", live_report_validator, valid_live_all_19)
+
+    bad_live_ver_str = copy.deepcopy(valid_live_min)
+    bad_live_ver_str["schema_version"] = "1"
+    expect_invalid("live-report-v1 string schema_version rejected", live_report_validator, bad_live_ver_str)
+
+    bad_live_extra = copy.deepcopy(valid_live_full)
+    bad_live_extra["unexpected_field"] = True
+    expect_invalid("live-report-v1 extra root property rejected", live_report_validator, bad_live_extra)
+
+    bad_live_col_status = copy.deepcopy(valid_live_full)
+    bad_live_col_status["collectors"]["bmc_sel"]["status"] = "failed"
+    expect_invalid("live-report-v1 invalid collector.status rejected", live_report_validator, bad_live_col_status)
+
+    bad_live_missing_boot = copy.deepcopy(valid_live_min)
+    del bad_live_missing_boot["boot_id"]
+    expect_invalid("live-report-v1 missing required boot_id rejected", live_report_validator, bad_live_missing_boot)
+
     if failures:
         for item in failures:
             sys.stderr.write(f"FAIL: {item}\n")
         return 1
 
-    print("validate_schemas: OK (6 Draft-07 schemas verified + all positive/negative fixtures passed)")
+    print("validate_schemas: OK (7 Draft-07 schemas verified + all positive/negative fixtures passed)")
     return 0
 
 

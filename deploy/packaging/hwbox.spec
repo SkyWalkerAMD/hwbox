@@ -1,5 +1,5 @@
 Name:           hwbox
-Version:        0.9.0
+Version:        0.9.1
 Release:        1%{?dist}
 Summary:        Read-only Linux hardware fault blackbox and reboot root-cause analyzer
 
@@ -48,6 +48,7 @@ install -m 0644 deploy/systemd/hwbox-watch.el7.conf %{buildroot}%{_datadir}/hwbo
 install -m 0644 deploy/systemd/hwbox-collect.hardening.conf %{buildroot}%{_datadir}/hwbox/systemd/hwbox-collect.hardening.conf
 install -m 0644 deploy/systemd/hwbox-receiver.hardening.conf %{buildroot}%{_datadir}/hwbox/systemd/hwbox-receiver.hardening.conf
 install -m 0644 deploy/systemd/hwbox-receiver.el7.conf %{buildroot}%{_datadir}/hwbox/systemd/hwbox-receiver.el7.conf
+install -m 0644 deploy/systemd/60-hwbox-persistent.conf %{buildroot}%{_datadir}/hwbox/systemd/60-hwbox-persistent.conf
 install -D -m 0644 deploy/systemd/85-hwbox.preset %{buildroot}/usr/lib/systemd/system-preset/85-hwbox.preset
 install -D -m 0644 deploy/hwbox.toml.example %{buildroot}%{_sysconfdir}/hwbox/hwbox.toml.example
 install -D -m 0644 deploy/providers.d.example/90-custom-json.toml.example \
@@ -95,6 +96,27 @@ if [ -n "${SYSTEMD_VER}" ] && [ -d /etc/systemd/system ]; then
         fi
     fi
 fi
+if [ -f /usr/share/hwbox/systemd/60-hwbox-persistent.conf ]; then
+    mkdir -p /etc/systemd/journald.conf.d >/dev/null 2>&1 || :
+    if [ ! -e /etc/systemd/journald.conf.d/60-hwbox-persistent.conf ] && [ ! -L /etc/systemd/journald.conf.d/60-hwbox-persistent.conf ]; then
+        install -m 0644 /usr/share/hwbox/systemd/60-hwbox-persistent.conf \
+            /etc/systemd/journald.conf.d/60-hwbox-persistent.conf >/dev/null 2>&1 || :
+    fi
+fi
+mkdir -p /var/log/journal >/dev/null 2>&1 || :
+if command -v systemd-tmpfiles >/dev/null 2>&1; then
+    systemd-tmpfiles --create --prefix /var/log/journal >/dev/null 2>&1 || :
+fi
+if [ -d /run/systemd/system ]; then
+    if command -v journalctl >/dev/null 2>&1; then
+        journalctl --flush >/dev/null 2>&1 || :
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl kill -s USR1 systemd-journald >/dev/null 2>&1 \
+            || systemctl try-reload-or-restart systemd-journald >/dev/null 2>&1 \
+            || :
+    fi
+fi
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     systemctl daemon-reload >/dev/null 2>&1 || :
     if [ "$1" -eq 1 ]; then
@@ -119,6 +141,8 @@ if [ "$1" -eq 0 ]; then
     rmdir /etc/systemd/system/hwbox-watch.service.d 2>/dev/null || :
     rmdir /etc/systemd/system/hwbox-collect.service.d 2>/dev/null || :
     rmdir /etc/systemd/system/hwbox-receiver.service.d 2>/dev/null || :
+    rm -f /etc/systemd/journald.conf.d/60-hwbox-persistent.conf
+    rmdir /etc/systemd/journald.conf.d 2>/dev/null || :
 fi
 
 %postun
@@ -140,6 +164,7 @@ fi
 %{_datadir}/hwbox/systemd/hwbox-collect.hardening.conf
 %{_datadir}/hwbox/systemd/hwbox-receiver.hardening.conf
 %{_datadir}/hwbox/systemd/hwbox-receiver.el7.conf
+%{_datadir}/hwbox/systemd/60-hwbox-persistent.conf
 /usr/lib/systemd/system-preset/85-hwbox.preset
 %dir %{_sysconfdir}/hwbox
 %dir %attr(0755, root, root) %{_sysconfdir}/hwbox/providers.d
@@ -149,6 +174,22 @@ fi
 %dir %attr(0750, root, root) %{_sharedstatedir}/hwbox/receiver
 
 %changelog
+* Wed Dec 23 2026 hwbox Maintainers <maintainers@example.invalid> - 0.9.1-1
+- Fix bare RFC 3164 syslog timestamp UTC conversion via root-confined TZif
+  parsing (avoiding fake Z/+8h drift under --since-utc/--until-utc).
+- Eliminate kernel log false positives on sp5100_tco/iTCO_wdt init banners
+  and benign SCSI Unit Attention "Power-on or device reset occurred".
+- Downgrade bmc_sel deasserted recovery events to Info with dedup isolation
+  and exclude out-of-boot-window timestamped BMC SEL records from incident
+  verdicts, PSU health, and attribution.
+- Add --redact-net network identifier redaction (preserving protected schema
+  keys), caller-aware REDACTION_NOTICE.txt header, schemas/live-report-v1.schema.json,
+  and unified grab exports (DIAGNOSIS.md, telemetry_tail.csv, offline REPORT.html)
+  with --lang zh|en and archive budget tiering.
+- Ship default journald persistence drop-in template (60-hwbox-persistent.conf,
+  SystemMaxUse=500M) with upgrade-safe install, EL7/container-safe scriptlets,
+  and uninstall preservation of /var/log/journal; extend tests/distro_smoke.sh.
+
 * Tue Dec 22 2026 hwbox Maintainers <maintainers@example.invalid> - 0.9.0-1
 - Add interactive TTY wizard (`hwbox` / `hwbox menu`) with `HWBOX_NON_INTERACTIVE`
   and `HWBOX_FORCE_INTERACTIVE` overrides, bounded stdin reading, and safe EOF

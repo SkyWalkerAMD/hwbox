@@ -2,7 +2,7 @@
 
 `hwbox api` provides a deterministic, automation-safe JSON interface over stdout for orchestration tools, monitoring agents, and fleet collectors.
 
-The authoritative Draft-07 JSON Schemas are [`schemas/hwbox-api-v1.schema.json`](../schemas/hwbox-api-v1.schema.json), [`schemas/diagnostics-v1.schema.json`](../schemas/diagnostics-v1.schema.json), and [`schemas/grab-manifest-v1.schema.json`](../schemas/grab-manifest-v1.schema.json). For downstream node agent integration guidance, see [`docs/INTEGRATION-CONTRACT-0.8.0.md`](INTEGRATION-CONTRACT-0.8.0.md) (superseding [`docs/INTEGRATION-CONTRACT-0.7.0.md`](INTEGRATION-CONTRACT-0.7.0.md) while maintaining 100% v0.7.0 backward compatibility).
+The authoritative Draft-07 JSON Schemas are [`schemas/hwbox-api-v1.schema.json`](../schemas/hwbox-api-v1.schema.json), [`schemas/diagnostics-v1.schema.json`](../schemas/diagnostics-v1.schema.json), [`schemas/live-report-v1.schema.json`](../schemas/live-report-v1.schema.json), and [`schemas/grab-manifest-v1.schema.json`](../schemas/grab-manifest-v1.schema.json). For downstream node agent integration guidance, see [`docs/INTEGRATION-CONTRACT-0.8.0.md`](INTEGRATION-CONTRACT-0.8.0.md) (superseding [`docs/INTEGRATION-CONTRACT-0.7.0.md`](INTEGRATION-CONTRACT-0.7.0.md) while maintaining 100% v0.7.0 backward compatibility).
 
 ---
 
@@ -14,6 +14,7 @@ hwbox api <action> --api <V> [--request-id <ID>] [--incident <ID>] [--limit <N>]
           [--since-utc <RFC3339>] [--until-utc <RFC3339>] [--collectors <LIST>]
           [--since-baseline <FILE>] [--context-json <PATH|JSON>] [--correlation-id <ID>]
           [--max-archive-bytes <SIZE>] [--neutral-root <NAME>] [--format <tar.gz|tgz|zip>]
+          [--lang <zh|en>] [--redact-net]
           [-o <PATH>] [--last <0..10>] [--no-full-ring] [--no-collect] [--redact|--raw-id]
           [--collector-timeout <sec|Ns|Nms>] [--total-timeout <sec|Ns|Nms>]
 ```
@@ -22,7 +23,7 @@ Supported actions:
 - `version`
 - `status`
 - `diagnostics` *(v0.7.0+; extended in v0.8.0 with `--since-utc`, `--until-utc`, `--collectors`, `--since-baseline`, `--context-json`, `--correlation-id`)*
-- `grab` *(v0.8.0+, extended in v0.9.0 with `--format tar.gz|tgz|zip` and optional `archive_format`; `mode = "rw"`, 0 stderr; supports `--max-archive-bytes`, `--neutral-root`, `--collectors`, `--context-json`, `--correlation-id`)*
+- `grab` *(v0.8.0+, extended in v0.9.0 with `--format tar.gz|tgz|zip` and optional `archive_format`, and in v0.9.1 with `--lang zh|en` and `--redact-net`; `mode = "rw"`, 0 stderr; supports `--max-archive-bytes`, `--neutral-root`, `--collectors`, `--context-json`, `--correlation-id`)*
 - `latest`
 - `list`
 - `report`
@@ -67,7 +68,7 @@ Every response is a JSON object with the following fields:
 | `action` | string | Requested action (or `"usage"` / `"internal"` if unresolved) |
 | `ok` | boolean | `true` on success, `false` on error |
 | `product` | string | Always `"hwbox"` |
-| `product_version` | string | Package SemVer string (e.g. `"0.9.0"`) |
+| `product_version` | string | Package SemVer string (e.g. `"0.9.1"`) |
 | `request_id` | string \| null | Validated `--request-id` or `null` |
 | `mode` | string | `"ro"` for read-only actions (`version`, `status`, `diagnostics`, `latest`, `list`, `report`); `"rw"` for `grab` (`v0.8.0+`) |
 | `data` | any JSON value | **Required** when `ok == true`; **omitted (forbidden)** when `ok == false` |
@@ -95,7 +96,7 @@ hwbox api version --api 1 --request-id probe-01
 ```
 
 ```json
-{"api":1,"action":"version","ok":true,"product":"hwbox","product_version":"0.9.0","request_id":"probe-01","mode":"ro","data":{"api_versions":[1]}}
+{"api":1,"action":"version","ok":true,"product":"hwbox","product_version":"0.9.1","request_id":"probe-01","mode":"ro","data":{"api_versions":[1]}}
 ```
 
 ### `status`
@@ -126,13 +127,13 @@ hwbox api status --api 1 --state-dir /var/lib/hwbox
 Active ring example (with `v0.4.0+` `latest_attribution` present):
 
 ```json
-{"api":1,"action":"status","ok":true,"product":"hwbox","product_version":"0.9.0","request_id":null,"mode":"ro","data":{"state_dir":"/var/lib/hwbox","incident_count":3,"latest_incident_id":"20261206T090000Z-11111111","ring_exists":true,"ring_valid_frames":128,"last_seq":128,"last_frame_age_s":1,"active_provider_kind":"turbostat","provider_state":"ok","latest_attribution":"hardware_oc_suspected"}}
+{"api":1,"action":"status","ok":true,"product":"hwbox","product_version":"0.9.1","request_id":null,"mode":"ro","data":{"state_dir":"/var/lib/hwbox","incident_count":3,"latest_incident_id":"20261206T090000Z-11111111","ring_exists":true,"ring_valid_frames":128,"last_seq":128,"last_frame_age_s":1,"active_provider_kind":"turbostat","provider_state":"ok","latest_attribution":"hardware_oc_suspected"}}
 ```
 
 Absent ring example:
 
 ```json
-{"api":1,"action":"status","ok":true,"product":"hwbox","product_version":"0.9.0","request_id":"status-check","mode":"ro","data":{"state_dir":"/var/lib/hwbox","incident_count":0,"latest_incident_id":null,"ring_exists":false,"ring_valid_frames":0,"last_seq":null,"last_frame_age_s":null,"active_provider_kind":null,"provider_state":null}}
+{"api":1,"action":"status","ok":true,"product":"hwbox","product_version":"0.9.1","request_id":"status-check","mode":"ro","data":{"state_dir":"/var/lib/hwbox","incident_count":0,"latest_incident_id":null,"ring_exists":false,"ring_valid_frames":0,"last_seq":null,"last_frame_age_s":null,"active_provider_kind":null,"provider_state":null}}
 ```
 
 ### `diagnostics` *(v0.7.0+; extended in v0.8.0)*
@@ -153,23 +154,25 @@ hwbox api diagnostics --api 1 --history --since-boots 5 --since-days 30 --collec
 ```
 
 ```json
-{"api":1,"action":"diagnostics","ok":true,"product":"hwbox","product_version":"0.9.0","request_id":"diag-fast","mode":"ro","data":{"schema_version":"diagnostics-v1","hwbox_version":"0.9.0","generated_at":"2026-12-22T06:00:00Z","history_included":false,"since_boots":5,"since_days":30,"collector_timeout_ms":5000,"total_timeout_ms":15000,"total_duration_ms":6,"partial_degraded":false,"host_resources":{"total_mem_mib":131072,"avail_mem_mib":118400,"mem_source":"proc_meminfo_mem_available","disk_path":"/","total_disk_mib":512000,"avail_disk_mib":310200,"uptime_s":7200,"boot_id":"11111111-2222-3333-4444-555555555555","kernel_tainted":0},"collectors":{"host_disk":{"status":"ok","detail":"statvfs / avail=310200 MiB total=512000 MiB","duration_ms":1,"records_found":1},"host_memory":{"status":"ok","detail":"proc_meminfo_mem_available avail=118400 MiB total=131072 MiB","duration_ms":1,"records_found":1}},"boot_history":[{"boot_offset":0,"boot_id":"11111111-2222-3333-4444-555555555555","source":"proc_boot_id"}],"fault_timeline":[]}}
+{"api":1,"action":"diagnostics","ok":true,"product":"hwbox","product_version":"0.9.1","request_id":"diag-fast","mode":"ro","data":{"schema_version":"diagnostics-v1","hwbox_version":"0.9.1","generated_at":"2026-12-23T03:00:00Z","history_included":false,"since_boots":5,"since_days":30,"collector_timeout_ms":5000,"total_timeout_ms":15000,"total_duration_ms":6,"partial_degraded":false,"host_resources":{"total_mem_mib":131072,"avail_mem_mib":118400,"mem_source":"proc_meminfo_mem_available","disk_path":"/","total_disk_mib":512000,"avail_disk_mib":310200,"uptime_s":7200,"boot_id":"11111111-2222-3333-4444-555555555555","kernel_tainted":0},"collectors":{"host_disk":{"status":"ok","detail":"statvfs / avail=310200 MiB total=512000 MiB","duration_ms":1,"records_found":1},"host_memory":{"status":"ok","detail":"proc_meminfo_mem_available avail=118400 MiB total=131072 MiB","duration_ms":1,"records_found":1}},"boot_history":[{"boot_offset":0,"boot_id":"11111111-2222-3333-4444-555555555555","source":"proc_boot_id"}],"fault_timeline":[]}}
 ```
 
-### `grab` *(v0.8.0+; extended in v0.9.0)*
+### `grab` *(v0.8.0+; extended in v0.9.0 / v0.9.1)*
 
-Builds a single-layer deterministic `.tar.gz` or `.zip` support archive (`mode = "rw"`, 0 stderr, single-line `hwbox-api-v1` envelope) and returns `ApiGrabSummaryData` (`schemas/hwbox-api-v1.schema.json`). Never prompts on stdin.
+Builds a single-layer deterministic `.tar.gz` or `.zip` support archive (`mode = "rw"`, 0 stderr, single-line `hwbox-api-v1` envelope) containing top-level `DIAGNOSIS.md`, `telemetry_tail.csv`, offline `REPORT.html`, `live/live_report.json` (validated by [`schemas/live-report-v1.schema.json`](../schemas/live-report-v1.schema.json)), and `manifest.json`, and returns `ApiGrabSummaryData` (`schemas/hwbox-api-v1.schema.json`). Never prompts on stdin.
 
 - **`--format <tar.gz|tgz|zip>` *(v0.9.0+)***: Selects output archive format (`tgz` normalizes to `tar.gz`). When omitted, infers format from `-o` extension (`.zip` vs `.tar.gz`/`.tgz`) or falls back to `[bundle].default_format` (`"tar.gz"`). Explicit `--format` takes precedence. Invalid values return `ok: false` with `error.code = "usage"`.
+- **`--lang <zh|en>` *(v0.9.1+)***: Selects localization for `DIAGNOSIS.md` and `REPORT.html` (defaults to `[bundle].default_lang = "zh"`; `zh-cn`/`en-us` accepted). Invalid values return `ok: false` with `error.code = "usage"`.
+- **`--redact-net` *(v0.9.1+)***: Scrubs MAC, IPv4, and IPv6 addresses across text, JSON, `.md`, `.csv`, `.html`, `.toml`, and raw logs while preserving protected keys (`sha256`, `pcie_bdf`, `boot_id`, timestamps, kernel versions). Defaults to `[bundle].default_redact_net = false`.
 - **Optional `archive_format` field *(v0.9.0+)***: Added as a strictly optional field (`"tar.gz"` or `"zip"`) on both `ApiGrabSummaryData` and `grab-manifest-v1` (`manifest.json`). Existing `v0.8.0` payloads omitting `archive_format` remain schema-valid.
 - **Budget size accuracy note**: When `--max-archive-bytes` triggers truncation, the embedded `manifest.json` copy of `truncation_report.final_archive_bytes` is a bounded fixed-point estimate (±few bytes on DEFLATE/Huffman 2-cycles); the outer envelope `size_bytes` / `truncation_report.final_archive_bytes` and actual file size are always authoritative.
 
 ```bash
-hwbox api grab --api 1 --format zip --no-collect --state-dir /var/lib/hwbox -o /tmp/diag-bundle.zip
+hwbox api grab --api 1 --format zip --lang en --redact-net --no-collect --state-dir /var/lib/hwbox -o /tmp/diag-bundle.zip
 ```
 
 ```json
-{"api":1,"action":"grab","ok":true,"product":"hwbox","product_version":"0.9.0","request_id":null,"mode":"rw","data":{"ok":true,"hwbox_version":"0.9.0","output_path":"/tmp/diag-bundle.zip","archive_root":"hwbox-grab-20261222T060000Z","archive_format":"zip","size_bytes":12288,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","redacted":true,"incident_count":0,"full_ring_included":false,"live_included":true,"duration_ms":42,"doctor_warn_count":0,"doctor_fail_count":0,"warnings":[],"degraded_collectors":[],"missing_collectors":[],"context_included":false}}
+{"api":1,"action":"grab","ok":true,"product":"hwbox","product_version":"0.9.1","request_id":null,"mode":"rw","data":{"ok":true,"hwbox_version":"0.9.1","output_path":"/tmp/diag-bundle.zip","archive_root":"hwbox-grab-20261223T030000Z","archive_format":"zip","size_bytes":12288,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","redacted":true,"incident_count":0,"full_ring_included":false,"live_included":true,"duration_ms":42,"doctor_warn_count":0,"doctor_fail_count":0,"warnings":[],"degraded_collectors":[],"missing_collectors":[],"context_included":false}}
 ```
 
 ### `latest`
@@ -189,7 +192,7 @@ hwbox api list --api 1 --limit 10
 ```
 
 ```json
-{"api":1,"action":"list","ok":true,"product":"hwbox","product_version":"0.9.0","request_id":null,"mode":"ro","data":{"incidents":["20261206T090000Z-11111111","20261202T073000Z-aaaaaaaa"]}}
+{"api":1,"action":"list","ok":true,"product":"hwbox","product_version":"0.9.1","request_id":null,"mode":"ro","data":{"incidents":["20261206T090000Z-11111111","20261202T073000Z-aaaaaaaa"]}}
 ```
 
 ### `report`
@@ -203,7 +206,7 @@ hwbox api report --api 1 --incident 20261206T090000Z-11111111
 Missing `--incident` returns `usage`; an unknown ID returns `not_found`:
 
 ```json
-{"api":1,"action":"report","ok":false,"product":"hwbox","product_version":"0.9.0","request_id":null,"mode":"ro","error":{"code":"not_found","reason":"incident_not_found","changed":"no","product_exit":null,"message":"incident not found: missing-id","details":{"incident_id":"missing-id"}}}
+{"api":1,"action":"report","ok":false,"product":"hwbox","product_version":"0.9.1","request_id":null,"mode":"ro","error":{"code":"not_found","reason":"incident_not_found","changed":"no","product_exit":null,"message":"incident not found: missing-id","details":{"incident_id":"missing-id"}}}
 ```
 
 ---
@@ -262,7 +265,7 @@ hwbox grab --no-collect --json --state-dir /var/lib/hwbox -o /tmp/node-grab.tar.
 ## 8. Validating Responses Against Draft-07 Schemas
 
 ```bash
-# Validate all 6 built-in Draft-07 schemas and self-test fixtures
+# Validate all 7 built-in Draft-07 schemas and self-test fixtures
 python3 tests/validate_schemas.py
 
 # Validate live command outputs directly via stdin
@@ -270,4 +273,5 @@ hwbox api status --api 1 | python3 tests/validate_schemas.py --schema schemas/hw
 hwbox api diagnostics --api 1 | python3 tests/validate_schemas.py --schema schemas/hwbox-api-v1.schema.json -
 hwbox check --json | python3 tests/validate_schemas.py --schema schemas/check-report-v1.schema.json -
 tar -xOzf /tmp/node-grab.tar.gz --wildcards '*/manifest.json' | python3 tests/validate_schemas.py --schema schemas/grab-manifest-v1.schema.json -
+tar -xOzf /tmp/node-grab.tar.gz --wildcards '*/live/live_report.json' | python3 tests/validate_schemas.py --schema schemas/live-report-v1.schema.json -
 ```

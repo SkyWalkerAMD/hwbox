@@ -284,7 +284,7 @@ fn is_boundary_after(bytes: &[u8], end: usize) -> bool {
     end >= bytes.len() || !bytes[end].is_ascii_alphanumeric()
 }
 
-fn is_protected_neutral_schema_key(key_lower: &str) -> bool {
+pub(crate) fn is_protected_neutral_schema_key(key_lower: &str) -> bool {
     matches!(
         key_lower,
         "schema_version"
@@ -305,6 +305,15 @@ fn is_protected_neutral_schema_key(key_lower: &str) -> bool {
             | "captured_at_utc"
             | "checked_at_utc"
             | "generated_at"
+            | "first_seen_at"
+            | "last_seen_at"
+            | "start_utc"
+            | "end_utc"
+            | "tail_wall_utc"
+            | "prev_boot_start_utc"
+            | "prev_boot_end_utc"
+            | "curr_boot_start_utc"
+            | "pcie_bdf"
             | "kind"
             | "arch"
             | "lockdown"
@@ -320,6 +329,10 @@ fn is_protected_neutral_schema_key(key_lower: &str) -> bool {
             | "psu"
             | "subsystem"
             | "correlation_id"
+            | "collector_status"
+            | "neutral_root"
+            | "action"
+            | "metric"
             | "archive_format"
     )
 }
@@ -635,5 +648,30 @@ mod tests {
             }
         }
         assert_no_brand_in_string_values(&scrubbed);
+    }
+
+    #[test]
+    fn protected_neutral_keys_include_timestamps_sha256_and_pcie_bdf() {
+        for key in [
+            "sha256",
+            "first_seen_at",
+            "last_seen_at",
+            "start_utc",
+            "end_utc",
+            "tail_wall_utc",
+            "prev_boot_start_utc",
+            "prev_boot_end_utc",
+            "curr_boot_start_utc",
+            "pcie_bdf",
+            "collector_status",
+            "neutral_root",
+            "action",
+            "metric",
+        ] {
+            assert!(
+                is_protected_neutral_schema_key(key),
+                "expected '{key}' to be protected"
+            );
+        }
     }
 }

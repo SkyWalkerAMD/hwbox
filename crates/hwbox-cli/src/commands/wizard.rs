@@ -420,10 +420,17 @@ fn resolve_default_format(config_path: Option<&str>) -> ArchiveFormat {
         .unwrap_or(ArchiveFormat::TarGz)
 }
 
+fn resolve_default_lang(config_path: Option<&str>) -> String {
+    HwboxConfig::load(config_path.map(Path::new))
+        .map(|cfg| cfg.bundle.default_lang)
+        .unwrap_or_else(|_| crate::config::DEFAULT_BUNDLE_LANG.to_string())
+}
+
 fn build_grab_args(
     mode_flag: &str,
     format: ArchiveFormat,
     redact: bool,
+    lang: &str,
     opts: &MenuOptions,
 ) -> Vec<String> {
     let mut out = vec![
@@ -431,6 +438,8 @@ fn build_grab_args(
         "--yes".to_string(),
         "--format".to_string(),
         format.as_str().to_string(),
+        "--lang".to_string(),
+        lang.to_string(),
         if redact { "--redact" } else { "--raw" }.to_string(),
     ];
     if opts.no_collect {
@@ -626,7 +635,8 @@ hwbox 交互向导 / Interactive Wizard
             };
 
             let mode_flag = if choice == "1" { "--full" } else { "--fast" };
-            let grab_args = build_grab_args(mode_flag, format, redact, &opts);
+            let default_lang = resolve_default_lang(opts.config_path.as_deref());
+            let grab_args = build_grab_args(mode_flag, format, redact, &default_lang, &opts);
             run_grab(&grab_args, stdout, stderr)
         }
         "3" => {
@@ -1064,7 +1074,7 @@ mod tests {
         assert_eq!(code, 0);
         assert_eq!(
             captured_grab,
-            argv(&["--full", "--yes", "--format", "tar.gz", "--redact"])
+            argv(&["--full", "--yes", "--format", "tar.gz", "--lang", "zh", "--redact"])
         );
 
         // Choice 2: zip, n (raw), plus forwarded safe options (--out normalized to --output).
@@ -1099,6 +1109,8 @@ mod tests {
                 "--yes",
                 "--format",
                 "zip",
+                "--lang",
+                "zh",
                 "--raw",
                 "--no-collect",
                 "--config",

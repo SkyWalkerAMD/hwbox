@@ -9,6 +9,7 @@ pub mod fault;
 pub mod hash;
 pub mod ingest;
 pub mod neutral;
+pub mod redact_net;
 pub mod report;
 pub mod truncation;
 pub mod udp;
@@ -43,6 +44,9 @@ pub use neutral::{
     is_safe_archive_member_path, neutral_config_header, neutral_default_filename,
     neutral_redaction_notice_header, neutral_summary_title, scrub_brand_tokens_for_neutral_mode,
     scrub_json_for_neutral_mode, validate_neutral_root, MAX_NEUTRAL_ROOT_LEN,
+};
+pub use redact_net::{
+    is_protected_net_key, redact_network_json, redact_network_text, REDACTED_IP, REDACTED_MAC,
 };
 pub use report::{
     BundleIndexEntry, BundleIndexV1, CheckReportV1, DoctorCheckSummary, GrabManifestV1,

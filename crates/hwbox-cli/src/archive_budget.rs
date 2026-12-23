@@ -381,6 +381,7 @@ pub fn classify_entry_tier(relative_path: &str) -> u8 {
             | "live/LIVE_SUMMARY.txt"
             | "report.json"
             | "SUMMARY.txt"
+            | "DIAGNOSIS.md"
     ) || norm.starts_with("providers_redacted/")
     {
         return 1;
@@ -397,8 +398,18 @@ pub fn classify_entry_tier(relative_path: &str) -> u8 {
         }
     }
 
-    // Tier 2: Live raw text logs & general text logs.
-    if norm.starts_with("live/raw/") || lower.ends_with(".log") || lower.ends_with(".txt") {
+    // Tier 2: Offline HTML report (never head+tail sliced; dropped whole), telemetry CSV
+    // (row-downsampled before whole drop), live raw text logs & general text logs.
+    if matches!(
+        norm.as_str(),
+        "REPORT.html"
+            | "telemetry_tail.csv"
+            | "live/raw/telemetry_tail.csv"
+            | "raw/telemetry_tail.csv"
+    ) || norm.starts_with("live/raw/")
+        || lower.ends_with(".log")
+        || lower.ends_with(".txt")
+    {
         return 2;
     }
 
@@ -432,11 +443,156 @@ fn is_never_dropped_tier0(rel_path: &str) -> bool {
 fn is_tier1_truncatable_text(rel_path: &str) -> bool {
     matches!(
         rel_path,
-        "raw/boot_history.txt" | "raw/blackbox_boots.txt" | "live/LIVE_SUMMARY.txt" | "SUMMARY.txt"
+        "raw/boot_history.txt"
+            | "raw/blackbox_boots.txt"
+            | "live/LIVE_SUMMARY.txt"
+            | "SUMMARY.txt"
+            | "DIAGNOSIS.md"
     ) || rel_path
         .strip_prefix("incidents/")
         .and_then(|rest| rest.split_once('/'))
         .is_some_and(|(_, sub)| matches!(sub, "SUMMARY.txt" | "REDACTION_NOTICE.txt"))
+}
+
+fn is_non_truncatable_html(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    lower.ends_with(".html") || lower.ends_with(".htm")
+}
+
+fn is_csv_entry(rel_path: &str) -> bool {
+    rel_path.to_ascii_lowercase().ends_with(".csv")
+}
+
+/// Split RFC 4180 CSV bytes into `(header_line_lf, data_rows_lf)` without breaking quoted records.
+///
+/// Rejects NUL bytes so binary data is never treated as CSV. Normalizes record terminators to pure LF.
+fn split_csv_records(data: &[u8]) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
+    if data.is_empty() || data.contains(&0) {
+        return None;
+    }
+    let mut records: Vec<Vec<u8>> = Vec::new();
+    let mut cur: Vec<u8> = Vec::new();
+    let mut in_quotes = false;
+    let mut i = 0usize;
+
+    while i < data.len() {
+        let b = data[i];
+        if b == b'"' {
+            cur.push(b);
+            if in_quotes && i + 1 < data.len() && data[i + 1] == b'"' {
+                cur.push(b'"');
+                i += 2;
+                continue;
+            }
+            in_quotes = !in_quotes;
+            i += 1;
+            continue;
+        }
+        if !in_quotes && (b == b'\n' || b == b'\r') {
+            if b == b'\r' && i + 1 < data.len() && data[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            if !cur.is_empty() {
+                cur.push(b'\n');
+                records.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        cur.push(b);
+        i += 1;
+    }
+    if !cur.is_empty() {
+        cur.push(b'\n');
+        records.push(cur);
+    }
+    if records.is_empty() {
+        return None;
+    }
+    let header = records.remove(0);
+    Some((header, records))
+}
+
+/// Build a deterministic downsampled CSV retaining `header` and `keep` rows.
+///
+/// When `keep >= 2`, evenly spaced selection strictly preserves both the first and last row.
+/// When `keep == 1`, retains the most recent (last) row. When `keep == 0`, returns `header` only.
+fn build_downsampled_csv(header: &[u8], rows: &[Vec<u8>], keep: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(header.len() + keep.saturating_mul(64));
+    out.extend_from_slice(header);
+    let n = rows.len();
+    if keep == 0 || n == 0 {
+        return out;
+    }
+    if keep == 1 || n == 1 {
+        out.extend_from_slice(&rows[n - 1]);
+        return out;
+    }
+    if keep >= n {
+        for row in rows {
+            out.extend_from_slice(row);
+        }
+        return out;
+    }
+    for i in 0..keep {
+        let idx = ((i as u128) * ((n - 1) as u128) / ((keep - 1) as u128)) as usize;
+        out.extend_from_slice(&rows[idx]);
+    }
+    out
+}
+
+/// Deterministically downsample CSV rows to fit strictly within `max_bytes`, preserving valid
+/// RFC 4180 structure (exact header + evenly-spaced first/last rows).
+///
+/// Returns `None` if input is not valid text CSV, has no data rows, even the header exceeds
+/// `max_bytes`, or downsampling cannot reduce total byte size below `data.len()`.
+fn downsample_csv_bytes(data: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    if data.len() <= max_bytes {
+        return None;
+    }
+    let (header, rows) = split_csv_records(data)?;
+    if rows.is_empty() || header.len() > max_bytes {
+        return None;
+    }
+
+    // Binary search largest `keep` in `2..=rows.len() - 1` whose output fits within `max_bytes`.
+    let mut best: Option<Vec<u8>> = None;
+    if rows.len() >= 2 {
+        let mut lo = 2usize;
+        let mut hi = rows.len().saturating_sub(1);
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let cand = build_downsampled_csv(&header, &rows, mid);
+            if cand.len() <= max_bytes {
+                best = Some(cand);
+                lo = mid + 1;
+            } else {
+                if mid == 0 {
+                    break;
+                }
+                hi = mid - 1;
+            }
+        }
+    }
+
+    let chosen = match best {
+        Some(c) => c,
+        None => {
+            let one = build_downsampled_csv(&header, &rows, 1);
+            if one.len() <= max_bytes {
+                one
+            } else {
+                header
+            }
+        }
+    };
+
+    if chosen.len() < data.len() && chosen.len() <= max_bytes {
+        Some(chosen)
+    } else {
+        None
+    }
 }
 
 fn is_tier0_compactable_summary(rel_path: &str) -> bool {
@@ -489,7 +645,12 @@ impl StagedEntry {
 
     /// Shrink this entry to at most `target_bytes` keeping true original head (~35%) +
     /// a single exact marker + true original tail (~65%). Returns `true` if payload shrank.
+    ///
+    /// Never slices HTML (dropped whole instead) or CSV (use [`Self::apply_csv_downsample`]).
     fn apply_head_tail_shrink(&mut self, target_bytes: usize, neutral: bool) -> bool {
+        if is_non_truncatable_html(&self.rel_path) || is_csv_entry(&self.rel_path) {
+            return false;
+        }
         if self.data.len() <= target_bytes {
             return false;
         }
@@ -529,6 +690,18 @@ impl StagedEntry {
         );
         if shrunk.len() < self.data.len() {
             self.data = shrunk;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn apply_csv_downsample(&mut self, target_bytes: usize) -> bool {
+        if !is_csv_entry(&self.rel_path) {
+            return false;
+        }
+        if let Some(compacted) = downsample_csv_bytes(&self.data, target_bytes) {
+            self.data = compacted;
             true
         } else {
             false
@@ -660,7 +833,7 @@ fn run_phase1_pre_pack_cap(
     if total_uncompressed_bytes(staged) > text_cap {
         let tier2_text_count = staged
             .iter()
-            .filter(|e| e.tier == 2 && e.is_likely_text())
+            .filter(|e| e.tier == 2 && !is_non_truncatable_html(&e.rel_path) && e.is_likely_text())
             .count();
         if tier2_text_count > 0 {
             let target_pool = max_archive_bytes.saturating_mul(8);
@@ -668,11 +841,25 @@ fn run_phase1_pre_pack_cap(
                 (target_pool / tier2_text_count as u64).max(TIER2_TRUNCATE_MID_BYTES as u64);
             let per_entry_cap = usize::try_from(per_entry_u64).unwrap_or(usize::MAX);
             for entry in staged.iter_mut() {
-                if entry.tier == 2
-                    && entry.is_likely_text()
-                    && entry.data.len() > per_entry_cap
-                    && entry.apply_head_tail_shrink(per_entry_cap, neutral)
+                if entry.tier != 2
+                    || is_non_truncatable_html(&entry.rel_path)
+                    || !entry.is_likely_text()
+                    || entry.data.len() <= per_entry_cap
                 {
+                    continue;
+                }
+                if is_csv_entry(&entry.rel_path) {
+                    if entry.apply_csv_downsample(per_entry_cap) {
+                        let retained = entry.data.len() as u64;
+                        record_action(
+                            actions,
+                            entry,
+                            TruncationAction::Compacted,
+                            retained,
+                            "pre_downsampled_csv_over_uncompressed_cap",
+                        );
+                    }
+                } else if entry.apply_head_tail_shrink(per_entry_cap, neutral) {
                     let retained = entry.data.len() as u64;
                     record_action(
                         actions,
@@ -749,7 +936,12 @@ fn truncate_tier2_step(
 ) -> bool {
     let max_cur_len = staged
         .iter()
-        .filter(|e| e.tier == 2 && e.is_likely_text() && e.data.len() > TIER2_TRUNCATE_FLOOR_BYTES)
+        .filter(|e| {
+            e.tier == 2
+                && !is_non_truncatable_html(&e.rel_path)
+                && e.is_likely_text()
+                && e.data.len() > TIER2_TRUNCATE_FLOOR_BYTES
+        })
         .map(|e| e.data.len())
         .max();
 
@@ -771,11 +963,26 @@ fn truncate_tier2_step(
 
     let mut changed = false;
     for entry in staged.iter_mut() {
-        if entry.tier == 2
-            && entry.is_likely_text()
-            && entry.data.len() > next_target
-            && entry.apply_head_tail_shrink(next_target, neutral)
+        if entry.tier != 2
+            || is_non_truncatable_html(&entry.rel_path)
+            || !entry.is_likely_text()
+            || entry.data.len() <= next_target
         {
+            continue;
+        }
+        if is_csv_entry(&entry.rel_path) {
+            if entry.apply_csv_downsample(next_target) {
+                let retained = entry.data.len() as u64;
+                record_action(
+                    actions,
+                    entry,
+                    TruncationAction::Compacted,
+                    retained,
+                    "downsampled_csv_to_fit_budget",
+                );
+                changed = true;
+            }
+        } else if entry.apply_head_tail_shrink(next_target, neutral) {
             let retained = entry.data.len() as u64;
             record_action(
                 actions,
@@ -907,7 +1114,8 @@ fn tier1_drop_rank(rel_path: &str, newest_incident_id: Option<&str>) -> u8 {
     {
         return 0;
     }
-    if rel_path == "live/LIVE_SUMMARY.txt"
+    if rel_path == "DIAGNOSIS.md"
+        || rel_path == "live/LIVE_SUMMARY.txt"
         || rel_path == "SUMMARY.txt"
         || rel_path
             .strip_prefix("incidents/")
@@ -1479,9 +1687,14 @@ mod tests {
         assert_eq!(classify_entry_tier("raw/boot_history.txt"), 1);
         assert_eq!(classify_entry_tier("raw/blackbox_boots.txt"), 1);
         assert_eq!(classify_entry_tier("live/LIVE_SUMMARY.txt"), 1);
+        assert_eq!(classify_entry_tier("DIAGNOSIS.md"), 1);
         assert_eq!(classify_entry_tier("incidents/inc-1/report.json"), 1);
         assert_eq!(classify_entry_tier("incidents/inc-1/SUMMARY.txt"), 1);
 
+        assert_eq!(classify_entry_tier("REPORT.html"), 2);
+        assert_eq!(classify_entry_tier("telemetry_tail.csv"), 2);
+        assert_eq!(classify_entry_tier("live/raw/telemetry_tail.csv"), 2);
+        assert_eq!(classify_entry_tier("raw/telemetry_tail.csv"), 2);
         assert_eq!(classify_entry_tier("live/raw/live_kernel_tail.log"), 2);
         assert_eq!(classify_entry_tier("live/raw/notes.txt"), 2);
         assert_eq!(classify_entry_tier("incidents/inc-1/TIMELINE.txt"), 2);
@@ -1875,5 +2088,231 @@ mod tests {
         assert!(out.len() <= 256);
         assert!(out.starts_with(b"HEAD_RAW"));
         assert!(out.ends_with(b"TAIL_RAW\n"));
+    }
+
+    fn make_synthetic_telemetry_csv(row_count: usize) -> Vec<u8> {
+        let mut out = String::from(
+            "seq,wall_utc,pkg_power_w,psu_input_w,cpu_temp_c,dimm_temp_c,vrm_temp_c,core_freq_mhz,vcore_mv,cpu_busy_pct,throttle_flags,frame_type\n",
+        );
+        let mut state: u64 = 0xD1B5_4A32_D192_ED03 ^ (row_count as u64);
+        for i in 0..row_count {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let pwr = 100.0 + ((state % 25000) as f64) / 100.0;
+            let psu = pwr + 35.0;
+            let vrm = 40.0 + (((state >> 16) % 450) as f64) / 10.0;
+            let freq = 2600 + ((state >> 28) % 2400) as u32;
+            let mv = 900 + ((state >> 40) % 400) as u32;
+            let busy = ((state >> 48) % 10000) as f64 / 100.0;
+            out.push_str(&format!(
+                "{i},2026-12-23T{:02}:{:02}:{:02}Z,{pwr:.2},{psu:.2},,42.0,{vrm:.1},{freq},{mv},{busy:.2},0x{:08x},telemetry\n",
+                (i / 3600) % 24,
+                (i / 60) % 60,
+                i % 60,
+                (state as u32) & 0xFF
+            ));
+        }
+        out.into_bytes()
+    }
+
+    fn make_synthetic_report_html(padding_blocks: usize) -> Vec<u8> {
+        let mut out =
+            String::from("<!DOCTYPE html><html><head><title>Report</title></head><body>\n");
+        let mut state: u64 = 0x94D0_49BB_1331_11EB ^ (padding_blocks as u64);
+        for i in 0..padding_blocks {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            out.push_str(&format!(
+                "<p data-i=\"{i}\">block-{state:016x}-{:016x}</p>\n",
+                state.rotate_left(17)
+            ));
+        }
+        out.push_str("</body></html>\n");
+        out.into_bytes()
+    }
+
+    #[test]
+    fn downsample_csv_bytes_preserves_header_first_last_and_quoted_records() {
+        let csv = make_synthetic_telemetry_csv(200);
+        let small = downsample_csv_bytes(&csv, 1_024).expect("should downsample to <= 1024B");
+        assert!(small.len() <= 1_024);
+        assert!(small.len() < csv.len());
+        let text = String::from_utf8(small).expect("valid utf-8 csv");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[0],
+            "seq,wall_utc,pkg_power_w,psu_input_w,cpu_temp_c,dimm_temp_c,vrm_temp_c,core_freq_mhz,vcore_mv,cpu_busy_pct,throttle_flags,frame_type"
+        );
+        assert!(lines.len() >= 3, "expected header + first + last rows");
+        assert!(lines[1].starts_with("0,"), "first row must be preserved");
+        assert!(
+            lines.last().unwrap().starts_with("199,"),
+            "last row must be preserved"
+        );
+
+        // Quoted comma and embedded newline stay together as a single CSV record.
+        let quoted = b"id,note\n1,\"alpha, beta\nsecond line\"\n2,\"gamma\"\n3,\"delta\"\n";
+        let (hdr, rows) = split_csv_records(quoted).expect("parse quoted csv");
+        assert_eq!(hdr, b"id,note\n");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0], b"1,\"alpha, beta\nsecond line\"\n");
+
+        // Header-only or oversized header returns None.
+        assert!(downsample_csv_bytes(b"a,b\n", 1).is_none());
+        assert!(downsample_csv_bytes(b"a,b,c,d,e\n1,2,3,4,5\n", 4).is_none());
+    }
+
+    #[test]
+    fn staged_entry_never_head_tail_slices_html_or_csv() {
+        let mut html_entry = StagedEntry::new(
+            "bundle/REPORT.html".to_string(),
+            make_synthetic_report_html(100),
+            "bundle",
+        );
+        assert!(!html_entry.apply_head_tail_shrink(512, false));
+
+        let mut csv_entry = StagedEntry::new(
+            "bundle/live/raw/telemetry_tail.csv".to_string(),
+            make_synthetic_telemetry_csv(100),
+            "bundle",
+        );
+        assert!(!csv_entry.apply_head_tail_shrink(512, false));
+    }
+
+    #[test]
+    fn v091_artifacts_survive_16m_and_enforce_64k_16k_4k_budgets_cleanly() {
+        let root = "diag-v091";
+        let diag_md = make_synthetic_log(180, "DIAG_MD");
+        let report_html = make_synthetic_report_html(2_400);
+        let csv_bytes = make_synthetic_telemetry_csv(600);
+        let newest_inc =
+            b"{\"incident_id\":\"20261223T000000Z-new\",\"verdict\":\"P1\"}\n".to_vec();
+
+        let make_entries = || {
+            vec![
+                (
+                    format!("{root}/live/live_report.json"),
+                    b"{\"schema_version\":1,\"boot_id\":\"b-v091\"}\n".to_vec(),
+                ),
+                (
+                    format!("{root}/GRAB_SUMMARY.txt"),
+                    b"GRAB_SUM_OK\n".to_vec(),
+                ),
+                (
+                    format!("{root}/context.json"),
+                    b"{\"correlation_id\":\"c-091\"}\n".to_vec(),
+                ),
+                (format!("{root}/REDACTION_NOTICE.txt"), b"notice\n".to_vec()),
+                (format!("{root}/DIAGNOSIS.md"), diag_md.clone()),
+                (format!("{root}/REPORT.html"), report_html.clone()),
+                (
+                    format!("{root}/live/raw/telemetry_tail.csv"),
+                    csv_bytes.clone(),
+                ),
+                (
+                    format!("{root}/incidents/20261223T000000Z-new/report.json"),
+                    newest_inc.clone(),
+                ),
+            ]
+        };
+
+        // 16 MiB default budget: DIAGNOSIS.md, REPORT.html, telemetry_tail.csv all intact.
+        let res_16m = enforce_archive_budget(
+            make_entries(),
+            root,
+            16 * 1024 * 1024,
+            false,
+            test_packer(root),
+        )
+        .expect("16 MiB budget should keep all v0.9.1 artifacts intact");
+        assert!(!res_16m.report.truncated);
+        let unp_16m = unpack_tar_gz_entries(&res_16m.archive_bytes);
+        assert_eq!(unp_16m[&format!("{root}/DIAGNOSIS.md")], diag_md);
+        assert_eq!(unp_16m[&format!("{root}/REPORT.html")], report_html);
+        assert_eq!(
+            unp_16m[&format!("{root}/live/raw/telemetry_tail.csv")],
+            csv_bytes
+        );
+
+        // 64 KiB budget: HTML dropped whole (never half-sliced!), CSV downsampled or intact, Tier 0 intact.
+        let res_64k =
+            enforce_archive_budget(make_entries(), root, 64 * 1024, false, test_packer(root))
+                .expect("64 KiB budget should succeed");
+        assert!(res_64k.archive_bytes.len() as u64 <= 64 * 1024);
+        let unp_64k = unpack_tar_gz_entries(&res_64k.archive_bytes);
+        if let Some(html_kept) = unp_64k.get(&format!("{root}/REPORT.html")) {
+            assert_eq!(
+                html_kept, &report_html,
+                "REPORT.html must never be partially sliced"
+            );
+        } else {
+            let rec = res_64k
+                .report
+                .entries
+                .iter()
+                .find(|e| e.path == "REPORT.html")
+                .expect("dropped REPORT.html must appear in truncation_report");
+            assert_eq!(rec.action, TruncationAction::Dropped);
+            assert_eq!(rec.retained_bytes, 0);
+        }
+        assert!(unp_64k.contains_key(&format!("{root}/manifest.json")));
+        assert!(unp_64k.contains_key(&format!("{root}/DIAGNOSIS.md")));
+
+        // 16 KiB budget: REPORT.html dropped whole, CSV compacted or dropped cleanly, Tier 0 + newest report survive.
+        let res_16k_a =
+            enforce_archive_budget(make_entries(), root, 16 * 1024, false, test_packer(root))
+                .expect("16 KiB budget should succeed");
+        let res_16k_b =
+            enforce_archive_budget(make_entries(), root, 16 * 1024, false, test_packer(root))
+                .expect("second 16 KiB run should succeed");
+        assert_eq!(res_16k_a.archive_bytes, res_16k_b.archive_bytes);
+        assert!(res_16k_a.archive_bytes.len() as u64 <= 16 * 1024);
+        assert_eq!(
+            res_16k_a.report.final_archive_bytes,
+            res_16k_a.archive_bytes.len() as u64
+        );
+        let unp_16k = unpack_tar_gz_entries(&res_16k_a.archive_bytes);
+        assert!(!unp_16k.contains_key(&format!("{root}/REPORT.html")));
+        let html_rec = res_16k_a
+            .report
+            .entries
+            .iter()
+            .find(|e| e.path == "REPORT.html")
+            .expect("REPORT.html drop recorded");
+        assert_eq!(html_rec.action, TruncationAction::Dropped);
+        assert_eq!(html_rec.tier, 2);
+        if let Some(csv_kept) = unp_16k.get(&format!("{root}/live/raw/telemetry_tail.csv")) {
+            let csv_str = String::from_utf8(csv_kept.clone()).expect("valid utf-8 csv");
+            assert!(csv_str.starts_with("seq,wall_utc,pkg_power_w,"));
+            assert!(!csv_str.contains("[TRUNCATED "));
+        }
+        assert!(unp_16k.contains_key(&format!("{root}/live/live_report.json")));
+        assert!(unp_16k.contains_key(&format!("{root}/GRAB_SUMMARY.txt")));
+        assert!(unp_16k.contains_key(&format!("{root}/REDACTION_NOTICE.txt")));
+        assert!(unp_16k.contains_key(&format!("{root}/context.json")));
+        assert!(unp_16k.contains_key(&format!(
+            "{root}/incidents/20261223T000000Z-new/report.json"
+        )));
+
+        // 4 KiB tight budget: Tier 0 survives, REPORT.html & CSV dropped whole, DIAGNOSIS.md truncated/dropped before newest report.json.
+        let res_4k =
+            enforce_archive_budget(make_entries(), root, 4 * 1024, true, test_packer(root))
+                .expect("4 KiB budget should succeed");
+        assert!(res_4k.archive_bytes.len() as u64 <= 4 * 1024);
+        let unp_4k = unpack_tar_gz_entries(&res_4k.archive_bytes);
+        assert!(!unp_4k.contains_key(&format!("{root}/REPORT.html")));
+        assert!(unp_4k.contains_key(&format!("{root}/manifest.json")));
+        assert!(unp_4k.contains_key(&format!("{root}/context.json")));
+        assert!(unp_4k.contains_key(&format!("{root}/live/live_report.json")));
+        assert!(unp_4k.contains_key(&format!("{root}/GRAB_SUMMARY.txt")));
+        assert!(unp_4k.contains_key(&format!("{root}/REDACTION_NOTICE.txt")));
+        assert!(
+            unp_4k.contains_key(&format!(
+                "{root}/incidents/20261223T000000Z-new/report.json"
+            )),
+            "newest incident report.json outlives DIAGNOSIS.md (rank 1 vs rank 4)"
+        );
     }
 }

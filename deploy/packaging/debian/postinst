@@ -43,6 +43,27 @@ case "${1:-}" in
                 fi
             fi
         fi
+        if [ -f /usr/share/hwbox/systemd/60-hwbox-persistent.conf ]; then
+            mkdir -p /etc/systemd/journald.conf.d >/dev/null 2>&1 || true
+            if [ ! -e /etc/systemd/journald.conf.d/60-hwbox-persistent.conf ] && [ ! -L /etc/systemd/journald.conf.d/60-hwbox-persistent.conf ]; then
+                install -m 0644 /usr/share/hwbox/systemd/60-hwbox-persistent.conf \
+                    /etc/systemd/journald.conf.d/60-hwbox-persistent.conf >/dev/null 2>&1 || true
+            fi
+        fi
+        mkdir -p /var/log/journal >/dev/null 2>&1 || true
+        if command -v systemd-tmpfiles >/dev/null 2>&1; then
+            systemd-tmpfiles --create --prefix /var/log/journal >/dev/null 2>&1 || true
+        fi
+        if [ -d /run/systemd/system ]; then
+            if command -v journalctl >/dev/null 2>&1; then
+                journalctl --flush >/dev/null 2>&1 || true
+            fi
+            if command -v systemctl >/dev/null 2>&1; then
+                systemctl kill -s USR1 systemd-journald >/dev/null 2>&1 \
+                    || systemctl try-reload-or-restart systemd-journald >/dev/null 2>&1 \
+                    || true
+            fi
+        fi
         if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
             systemctl daemon-reload >/dev/null 2>&1 || true
             if [ -z "${2:-}" ]; then

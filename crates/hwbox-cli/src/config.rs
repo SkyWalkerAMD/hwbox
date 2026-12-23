@@ -30,6 +30,8 @@ pub const MAX_BUNDLE_DEFAULT_LAST: usize = 10;
 pub const DEFAULT_BUNDLE_FORMAT: &str = "tar.gz";
 /// Default compressed archive byte budget for `[bundle] default_max_archive_bytes` (16 MiB).
 pub const DEFAULT_BUNDLE_MAX_ARCHIVE_BYTES: u64 = 16 * 1024 * 1024;
+/// Default diagnostic export language for `[bundle] default_lang`.
+pub const DEFAULT_BUNDLE_LANG: &str = "zh";
 
 /// Validate and normalize `[bundle] default_format` case-insensitively.
 pub(crate) fn normalize_bundle_format(raw: &str) -> Result<&'static str, String> {
@@ -38,6 +40,17 @@ pub(crate) fn normalize_bundle_format(raw: &str) -> Result<&'static str, String>
         "zip" => Ok("zip"),
         _ => Err(format!(
             "[bundle] default_format must be \"tar.gz\", \"tgz\", or \"zip\" (got '{raw}')"
+        )),
+    }
+}
+
+/// Validate and normalize `[bundle] default_lang` case-insensitively (matching `ReportLang::parse`).
+pub(crate) fn normalize_bundle_lang(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "zh" | "zh-cn" => Ok("zh"),
+        "en" | "en-us" => Ok("en"),
+        _ => Err(format!(
+            "[bundle] default_lang must be \"zh\" or \"en\" (got '{raw}')"
         )),
     }
 }
@@ -150,8 +163,10 @@ pub struct BundleConfig {
     pub default_last: usize,
     pub default_full_ring: bool,
     pub default_redact: bool,
+    pub default_redact_net: bool,
     pub default_output_dir: String,
     pub default_format: String,
+    pub default_lang: String,
     #[serde(deserialize_with = "deserialize_max_archive_bytes")]
     pub default_max_archive_bytes: u64,
 }
@@ -162,8 +177,10 @@ impl Default for BundleConfig {
             default_last: 3,
             default_full_ring: true,
             default_redact: true,
+            default_redact_net: false,
             default_output_dir: "/tmp".to_string(),
             default_format: DEFAULT_BUNDLE_FORMAT.to_string(),
+            default_lang: DEFAULT_BUNDLE_LANG.to_string(),
             default_max_archive_bytes: DEFAULT_BUNDLE_MAX_ARCHIVE_BYTES,
         }
     }
@@ -195,6 +212,7 @@ impl BundleConfig {
             ));
         }
         let _ = normalize_bundle_format(&self.default_format)?;
+        let _ = normalize_bundle_lang(&self.default_lang)?;
         let _ = validate_bundle_max_archive_bytes(self.default_max_archive_bytes)?;
         Ok(())
     }
@@ -355,6 +373,9 @@ impl HwboxConfig {
             .validate()
             .map_err(|e| format!("invalid config {}: {e}", path.display()))?;
         cfg.bundle.default_format = normalize_bundle_format(&cfg.bundle.default_format)
+            .map_err(|e| format!("invalid config {}: {e}", path.display()))?
+            .to_string();
+        cfg.bundle.default_lang = normalize_bundle_lang(&cfg.bundle.default_lang)
             .map_err(|e| format!("invalid config {}: {e}", path.display()))?
             .to_string();
         Ok(cfg)
@@ -676,8 +697,10 @@ mod tests {
         assert_eq!(cfg.bundle.default_last, 3);
         assert!(cfg.bundle.default_full_ring);
         assert!(cfg.bundle.default_redact);
+        assert!(!cfg.bundle.default_redact_net);
         assert_eq!(cfg.bundle.default_output_dir, "/tmp");
         assert_eq!(cfg.bundle.default_format, "tar.gz");
+        assert_eq!(cfg.bundle.default_lang, "zh");
         assert_eq!(cfg.bundle.default_max_archive_bytes, 16 * 1024 * 1024);
         assert!(cfg.enable_turbostat);
         assert!(cfg.enable_sensors);
@@ -1436,6 +1459,63 @@ default_max_archive_bytes = "512K"
             ..BundleConfig::default()
         };
         assert!(bad_prog_zero.validate().is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundle_config_v091_default_redact_net_and_default_lang_compat_and_validation() {
+        let dir = temp_test_dir("bundle-v091");
+
+        // Old [bundle] missing both v0.9.1 fields keeps defaults (false / "zh").
+        let legacy_path = dir.join("legacy-090.toml");
+        fs::write(
+            &legacy_path,
+            "[bundle]\ndefault_last = 3\ndefault_format = \"zip\"\ndefault_max_archive_bytes = \"8M\"\n",
+        )
+        .unwrap();
+        let legacy = HwboxConfig::load(Some(&legacy_path)).expect("old config stays valid");
+        assert!(!legacy.bundle.default_redact_net);
+        assert_eq!(legacy.bundle.default_lang, "zh");
+        assert_eq!(legacy.bundle.default_format, "zip");
+        assert_eq!(legacy.bundle.default_max_archive_bytes, 8 * 1024 * 1024);
+
+        // Explicit default_redact_net = true and normalized default_lang values.
+        for (raw, expected) in [
+            ("zh", "zh"),
+            ("ZH", "zh"),
+            (" zh-cn ", "zh"),
+            ("en", "en"),
+            ("EN", "en"),
+            (" en-US ", "en"),
+        ] {
+            let p = dir.join(format!("lang-{}.toml", raw.trim().replace(' ', "_")));
+            fs::write(
+                &p,
+                format!("[bundle]\ndefault_redact_net = true\ndefault_lang = \"{raw}\"\n"),
+            )
+            .unwrap();
+            let cfg = HwboxConfig::load(Some(&p)).expect("valid v0.9.1 [bundle]");
+            assert!(cfg.bundle.default_redact_net);
+            assert_eq!(cfg.bundle.default_lang, expected, "raw={raw:?}");
+        }
+
+        // Invalid default_lang values rejected cleanly.
+        for (tag, raw) in [("empty", ""), ("spaces", "   "), ("fr", "fr"), ("ja", "ja")] {
+            let p = dir.join(format!("bad-lang-{tag}.toml"));
+            fs::write(&p, format!("[bundle]\ndefault_lang = \"{raw}\"\n")).unwrap();
+            let err = HwboxConfig::load(Some(&p)).expect_err("invalid default_lang must fail");
+            assert!(
+                err.contains("default_lang"),
+                "unexpected error for {raw:?}: {err}"
+            );
+        }
+
+        let bad_prog_lang = BundleConfig {
+            default_lang: "de".to_string(),
+            ..BundleConfig::default()
+        };
+        assert!(bad_prog_lang.validate().is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

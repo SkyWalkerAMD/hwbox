@@ -31,6 +31,7 @@ use hwbox_proto::hash::{boot_id_hash, sha256_hex};
 use hwbox_proto::ingest::{
     provider_kind_name, provider_state_name, IngestFrameV1, FRAME_TYPE_TELEMETRY,
 };
+use hwbox_proto::redact_net::{redact_network_json, redact_network_text};
 use hwbox_proto::report::{
     BlackboxTailSummary, BundleIndexEntry, BundleIndexV1, IncidentReport, LiveSnapshotV1,
     BUNDLE_INDEX_SCHEMA_VERSION, LIVE_SNAPSHOT_SCHEMA_VERSION,
@@ -72,6 +73,7 @@ pub struct BundleOptions {
     pub incident_id: String,
     pub out_path: Option<PathBuf>,
     pub redact: bool,
+    pub redact_net: bool,
     pub auto_collect: bool,
     pub last_n: Option<usize>,
     pub full_ring: bool,
@@ -84,6 +86,7 @@ impl Default for BundleOptions {
             incident_id: "latest".to_string(),
             out_path: None,
             redact: true,
+            redact_net: false,
             auto_collect: true,
             last_n: None,
             full_ring: false,
@@ -192,6 +195,7 @@ struct ParsedBundleArgs {
     target_set: bool,
     out_path: Option<PathBuf>,
     redact: bool,
+    redact_net: bool,
     no_collect: bool,
     last_n: Option<usize>,
     full_ring: bool,
@@ -218,6 +222,7 @@ fn parse_bundle_args(args: &[String]) -> Result<Option<ParsedBundleArgs>, String
     let mut out_path: Option<PathBuf> = None;
     let mut redact_flag = false;
     let mut raw_id_flag = false;
+    let mut redact_net = false;
     let mut no_collect = false;
     let mut last_n: Option<usize> = None;
     let mut full_ring = false;
@@ -231,7 +236,7 @@ fn parse_bundle_args(args: &[String]) -> Result<Option<ParsedBundleArgs>, String
         if arg == "-h" || arg == "--help" {
             println!(
                 "Usage: hwbox bundle [latest|<incident_id> | --incident <ID> | --last <1..10> | --live]\n\
-                 \x20                   [--full-ring] [-o <out.tar.gz>] [--redact | --raw-id]\n\
+                 \x20                   [--full-ring] [-o <out.tar.gz>] [--redact | --raw-id] [--redact-net]\n\
                  \x20                   [--no-collect] [--state-dir DIR] [--config PATH]"
             );
             return Ok(None);
@@ -240,6 +245,8 @@ fn parse_bundle_args(args: &[String]) -> Result<Option<ParsedBundleArgs>, String
             redact_flag = true;
         } else if arg == "--raw-id" {
             raw_id_flag = true;
+        } else if arg == "--redact-net" {
+            redact_net = true;
         } else if arg == "--no-collect" {
             no_collect = true;
         } else if arg == "--full-ring" {
@@ -333,6 +340,7 @@ fn parse_bundle_args(args: &[String]) -> Result<Option<ParsedBundleArgs>, String
         target_set,
         out_path,
         redact: !raw_id_flag,
+        redact_net,
         no_collect,
         last_n,
         full_ring,
@@ -367,6 +375,7 @@ pub fn run(args: &[String]) -> i32 {
         incident_id: parsed.target,
         out_path: parsed.out_path,
         redact: parsed.redact,
+        redact_net: parsed.redact_net,
         auto_collect: !parsed.no_collect && !parsed.target_set && !parsed.live,
         last_n: parsed.last_n,
         full_ring: parsed.full_ring,
@@ -509,6 +518,7 @@ pub(crate) fn load_full_ring_if_requested(
     }))
 }
 
+#[allow(dead_code)]
 pub(crate) fn append_full_ring_entries(
     archive_root: &str,
     full_ring: Option<FullRingArtifacts>,
@@ -516,14 +526,28 @@ pub(crate) fn append_full_ring_entries(
     redact_ctx: &RedactionContext,
     entries: &mut Vec<(String, Vec<u8>)>,
 ) -> bool {
+    append_full_ring_entries_with_net(archive_root, full_ring, redact, false, redact_ctx, entries)
+}
+
+pub(crate) fn append_full_ring_entries_with_net(
+    archive_root: &str,
+    full_ring: Option<FullRingArtifacts>,
+    redact: bool,
+    redact_net: bool,
+    redact_ctx: &RedactionContext,
+    entries: &mut Vec<(String, Vec<u8>)>,
+) -> bool {
     let Some(fr) = full_ring else {
         return false;
     };
-    let boots_text = if redact {
+    let mut boots_text = if redact {
         redact_text_lines(&fr.boots_txt, redact_ctx)
     } else {
         fr.boots_txt
     };
+    if redact_net {
+        boots_text = redact_network_text(&boots_text);
+    }
     let ring_entry = format!("{archive_root}/raw/blackbox_full.ring");
     let boots_entry = format!("{archive_root}/raw/blackbox_boots.txt");
     entries.retain(|(p, _)| p != &ring_entry && p != &boots_entry);
@@ -658,18 +682,101 @@ pub(crate) fn is_nested_tarball_artifact(rel_slash: &str) -> bool {
     lower.ends_with(".tar.gz") || lower.ends_with(".tgz") || lower.ends_with(".zip")
 }
 
-#[allow(clippy::too_many_arguments)]
+const DEFAULT_BUNDLE_REDACTION_NOTICE_HEADER: &str = "hwbox bundle --redact omitted raw artifacts that embed plaintext hardware serial numbers or could not be safely decompressed/redacted:\n";
+const DEFAULT_BUNDLE_REDACT_NET_NOTICE_HEADER: &str =
+    "hwbox bundle --redact-net omitted raw artifacts that could not be safely decompressed/redacted:\n";
+
+fn format_redaction_notice(
+    notice_header: Option<&str>,
+    omitted_paths: &[String],
+    redact: bool,
+    redact_net: bool,
+    redact_ctx: &RedactionContext,
+) -> String {
+    let default_hdr = if redact {
+        DEFAULT_BUNDLE_REDACTION_NOTICE_HEADER
+    } else {
+        DEFAULT_BUNDLE_REDACT_NET_NOTICE_HEADER
+    };
+    let hdr = notice_header.unwrap_or(default_hdr);
+    let mut notice = String::from(hdr);
+    if !notice.ends_with('\n') {
+        notice.push('\n');
+    }
+    for p in omitted_paths {
+        let mut clean = if redact {
+            redact_ctx.scrub_text(p)
+        } else {
+            p.clone()
+        };
+        if redact_net {
+            clean = redact_network_text(&clean);
+        }
+        notice.push_str("- ");
+        notice.push_str(&clean);
+        notice.push('\n');
+    }
+    notice
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
 pub(crate) fn append_incident_entries(
     prefix: &str,
-    mut inc: LoadedIncidentBundleInput,
+    inc: LoadedIncidentBundleInput,
     doc_report: &DoctorReport,
     state_dir: &Path,
     redact: bool,
     redact_ctx: &RedactionContext,
     entries: &mut Vec<(String, Vec<u8>)>,
 ) -> Result<AppendIncidentOutcome, String> {
-    let report_bytes = if redact {
-        redact_report_json_with_ctx(&mut inc.report_val, redact_ctx);
+    append_incident_entries_with_notice_header(
+        prefix, inc, doc_report, state_dir, redact, redact_ctx, None, entries,
+    )
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn append_incident_entries_with_notice_header(
+    prefix: &str,
+    inc: LoadedIncidentBundleInput,
+    doc_report: &DoctorReport,
+    state_dir: &Path,
+    redact: bool,
+    redact_ctx: &RedactionContext,
+    notice_header: Option<&str>,
+    entries: &mut Vec<(String, Vec<u8>)>,
+) -> Result<AppendIncidentOutcome, String> {
+    append_incident_entries_with_options(
+        prefix,
+        inc,
+        doc_report,
+        state_dir,
+        redact,
+        false,
+        redact_ctx,
+        notice_header,
+        entries,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_incident_entries_with_options(
+    prefix: &str,
+    mut inc: LoadedIncidentBundleInput,
+    doc_report: &DoctorReport,
+    state_dir: &Path,
+    redact: bool,
+    redact_net: bool,
+    redact_ctx: &RedactionContext,
+    notice_header: Option<&str>,
+    entries: &mut Vec<(String, Vec<u8>)>,
+) -> Result<AppendIncidentOutcome, String> {
+    let report_bytes = if redact || redact_net {
+        if redact {
+            redact_report_json_with_ctx(&mut inc.report_val, redact_ctx);
+        }
+        if redact_net {
+            redact_network_json(&mut inc.report_val);
+        }
         let mut bytes = serde_json::to_vec_pretty(&inc.report_val)
             .map_err(|e| format!("failed to serialize redacted report: {e}"))?;
         bytes.push(b'\n');
@@ -686,11 +793,14 @@ pub(crate) fn append_incident_entries(
         doctor_report: doc_report,
         show_frames: Some(15),
     });
-    let summary_text = if redact {
+    let mut summary_text = if redact {
         redact_text_lines(&summary_raw, redact_ctx)
     } else {
         summary_raw
     };
+    if redact_net {
+        summary_text = redact_network_text(&summary_text);
+    }
     entries.push((format!("{prefix}/SUMMARY.txt"), summary_text.into_bytes()));
 
     let mut omitted_redaction_paths: Vec<String> = Vec::new();
@@ -723,8 +833,8 @@ pub(crate) fn append_incident_entries(
                     full_path.display()
                 )
             })?;
-        if redact {
-            match redact_raw_artifact(&rel_slash, &data, redact_ctx) {
+        if redact || redact_net {
+            match redact_raw_artifact_with_net(&rel_slash, &data, redact, redact_net, redact_ctx) {
                 Some(redacted) => data = redacted,
                 None => {
                     omitted_redaction_paths.push(format!("raw/{rel_slash}"));
@@ -735,16 +845,15 @@ pub(crate) fn append_incident_entries(
         entries.push((format!("{prefix}/raw/{rel_slash}"), data));
     }
 
-    if redact && !omitted_redaction_paths.is_empty() {
+    if (redact || redact_net) && !omitted_redaction_paths.is_empty() {
         omitted_redaction_paths.sort();
-        let mut notice = String::from(
-            "hwbox bundle --redact omitted raw artifacts that embed plaintext hardware serial numbers or could not be safely decompressed/redacted:\n",
+        let notice = format_redaction_notice(
+            notice_header,
+            &omitted_redaction_paths,
+            redact,
+            redact_net,
+            redact_ctx,
         );
-        for p in &omitted_redaction_paths {
-            notice.push_str("- ");
-            notice.push_str(p);
-            notice.push('\n');
-        }
         entries.push((
             format!("{prefix}/REDACTION_NOTICE.txt"),
             notice.into_bytes(),
@@ -758,7 +867,7 @@ pub(crate) fn append_incident_entries(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub(crate) fn append_common_support_entries(
     archive_root: &str,
     cfg: &HwboxConfig,
@@ -769,11 +878,39 @@ pub(crate) fn append_common_support_entries(
     redact_ctx: &RedactionContext,
     entries: &mut Vec<(String, Vec<u8>)>,
 ) -> Result<(), String> {
+    append_common_support_entries_with_net(
+        archive_root,
+        cfg,
+        store,
+        doc_report,
+        status_ts_s,
+        redact,
+        false,
+        redact_ctx,
+        entries,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_common_support_entries_with_net(
+    archive_root: &str,
+    cfg: &HwboxConfig,
+    store: &IncidentStore,
+    doc_report: &DoctorReport,
+    status_ts_s: i64,
+    redact: bool,
+    redact_net: bool,
+    redact_ctx: &RedactionContext,
+    entries: &mut Vec<(String, Vec<u8>)>,
+) -> Result<(), String> {
     // doctor.json (strictly zero-subprocess AND zero-secret-read: never opens psk_file)
     let mut doc_val = serde_json::to_value(doc_report)
         .map_err(|e| format!("failed to serialize doctor report: {e}"))?;
     if redact {
         redact_json_recursive(&mut doc_val, redact_ctx);
+    }
+    if redact_net {
+        redact_network_json(&mut doc_val);
     }
     let mut doc_bytes = serde_json::to_vec_pretty(&doc_val)
         .map_err(|e| format!("failed to format doctor.json: {e}"))?;
@@ -788,20 +925,23 @@ pub(crate) fn append_common_support_entries(
     if redact {
         redact_json_recursive(&mut api_val, redact_ctx);
     }
+    if redact_net {
+        redact_network_json(&mut api_val);
+    }
     let mut api_bytes = serde_json::to_vec_pretty(&api_val)
         .map_err(|e| format!("failed to format api_status.json: {e}"))?;
     api_bytes.push(b'\n');
     entries.push((format!("{archive_root}/api_status.json"), api_bytes));
 
     // config_redacted.toml (ABSOLUTE ZERO-PSK RULE: NEVER reads or embeds psk_file contents!)
-    let config_toml = render_sanitized_config_toml(cfg, redact, redact_ctx);
+    let config_toml = render_sanitized_config_toml(cfg, redact, redact_net, redact_ctx);
     entries.push((
         format!("{archive_root}/config_redacted.toml"),
         config_toml.into_bytes(),
     ));
 
-    // providers_redacted/*.toml (NEVER reads psk_file; scrubs secrets always & host/serial under --redact)
-    for (fname, content) in collect_sanitized_provider_tomls(cfg, redact, redact_ctx) {
+    // providers_redacted/*.toml (NEVER reads psk_file; scrubs secrets always & host/serial/net under flags)
+    for (fname, content) in collect_sanitized_provider_tomls(cfg, redact, redact_net, redact_ctx) {
         entries.push((
             format!("{archive_root}/providers_redacted/{fname}"),
             content.into_bytes(),
@@ -1003,29 +1143,33 @@ fn create_single_incident_bundle(
     let doc_report = run_doctor_no_secret_read(cfg, sysfs);
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
 
-    let _ = append_incident_entries(
+    let _ = append_incident_entries_with_options(
         &incident_id,
         inc,
         &doc_report,
         store.state_dir(),
         opts.redact,
+        opts.redact_net,
         &redact_ctx,
+        None,
         &mut entries,
     )?;
-    append_common_support_entries(
+    append_common_support_entries_with_net(
         &incident_id,
         cfg,
         &store,
         &doc_report,
         created_at_s,
         opts.redact,
+        opts.redact_net,
         &redact_ctx,
         &mut entries,
     )?;
-    let full_ring_included = append_full_ring_entries(
+    let full_ring_included = append_full_ring_entries_with_net(
         &incident_id,
         full_ring,
         opts.redact,
+        opts.redact_net,
         &redact_ctx,
         &mut entries,
     );
@@ -1166,10 +1310,11 @@ fn create_multi_incident_bundle(
         });
     }
 
-    let full_ring_included = append_full_ring_entries(
+    let full_ring_included = append_full_ring_entries_with_net(
         &archive_root,
         full_ring,
         opts.redact,
+        opts.redact_net,
         &redact_ctx,
         &mut entries,
     );
@@ -1200,6 +1345,9 @@ fn create_multi_incident_bundle(
                 Value::String("REDACTED-HOST".to_string()),
             );
         }
+    }
+    if opts.redact_net {
+        redact_network_json(&mut index_val);
     }
     let mut index_json_bytes = serde_json::to_vec_pretty(&index_val)
         .map_err(|e| format!("failed to format index.json: {e}"))?;
@@ -1274,24 +1422,28 @@ fn create_multi_incident_bundle(
             }
         }
     }
-    let index_txt_final = if opts.redact {
+    let mut index_txt_final = if opts.redact {
         redact_text_lines(&index_txt, &redact_ctx)
     } else {
         index_txt
     };
+    if opts.redact_net {
+        index_txt_final = redact_network_text(&index_txt_final);
+    }
     entries.push((
         format!("{archive_root}/INDEX.txt"),
         index_txt_final.into_bytes(),
     ));
 
     // 3. Common support files at root
-    append_common_support_entries(
+    append_common_support_entries_with_net(
         &archive_root,
         cfg,
         &store,
         &doc_report,
         newest_ts_s,
         opts.redact,
+        opts.redact_net,
         &redact_ctx,
         &mut entries,
     )?;
@@ -1299,13 +1451,15 @@ fn create_multi_incident_bundle(
     // 4. Individual incidents under <root>/incidents/<id>/
     for item in loaded {
         let inc_prefix = format!("{archive_root}/incidents/{}", item.incident_id);
-        let _ = append_incident_entries(
+        let _ = append_incident_entries_with_options(
             &inc_prefix,
             item,
             &doc_report,
             store.state_dir(),
             opts.redact,
+            opts.redact_net,
             &redact_ctx,
+            None,
             &mut entries,
         )?;
     }
@@ -1690,6 +1844,9 @@ fn create_live_bundle(
             );
         }
     }
+    if opts.redact_net {
+        redact_network_json(&mut live_val);
+    }
     let mut live_report_bytes = serde_json::to_vec_pretty(&live_val)
         .map_err(|e| format!("failed to format live_report.json: {e}"))?;
     live_report_bytes.push(b'\n');
@@ -1706,11 +1863,14 @@ fn create_live_bundle(
         live.idle_poll_applied,
         opts.redact,
     );
-    let live_summary = if opts.redact {
+    let mut live_summary = if opts.redact {
         redact_text_lines(&live_summary_raw, &redact_ctx)
     } else {
         live_summary_raw
     };
+    if opts.redact_net {
+        live_summary = redact_network_text(&live_summary);
+    }
 
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     entries.push((
@@ -1723,20 +1883,32 @@ fn create_live_bundle(
     ));
 
     if let Some(ref kmsg_txt) = live.live_kmsg_tail {
-        let data = if opts.redact {
-            redact_text_lines(kmsg_txt, &redact_ctx).into_bytes()
+        let mut text = if opts.redact {
+            redact_text_lines(kmsg_txt, &redact_ctx)
         } else {
-            kmsg_txt.as_bytes().to_vec()
+            kmsg_txt.clone()
         };
-        entries.push((format!("{archive_root}/raw/live_kernel_tail.log"), data));
+        if opts.redact_net {
+            text = redact_network_text(&text);
+        }
+        entries.push((
+            format!("{archive_root}/raw/live_kernel_tail.log"),
+            text.into_bytes(),
+        ));
     }
     if let Some(ref mce_txt) = live.mcelog_tail {
-        let data = if opts.redact {
-            redact_text_lines(mce_txt, &redact_ctx).into_bytes()
+        let mut text = if opts.redact {
+            redact_text_lines(mce_txt, &redact_ctx)
         } else {
-            mce_txt.as_bytes().to_vec()
+            mce_txt.clone()
         };
-        entries.push((format!("{archive_root}/raw/mcelog_tail.log"), data));
+        if opts.redact_net {
+            text = redact_network_text(&text);
+        }
+        entries.push((
+            format!("{archive_root}/raw/mcelog_tail.log"),
+            text.into_bytes(),
+        ));
     }
     if !live.live_tail_ring_bytes.is_empty() {
         entries.push((
@@ -1746,20 +1918,22 @@ fn create_live_bundle(
     }
 
     let store = IncidentStore::new(cfg.state_dir.clone(), cfg.retention_max_incidents);
-    append_common_support_entries(
+    append_common_support_entries_with_net(
         &archive_root,
         cfg,
         &store,
         &live.doc_report,
         now_s,
         opts.redact,
+        opts.redact_net,
         &redact_ctx,
         &mut entries,
     )?;
-    let full_ring_included = append_full_ring_entries(
+    let full_ring_included = append_full_ring_entries_with_net(
         &archive_root,
         full_ring,
         opts.redact,
+        opts.redact_net,
         &redact_ctx,
         &mut entries,
     );
@@ -2134,7 +2308,12 @@ pub(crate) fn sanitize_filename_component(raw: &str) -> String {
 ///
 /// ABSOLUTE ZERO-PSK RULE: NEVER opens or reads `cfg.remote_udp.psk_file` under ANY flag
 /// (including `--raw-id`); emits ONLY `symlink_metadata` status (path, existence, file type, mode).
-fn render_sanitized_config_toml(cfg: &HwboxConfig, redact: bool, ctx: &RedactionContext) -> String {
+fn render_sanitized_config_toml(
+    cfg: &HwboxConfig,
+    redact: bool,
+    redact_net: bool,
+    ctx: &RedactionContext,
+) -> String {
     let mut sanitized = cfg.clone();
     // Always clear psk_file before serialization so its metadata is emitted explicitly below.
     let psk_path = sanitized.remote_udp.psk_file.take();
@@ -2151,6 +2330,9 @@ fn render_sanitized_config_toml(cfg: &HwboxConfig, redact: bool, ctx: &Redaction
     if redact {
         body = redact_text_lines(&body, ctx);
     }
+    if redact_net {
+        body = redact_network_text(&body);
+    }
 
     let mut out = String::from(
         "# Sanitized hwbox effective configuration (PSK/secret contents are NEVER bundled)\n",
@@ -2162,11 +2344,14 @@ fn render_sanitized_config_toml(cfg: &HwboxConfig, redact: bool, ctx: &Redaction
 
     if let Some(ref p) = psk_path {
         let meta_desc = describe_psk_metadata_without_reading(p);
-        let path_disp = if redact {
+        let mut path_disp = if redact {
             ctx.scrub_text(&p.to_string_lossy())
         } else {
             p.to_string_lossy().to_string()
         };
+        if redact_net {
+            path_disp = redact_network_text(&path_disp);
+        }
         out.push_str(&format!(
             "# remote_udp.psk_file = \"{}\" ({meta_desc}; contents NEVER read or bundled)\n",
             path_disp.replace('\\', "\\\\").replace('"', "\\\"")
@@ -2209,6 +2394,7 @@ fn describe_psk_metadata_without_reading(path: &Path) -> String {
 fn collect_sanitized_provider_tomls(
     cfg: &HwboxConfig,
     redact: bool,
+    redact_net: bool,
     ctx: &RedactionContext,
 ) -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -2232,6 +2418,9 @@ fn collect_sanitized_provider_tomls(
         let mut clean = scrub_secret_toml_lines(&raw);
         if redact {
             clean = redact_text_lines(&clean, ctx);
+        }
+        if redact_net {
+            clean = redact_network_text(&clean);
         }
         if !clean.ends_with('\n') {
             clean.push('\n');
@@ -2376,12 +2565,24 @@ fn is_protected_schema_key(key_lower: &str) -> bool {
             | "status"
             | "kind"
             | "relative_dir"
+            | "id"
             | "incident_id"
             | "boot_id"
             | "prev_boot_id"
+            | "sha256"
+            | "generated_at"
             | "generated_at_utc"
             | "captured_at_utc"
             | "checked_at_utc"
+            | "first_seen_at"
+            | "last_seen_at"
+            | "start_utc"
+            | "end_utc"
+            | "tail_wall_utc"
+            | "prev_boot_start_utc"
+            | "prev_boot_end_utc"
+            | "curr_boot_start_utc"
+            | "pcie_bdf"
             | "arch"
             | "lockdown"
             | "provider_kind"
@@ -2479,7 +2680,11 @@ fn harvest_serials_from_raw_binary(rel_slash: &str, bytes: &[u8], out: &mut Vec<
     }
 }
 
-fn redact_wtmp_recent_json(data: &[u8], ctx: &RedactionContext) -> Option<Vec<u8>> {
+fn redact_wtmp_recent_json(
+    data: &[u8],
+    redact_net: bool,
+    ctx: &RedactionContext,
+) -> Option<Vec<u8>> {
     let mut val: Value = serde_json::from_slice(data).ok()?;
     if let Some(arr) = val.as_array_mut() {
         for item in arr.iter_mut() {
@@ -2509,29 +2714,79 @@ fn redact_wtmp_recent_json(data: &[u8], ctx: &RedactionContext) -> Option<Vec<u8
         }
     }
     redact_json_recursive(&mut val, ctx);
+    if redact_net {
+        redact_network_json(&mut val);
+    }
     let mut bytes = serde_json::to_vec_pretty(&val).ok()?;
     bytes.push(b'\n');
     Some(bytes)
 }
 
+#[cfg(test)]
 fn redact_raw_artifact(rel_path: &str, data: &[u8], ctx: &RedactionContext) -> Option<Vec<u8>> {
+    redact_raw_artifact_with_net(rel_path, data, true, false, ctx)
+}
+
+pub(crate) fn redact_raw_artifact_with_net(
+    rel_path: &str,
+    data: &[u8],
+    redact: bool,
+    redact_net: bool,
+    ctx: &RedactionContext,
+) -> Option<Vec<u8>> {
     let lower = rel_path.to_ascii_lowercase();
     if lower == "wtmp_recent.json" || lower.ends_with("/wtmp_recent.json") {
-        if let Some(redacted) = redact_wtmp_recent_json(data, ctx) {
-            return Some(redacted);
+        if redact {
+            if let Some(redacted) = redact_wtmp_recent_json(data, redact_net, ctx) {
+                return Some(redacted);
+            }
+        } else if redact_net {
+            if let Ok(mut val) = serde_json::from_slice::<Value>(data) {
+                redact_network_json(&mut val);
+                let mut bytes = serde_json::to_vec_pretty(&val).ok()?;
+                bytes.push(b'\n');
+                return Some(bytes);
+            }
         }
     }
-    let is_pstore_text =
-        lower.contains("pstore/") && (lower.contains("dmesg-") || lower.contains("console-"));
+    let is_pstore_text = lower.contains("pstore/")
+        && !lower.ends_with(".z")
+        && !lower.ends_with(".enc.z")
+        && !lower.ends_with(".bin")
+        && !data.contains(&0);
+    let is_json = lower.ends_with(".json");
     let is_plain_text = lower.ends_with(".log")
         || lower.ends_with(".txt")
-        || lower.ends_with(".json")
+        || is_json
         || lower.ends_with(".toml")
-        || (is_pstore_text && !lower.ends_with(".z"));
+        || lower.ends_with(".md")
+        || lower.ends_with(".csv")
+        || lower.ends_with(".html")
+        || is_pstore_text;
+
+    if is_json && redact_net {
+        if let Ok(mut val) = serde_json::from_slice::<Value>(data) {
+            if redact {
+                redact_json_recursive(&mut val, ctx);
+            }
+            redact_network_json(&mut val);
+            let mut bytes = serde_json::to_vec_pretty(&val).ok()?;
+            bytes.push(b'\n');
+            return Some(bytes);
+        }
+    }
 
     if is_plain_text {
         let text = String::from_utf8_lossy(data);
-        return Some(redact_text_lines(&text, ctx).into_bytes());
+        let mut out = if redact {
+            redact_text_lines(&text, ctx)
+        } else {
+            text.into_owned()
+        };
+        if redact_net {
+            out = redact_network_text(&out);
+        }
+        return Some(out.into_bytes());
     }
 
     if lower.ends_with(".enc.z") || lower.ends_with(".z") {
@@ -2541,7 +2796,14 @@ fn redact_raw_artifact(rel_path: &str, data: &[u8], ctx: &RedactionContext) -> O
             && decompressed.len() <= MAX_ZLIB_REDACT_BYTES
         {
             let text = String::from_utf8_lossy(&decompressed);
-            let redacted = redact_text_lines(&text, ctx);
+            let mut redacted = if redact {
+                redact_text_lines(&text, ctx)
+            } else {
+                text.into_owned()
+            };
+            if redact_net {
+                redacted = redact_network_text(&redacted);
+            }
             let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
             if enc.write_all(redacted.as_bytes()).is_ok() {
                 if let Ok(recompressed) = enc.finish() {
@@ -4746,5 +5008,109 @@ enabled = true
         assert_eq!(parsed[0]["ut_user"], "REDACTED-USER");
         assert_eq!(parsed[0]["ut_host"], "REDACTED-HOST");
         assert_eq!(parsed[1]["ut_user"], "reboot");
+    }
+
+    #[test]
+    fn redact_net_raw_artifacts_and_custom_notice_header() {
+        let ctx = RedactionContext::from_multiple(&[], &["node-alpha".to_string()], &[]);
+        for ext in ["md", "csv", "html"] {
+            let input = b"node-alpha src=192.0.2.55 fe80::1%eth0 mac=aa:bb:cc:dd:ee:ff\n";
+            let out =
+                redact_raw_artifact_with_net(&format!("report.{ext}"), input, true, true, &ctx)
+                    .expect("redacted text artifact");
+            let text = String::from_utf8(out).expect("utf8");
+            assert_eq!(
+                text,
+                "REDACTED-HOST src=REDACTED-IP REDACTED-IP mac=REDACTED-MAC\n"
+            );
+        }
+
+        // JSON raw artifact under redact_net preserves protected keys like pcie_bdf/sha256/kernel.
+        let raw_json = serde_json::to_vec(&json!({
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "pcie_bdf": "0000:01:00.0",
+            "first_seen_at": "2026-12-22T09:40:51Z",
+            "kernel": "4.18.0-553.el8_10.x86_64",
+            "note": "node-alpha peer 203.0.113.9:51400"
+        }))
+        .unwrap();
+        let redacted_json =
+            redact_raw_artifact_with_net("extra.json", &raw_json, false, true, &ctx)
+                .expect("redacted json");
+        let parsed: Value = serde_json::from_slice(&redacted_json).expect("valid json");
+        assert_eq!(parsed["pcie_bdf"], "0000:01:00.0");
+        assert_eq!(parsed["kernel"], "4.18.0-553.el8_10.x86_64");
+        assert_eq!(parsed["note"], "node-alpha peer REDACTED-IP:51400");
+
+        // Zlib-compressed raw log is scrubbed under redact_net.
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(b"mac=0c:42:a1:12:34:56 ip=198.51.100.8\n")
+            .unwrap();
+        let compressed = enc.finish().unwrap();
+        let out_z =
+            redact_raw_artifact_with_net("pstore/dmesg-1.enc.z", &compressed, false, true, &ctx)
+                .expect("redacted zlib");
+        let mut dec = ZlibDecoder::new(out_z.as_slice());
+        let mut dec_text = String::new();
+        dec.read_to_string(&mut dec_text).unwrap();
+        assert_eq!(dec_text, "mac=REDACTED-MAC ip=REDACTED-IP\n");
+
+        // Custom vs default redaction notice headers & path redaction.
+        let omitted = vec!["raw/node-alpha-192.0.2.10-corrupt.enc.z".to_string()];
+        let default_notice = format_redaction_notice(None, &omitted, true, true, &ctx);
+        assert!(default_notice.starts_with("hwbox bundle --redact "));
+        assert!(default_notice.contains("raw/REDACTED-HOST-REDACTED-IP-corrupt.enc.z"));
+        let net_only_notice = format_redaction_notice(None, &omitted, false, true, &ctx);
+        assert!(net_only_notice.starts_with("hwbox bundle --redact-net "));
+        assert!(net_only_notice.contains("raw/node-alpha-REDACTED-IP-corrupt.enc.z"));
+        let grab_notice = format_redaction_notice(
+            Some("hwbox grab --redact omitted:"),
+            &omitted,
+            true,
+            true,
+            &ctx,
+        );
+        assert!(grab_notice.starts_with(
+            "hwbox grab --redact omitted:\n- raw/REDACTED-HOST-REDACTED-IP-corrupt.enc.z\n"
+        ));
+        assert!(!grab_notice.contains("hwbox bundle --redact"));
+
+        // Non-dmesg/console pstore text files (e.g. pmsg-ramoops-0) are scrubbed by both flags.
+        let pmsg = b"pmsg from 192.0.2.99 mac bc:bf:2e:11:22:33 host node-alpha\n";
+        let scrubbed_pmsg =
+            redact_raw_artifact_with_net("pstore/pmsg-ramoops-0", pmsg, true, true, &ctx)
+                .expect("pmsg scrubbed");
+        let pmsg_txt = String::from_utf8(scrubbed_pmsg).unwrap();
+        assert_eq!(
+            pmsg_txt,
+            "pmsg from REDACTED-IP mac REDACTED-MAC host REDACTED-HOST\n"
+        );
+        // Binary pstore payload containing NUL bytes is not misclassified as lossy UTF-8 text.
+        assert_eq!(
+            redact_raw_artifact_with_net(
+                "pstore/raw-blob-0",
+                b"\x00\x01\x02binary",
+                true,
+                true,
+                &ctx
+            ),
+            Some(b"\x00\x01\x02binary".to_vec())
+        );
+    }
+
+    #[test]
+    fn parse_bundle_args_supports_redact_net() {
+        let args = vec![
+            "--live".to_string(),
+            "--redact-net".to_string(),
+            "--no-collect".to_string(),
+        ];
+        let parsed = parse_bundle_args(&args)
+            .expect("parse ok")
+            .expect("some parsed args");
+        assert!(parsed.live);
+        assert!(parsed.redact);
+        assert!(parsed.redact_net);
+        assert!(parsed.no_collect);
     }
 }

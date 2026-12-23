@@ -16,6 +16,8 @@ case "${1:-}" in
         rmdir /etc/systemd/system/hwbox-watch.service.d 2>/dev/null || true
         rmdir /etc/systemd/system/hwbox-collect.service.d 2>/dev/null || true
         rmdir /etc/systemd/system/hwbox-receiver.service.d 2>/dev/null || true
+        rm -f /etc/systemd/journald.conf.d/60-hwbox-persistent.conf
+        rmdir /etc/systemd/journald.conf.d 2>/dev/null || true
         ;;
     upgrade|failed-upgrade)
         ;;
