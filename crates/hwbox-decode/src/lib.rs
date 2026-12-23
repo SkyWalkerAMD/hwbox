@@ -29,5 +29,6 @@ pub mod taint;
 pub mod time_window;
 pub mod timeline;
 pub mod turbostat;
+pub mod tzif;
 pub mod watchdog;
 pub mod wtmp;

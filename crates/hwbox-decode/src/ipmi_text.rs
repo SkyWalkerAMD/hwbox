@@ -161,9 +161,15 @@ fn extract_description_and_assertion(cols: &[&str]) -> (String, bool) {
     }
 
     // 5-column `ipmitool sel list` output where Assertion column may be omitted.
+    // Trim trailing whitespace and ')' so variants like "(deasserted)" or "(Deasserted) " are
+    // classified as deasserted recovery transitions rather than active faults.
     let desc = cols[4];
     let lower = desc.to_ascii_lowercase();
-    let assertion = !lower.ends_with("deasserted");
+    let trimmed = lower.trim_end_matches(|c: char| c.is_whitespace() || c == ')' || c == ']');
+    let assertion = match trimmed.strip_suffix("deasserted") {
+        Some(prefix) => matches!(prefix.chars().next_back(), Some(c) if c.is_alphanumeric()),
+        None => true,
+    };
     (desc.to_string(), assertion)
 }
 
@@ -814,5 +820,28 @@ Unable to establish IPMI v2 / RMCP+ session
         assert_eq!(parsed.len(), 1);
         assert!(!parsed[0].sensor.contains('\x07'));
         assert!(!parsed[0].description.contains('\x1b'));
+    }
+
+    #[test]
+    fn five_column_fallback_filters_parenthesized_and_mixed_case_deasserted() {
+        let sample = "\
+  1 | 12/22/2026 | 17:40:51 | Temperature CPU1_Temp | Upper Critical going high (deasserted)
+  2 | 12/22/2026 | 17:40:52 | Temperature CPU1_Temp | Upper Critical going high (Deasserted)  
+  3 | 12/22/2026 | 17:40:53 | Power Supply PS1 | Power Supply AC lost Deasserted
+  4 | 12/22/2026 | 17:40:54 | Temperature CPU3_Temp | Upper Critical going high [deasserted]
+  5 | 12/22/2026 | 17:40:55 | Temperature CPU3_Temp | Upper Critical going high [Deasserted]  
+  6 | 12/22/2026 | 17:40:56 | Temperature CPU1_Temp | Upper Critical going high (Asserted)
+  7 | 12/22/2026 | 17:40:57 | Temperature CPU1_Temp | Upper Critical going high
+";
+        let parsed = parse_ipmitool_sel_elist(sample);
+        assert_eq!(
+            parsed.len(),
+            2,
+            "expected only asserted entries: {parsed:?}"
+        );
+        assert_eq!(parsed[0].record_id, "6");
+        assert!(parsed[0].assertion);
+        assert_eq!(parsed[1].record_id, "7");
+        assert!(parsed[1].assertion);
     }
 }

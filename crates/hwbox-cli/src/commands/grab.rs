@@ -30,8 +30,10 @@ use hwbox_proto::neutral::{
     neutral_redaction_notice_header, neutral_summary_title, scrub_brand_tokens_for_neutral_mode,
     scrub_json_for_neutral_mode, validate_neutral_root,
 };
+use hwbox_proto::redact_net::{redact_network_json, redact_network_text};
 use hwbox_proto::report::{
-    BundleIndexEntry, GrabManifestV1, GrabResultV1, HistoryPattern, GRAB_MANIFEST_SCHEMA_VERSION,
+    BundleIndexEntry, GrabManifestV1, GrabResultV1, HistoryPattern, IncidentReport, LiveSnapshotV1,
+    GRAB_MANIFEST_SCHEMA_VERSION,
 };
 use hwbox_proto::truncation::{parse_max_archive_bytes, TruncationReportV1};
 use hwbox_proto::PRODUCT_VERSION;
@@ -40,17 +42,18 @@ use serde_json::Value;
 use crate::archive_budget::{enforce_archive_budget, BudgetError};
 use crate::archive_writer::{build_deterministic_archive, ArchiveFormat};
 use crate::commands::analyze::{
-    format_duration_human, format_kernel_cmdline_flags, format_software_fault_line,
-    format_userspace_crashes_line,
+    decode_valid_frames_from_bytes, format_duration_human, format_kernel_cmdline_flags,
+    format_software_fault_line, format_userspace_crashes_line,
 };
 use crate::commands::bundle::{
-    append_common_support_entries, append_full_ring_entries, append_incident_entries,
-    capture_live_bundle_data_filtered, collect_doctor_warnings, extra_hostnames_for_redaction,
-    format_blackbox_tail_block, harvest_incident_binary_serials, incident_sdc_label,
-    load_full_ring_if_requested, load_incident_bundle_input, redact_json_recursive,
-    redact_text_lines, reject_symlink_dir_and_ancestors, reject_symlink_output_and_parent,
-    render_live_summary, sanitize_single_line, LiveCaptureBundleData, LoadedIncidentBundleInput,
-    RedactionContext, MAX_LAST_N,
+    append_common_support_entries_with_net, append_full_ring_entries_with_net,
+    append_incident_entries_with_options, capture_live_bundle_data_filtered,
+    collect_doctor_warnings, extra_hostnames_for_redaction, format_blackbox_tail_block,
+    harvest_incident_binary_serials, incident_sdc_label, load_full_ring_if_requested,
+    load_incident_bundle_input, redact_json_recursive, redact_text_lines,
+    reject_symlink_dir_and_ancestors, reject_symlink_output_and_parent, render_live_summary,
+    sanitize_single_line, LiveCaptureBundleData, LoadedIncidentBundleInput, RedactionContext,
+    MAX_LAST_N,
 };
 use crate::commands::collect::{read_boot_id, run_collect_with_diagnostics, CollectOutcome};
 use crate::commands::doctor::DoctorCheck;
@@ -59,10 +62,14 @@ use crate::config::HwboxConfig;
 use crate::context_ingest::{
     load_context_from_arg, render_context_json_bytes, render_context_summary_lines,
 };
+use crate::diagnosis_export::{
+    extract_telemetry_rows, render_diagnosis_md, render_telemetry_tail_csv, ReportLang,
+};
 use crate::forensics::{
     parse_collectors_arg, parse_since_boots, parse_since_days, parse_since_utc, parse_timeout_ms,
     parse_until_utc, run_diagnostics_with_clock, validate_time_window_bounds,
 };
+use crate::report_html::render_report_html;
 use crate::store::{format_utc_iso8601, format_utc_timestamp, IncidentStore};
 
 const MAX_WTMP_BOOT_HISTORY_RECORDS: usize = 15;
@@ -84,6 +91,11 @@ pub struct GrabOptions {
     /// prompts interactively on TTY (unless `--yes`/`--json`/`--quiet`), else falls back to
     /// `cfg.bundle.default_redact`.
     pub redact: Option<bool>,
+    /// Opt-in MAC/IPv4/IPv6 redaction (`--redact-net`; OR'd with `cfg.bundle.default_redact_net`).
+    pub redact_net: bool,
+    /// Optional human-readable report language (`--lang <zh|en>`); when `None`, falls back to
+    /// `cfg.bundle.default_lang`.
+    pub lang: Option<ReportLang>,
     /// Skip interactive redact prompt (`-y`, `--yes`).
     pub yes: bool,
     /// Explicit archive format (`--format <tar.gz|tgz|zip>`). When `None`, inferred from
@@ -129,7 +141,7 @@ struct ParsedGrabArgs {
 const GRAB_USAGE: &str =
     "Usage: hwbox grab (aliases: pack, log) [-o|--out <out.tar.gz|out.zip>] [--format <tar.gz|tgz|zip>]\n\
                           \x20                 [--fast | --full] [--last <0..10>] [--no-full-ring] [--no-collect]\n\
-                          \x20                 [--redact | --raw-id | --raw] [-y | --yes]\n\
+                          \x20                 [--redact | --raw-id | --raw] [--redact-net] [--lang <zh|en>] [-y | --yes]\n\
                           \x20                 [--history | --include-pre-install | --no-history]\n\
                           \x20                 [--since-boots <1..50>] [--since-days <1..365>]\n\
                           \x20                 [--since-utc <RFC3339>] [--until-utc <RFC3339>]\n\
@@ -161,6 +173,8 @@ fn parse_grab_args(args: &[String]) -> Result<Option<ParsedGrabArgs>, String> {
     let mut raw_id_flag = false;
     let mut raw_id_explicit = false;
     let mut raw_alias_used = false;
+    let mut redact_net = false;
+    let mut lang: Option<ReportLang> = None;
     let mut yes = false;
     let mut format: Option<ArchiveFormat> = None;
     let mut fast = false;
@@ -190,6 +204,16 @@ fn parse_grab_args(args: &[String]) -> Result<Option<ParsedGrabArgs>, String> {
             no_collect = true;
         } else if arg == "--redact" {
             redact_flag = true;
+        } else if arg == "--redact-net" {
+            redact_net = true;
+        } else if let Some(val) = arg.strip_prefix("--lang=") {
+            lang = Some(ReportLang::parse(val)?);
+        } else if arg == "--lang" {
+            i += 1;
+            let val = args.get(i).ok_or_else(|| {
+                "invalid --lang: invalid_lang: --lang requires <zh|en>".to_string()
+            })?;
+            lang = Some(ReportLang::parse(val)?);
         } else if arg == "--raw-id" {
             raw_id_flag = true;
             raw_id_explicit = true;
@@ -438,6 +462,8 @@ fn parse_grab_args(args: &[String]) -> Result<Option<ParsedGrabArgs>, String> {
             no_full_ring,
             no_collect,
             redact,
+            redact_net,
+            lang,
             yes,
             format,
             fast,
@@ -1005,6 +1031,7 @@ fn render_terminal_card(
     doc_warnings: &[&DoctorCheck],
     archive_format: ArchiveFormat,
     redact: bool,
+    redact_net: bool,
     is_neutral: bool,
     redact_ctx: &RedactionContext,
 ) -> String {
@@ -1167,6 +1194,9 @@ fn render_terminal_card(
     } else {
         body
     };
+    if redact_net {
+        out = redact_network_text(&out);
+    }
     if is_neutral {
         out = scrub_brand_tokens_for_neutral_mode(&out);
     }
@@ -1262,6 +1292,10 @@ pub fn execute_grab_with(
         ));
     }
     let redact = opts.redact.unwrap_or(cfg.bundle.default_redact);
+    let redact_net = opts.redact_net || cfg.bundle.default_redact_net;
+    let effective_lang = opts
+        .lang
+        .unwrap_or_else(|| ReportLang::parse(&cfg.bundle.default_lang).unwrap_or_default());
     let full_ring_requested = !opts.no_full_ring && (opts.full || cfg.bundle.default_full_ring);
 
     // Early guard for explicit -o OR resolved default_output_dir before any state mutation.
@@ -1456,19 +1490,52 @@ pub fn execute_grab_with(
     }
 
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let grab_notice_header = if is_neutral {
+        neutral_redaction_notice_header()
+    } else if !redact && redact_net {
+        "hwbox grab --redact-net omitted raw artifacts that could not be safely decompressed/redacted:\n"
+    } else {
+        "hwbox grab --redact omitted raw artifacts that embed plaintext hardware serial numbers or could not be safely decompressed/redacted:\n"
+    };
 
     // 1. Historical incidents under `<root>/incidents/<id>/`
+    let mut incidents_for_export: Vec<IncidentReport> = Vec::with_capacity(loaded.len());
     let mut all_omitted_paths: Vec<String> = Vec::new();
     for item in loaded {
         let inc_id = item.incident_id.clone();
+        let mut export_inc_val = item.report_val.clone();
+        if redact {
+            redact_json_recursive(&mut export_inc_val, &redact_ctx);
+            if let Some(host_obj) = export_inc_val
+                .get_mut("host")
+                .and_then(Value::as_object_mut)
+            {
+                host_obj.insert(
+                    "hostname".to_string(),
+                    Value::String("REDACTED-HOST".to_string()),
+                );
+            }
+        }
+        if redact_net {
+            redact_network_json(&mut export_inc_val);
+        }
+        if is_neutral {
+            export_inc_val = scrub_json_for_neutral_mode(export_inc_val);
+        }
+        let export_inc: IncidentReport = serde_json::from_value(export_inc_val)
+            .map_err(|e| format!("failed to round-trip incident {inc_id} for export: {e}"))?;
+        incidents_for_export.push(export_inc);
+
         let inc_prefix = format!("{archive_root}/incidents/{inc_id}");
-        let inc_outcome = append_incident_entries(
+        let inc_outcome = append_incident_entries_with_options(
             &inc_prefix,
             item,
             &live.doc_report,
             store.state_dir(),
             redact,
+            redact_net,
             &redact_ctx,
+            Some(grab_notice_header),
             &mut entries,
         )?;
         for rel in inc_outcome.omitted_redaction_paths {
@@ -1482,23 +1549,22 @@ pub fn execute_grab_with(
         }
     }
 
-    if redact && !all_omitted_paths.is_empty() {
+    if (redact || redact_net) && !all_omitted_paths.is_empty() {
         all_omitted_paths.sort();
-        let mut notice = if is_neutral {
-            format!(
-                "{}\n",
-                neutral_redaction_notice_header().trim_end_matches('\n')
-            )
-        } else {
-            String::from(
-                "hwbox grab --redact omitted raw incident artifacts that embed plaintext hardware serial numbers or could not be safely decompressed/redacted:\n",
-            )
-        };
+        let mut notice = format!("{}\n", grab_notice_header.trim_end_matches('\n'));
         let mut has_corrupt_pstore = false;
         let mut has_other_omitted = false;
         for p in &all_omitted_paths {
+            let mut clean_p = if redact {
+                redact_ctx.scrub_text(p)
+            } else {
+                p.clone()
+            };
+            if redact_net {
+                clean_p = redact_network_text(&clean_p);
+            }
             notice.push_str("- ");
-            notice.push_str(p);
+            notice.push_str(&clean_p);
             notice.push('\n');
             let lower = p.to_ascii_lowercase();
             if lower.ends_with(".z") || lower.ends_with(".enc.z") {
@@ -1531,6 +1597,14 @@ pub fn execute_grab_with(
         if redact {
             redact_batch_context(ctx, |s| redact_ctx.scrub_text(s));
         }
+        if redact_net {
+            if let Ok(mut val) = serde_json::to_value(&*ctx) {
+                redact_network_json(&mut val);
+                if let Ok(rebuilt) = serde_json::from_value::<BatchContextV1>(val) {
+                    *ctx = rebuilt;
+                }
+            }
+        }
         if is_neutral {
             if let Ok(val) = serde_json::to_value(&*ctx) {
                 let scrubbed = scrub_json_for_neutral_mode(val);
@@ -1553,9 +1627,14 @@ pub fn execute_grab_with(
             );
         }
     }
+    if redact_net {
+        redact_network_json(&mut live_val);
+    }
     if is_neutral {
         live_val = scrub_json_for_neutral_mode(live_val);
     }
+    let live_for_export: LiveSnapshotV1 = serde_json::from_value(live_val.clone())
+        .map_err(|e| format!("failed to round-trip live_report.json for export: {e}"))?;
     let mut live_report_bytes = serde_json::to_vec_pretty(&live_val)
         .map_err(|e| format!("failed to format live_report.json: {e}"))?;
     live_report_bytes.push(b'\n');
@@ -1576,34 +1655,46 @@ pub fn execute_grab_with(
         live.idle_poll_applied,
         redact,
     );
-    let live_summary = if redact {
+    let mut live_summary = if redact {
         redact_text_lines(&live_summary_raw, &redact_ctx)
     } else {
         live_summary_raw
     };
+    if redact_net {
+        live_summary = redact_network_text(&live_summary);
+    }
     entries.push((
         format!("{archive_root}/live/LIVE_SUMMARY.txt"),
         live_summary.into_bytes(),
     ));
 
     if let Some(ref kmsg_txt) = live.live_kmsg_tail {
-        let data = if redact {
-            redact_text_lines(kmsg_txt, &redact_ctx).into_bytes()
+        let mut text = if redact {
+            redact_text_lines(kmsg_txt, &redact_ctx)
         } else {
-            kmsg_txt.as_bytes().to_vec()
+            kmsg_txt.clone()
         };
+        if redact_net {
+            text = redact_network_text(&text);
+        }
         entries.push((
             format!("{archive_root}/live/raw/live_kernel_tail.log"),
-            data,
+            text.into_bytes(),
         ));
     }
     if let Some(ref mce_txt) = live.mcelog_tail {
-        let data = if redact {
-            redact_text_lines(mce_txt, &redact_ctx).into_bytes()
+        let mut text = if redact {
+            redact_text_lines(mce_txt, &redact_ctx)
         } else {
-            mce_txt.as_bytes().to_vec()
+            mce_txt.clone()
         };
-        entries.push((format!("{archive_root}/live/raw/mcelog_tail.log"), data));
+        if redact_net {
+            text = redact_network_text(&text);
+        }
+        entries.push((
+            format!("{archive_root}/live/raw/mcelog_tail.log"),
+            text.into_bytes(),
+        ));
     }
     if !live.live_tail_ring_bytes.is_empty() {
         entries.push((
@@ -1613,12 +1704,21 @@ pub fn execute_grab_with(
     }
 
     // 3. Full blackbox ring under `<root>/raw/`
-    let full_ring_included =
-        append_full_ring_entries(&archive_root, full_ring, redact, &redact_ctx, &mut entries);
+    let full_ring_included = append_full_ring_entries_with_net(
+        &archive_root,
+        full_ring,
+        redact,
+        redact_net,
+        &redact_ctx,
+        &mut entries,
+    );
 
     // 4. Boot history under `<root>/raw/boot_history.txt` (pure-Rust wtmp reader, 0 subprocesses)
     let boot_history_included =
-        if let Some(boot_hist) = build_boot_history_text(sysfs, redact, &redact_ctx) {
+        if let Some(mut boot_hist) = build_boot_history_text(sysfs, redact, &redact_ctx) {
+            if redact_net {
+                boot_hist = redact_network_text(&boot_hist);
+            }
             entries.push((
                 format!("{archive_root}/raw/boot_history.txt"),
                 boot_hist.into_bytes(),
@@ -1630,11 +1730,14 @@ pub fn execute_grab_with(
         };
 
     if let Some(ref rw) = live.live_ring_warning {
-        let clean_rw = if redact {
+        let mut clean_rw = if redact {
             redact_ctx.scrub_text(rw)
         } else {
             rw.clone()
         };
+        if redact_net {
+            clean_rw = redact_network_text(&clean_rw);
+        }
         push_unique_warning(&mut warnings, clean_rw);
     }
 
@@ -1643,28 +1746,34 @@ pub fn execute_grab_with(
             *w = redact_ctx.scrub_text(w);
         }
     }
+    if redact_net {
+        for w in &mut warnings {
+            *w = redact_network_text(w);
+        }
+    }
 
     // 5. Common root support entries (doctor.json, api_status.json, config_redacted.toml,
     //    providers_redacted/*.toml) — ZERO psk_file reads!
-    append_common_support_entries(
+    append_common_support_entries_with_net(
         &archive_root,
         cfg,
         &store,
         &live.doc_report,
         now_s,
         redact,
+        redact_net,
         &redact_ctx,
         &mut entries,
     )?;
 
     if is_neutral {
-        neutralize_archive_entries(&archive_root, &mut entries);
         for w in &mut warnings {
             *w = scrub_brand_tokens_for_neutral_mode(w);
         }
     }
 
-    // 6. `<root>/manifest.json` (`GrabManifestV1`)
+    // 6. `<root>/manifest.json` (`GrabManifestV1`) and intuitive trio (`DIAGNOSIS.md`,
+    //    `telemetry_tail.csv`, `REPORT.html`) built from already-redacted source data.
     let correlation_id = final_context
         .as_ref()
         .and_then(|c| c.correlation_id.clone());
@@ -1715,6 +1824,9 @@ pub fn execute_grab_with(
                 );
             }
         }
+        if redact_net {
+            redact_network_json(&mut manifest_val);
+        }
         if is_neutral {
             manifest_val = scrub_json_for_neutral_mode(manifest_val);
         }
@@ -1757,6 +1869,9 @@ pub fn execute_grab_with(
         } else {
             grab_summary_raw
         };
+        if redact_net {
+            grab_summary = redact_network_text(&grab_summary);
+        }
         if is_neutral {
             grab_summary = format!(
                 "{}\n{}",
@@ -1769,6 +1884,44 @@ pub fn execute_grab_with(
 
     let (initial_manifest, initial_manifest_bytes, initial_summary_bytes) =
         build_manifest_and_summary(None, full_ring_included)?;
+    let initial_summary_text = String::from_utf8_lossy(&initial_summary_bytes).into_owned();
+    let telemetry_frames = decode_valid_frames_from_bytes(&live.live_tail_ring_bytes);
+    let telemetry_rows = extract_telemetry_rows(&telemetry_frames);
+    let diagnosis_md = render_diagnosis_md(
+        &initial_manifest,
+        &live_for_export,
+        &incidents_for_export,
+        effective_lang,
+        is_neutral,
+    );
+    let telemetry_csv_bytes = render_telemetry_tail_csv(&telemetry_rows, None);
+    let report_html = render_report_html(
+        &initial_manifest,
+        &live_for_export,
+        &incidents_for_export,
+        &initial_summary_text,
+        &telemetry_rows,
+        effective_lang,
+        is_neutral,
+        240,
+    );
+    entries.push((
+        format!("{archive_root}/DIAGNOSIS.md"),
+        diagnosis_md.into_bytes(),
+    ));
+    entries.push((
+        format!("{archive_root}/telemetry_tail.csv"),
+        telemetry_csv_bytes,
+    ));
+    entries.push((
+        format!("{archive_root}/REPORT.html"),
+        report_html.into_bytes(),
+    ));
+
+    if is_neutral {
+        neutralize_archive_entries(&archive_root, &mut entries);
+    }
+
     let manifest_archive_path = format!("{archive_root}/manifest.json");
     let summary_archive_path = format!("{archive_root}/GRAB_SUMMARY.txt");
     let full_ring_archive_path = format!("{archive_root}/raw/blackbox_full.ring");
@@ -1950,6 +2103,7 @@ pub fn execute_grab_with(
         &doc_warnings,
         archive_format,
         redact,
+        redact_net,
         is_neutral,
         &redact_ctx,
     );
@@ -1970,7 +2124,7 @@ fn neutralize_archive_entries(archive_root: &str, entries: &mut Vec<(String, Vec
     entries.retain_mut(|(path, payload)| {
         let rel = path.strip_prefix(&prefix).unwrap_or(path.as_str());
         let lower = rel.to_ascii_lowercase();
-        if lower.ends_with(".ring") || lower.ends_with(".bin") {
+        if lower.ends_with(".ring") || lower.ends_with(".bin") || rel == "REPORT.html" {
             return true;
         }
         if lower.ends_with(".enc.z") || lower.ends_with(".z") {
@@ -2018,6 +2172,8 @@ fn neutralize_archive_entries(archive_root: &str, entries: &mut Vec<(String, Vec
         if lower.ends_with(".txt")
             || lower.ends_with(".log")
             || lower.ends_with(".toml")
+            || lower.ends_with(".md")
+            || lower.ends_with(".csv")
             || is_pstore_text
         {
             let text = String::from_utf8_lossy(payload);

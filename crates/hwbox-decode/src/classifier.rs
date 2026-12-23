@@ -33,6 +33,75 @@ const STALE_JOURNAL_SHUTDOWN_CONFLICT: &str =
 const STALE_JOURNAL_ACTIVITY_WINDOW_S: i64 = 60;
 const STALE_JOURNAL_TELEMETRY_WINDOW_S: i64 = 15;
 
+/// Temporal margin (seconds) applied on each side of the previous boot window when determining
+/// whether timestamped `bmc_sel` events belong to the previous boot incident.
+pub const BMC_SEL_BOOT_WINDOW_MARGIN_S: i64 = 300;
+
+/// Returns `true` strictly when `ev` is a `Subsystem::BmcIpmi` event that is explicitly tagged
+/// `details["out_of_boot_window"] == true`, OR when BMC clock validity is confirmed
+/// (`bmc_clock_valid == Some(true)`), `ev.aligned_ts_s` is present, and `boot_window` provides
+/// valid bounds that `ts` falls strictly outside by more than [`BMC_SEL_BOOT_WINDOW_MARGIN_S`].
+///
+/// Conservative by design: returns `false` when `bmc_clock_valid` is `None` or `Some(false)`,
+/// when `ev.aligned_ts_s` is `None`, when `boot_window` is `None`, or when `(Some(start), Some(end))`
+/// is inverted (`start > end`).
+pub fn is_out_of_boot_window_bmc_sel(
+    ev: &FaultEvent,
+    boot_window: Option<(Option<i64>, Option<i64>)>,
+    bmc_clock_valid: Option<bool>,
+) -> bool {
+    if ev.subsystem != Subsystem::BmcIpmi {
+        return false;
+    }
+    if ev
+        .details
+        .get("out_of_boot_window")
+        .and_then(|v| v.as_bool())
+        == Some(true)
+    {
+        return true;
+    }
+    if bmc_clock_valid != Some(true) {
+        return false;
+    }
+    let Some(ts) = ev.aligned_ts_s else {
+        return false;
+    };
+    let Some((start_opt, end_opt)) = boot_window else {
+        return false;
+    };
+    match (start_opt, end_opt) {
+        (Some(start_s), Some(end_s)) => {
+            if start_s > end_s {
+                return false;
+            }
+            ts < start_s.saturating_sub(BMC_SEL_BOOT_WINDOW_MARGIN_S)
+                || ts > end_s.saturating_add(BMC_SEL_BOOT_WINDOW_MARGIN_S)
+        }
+        (Some(start_s), None) => ts < start_s.saturating_sub(BMC_SEL_BOOT_WINDOW_MARGIN_S),
+        (None, Some(end_s)) => ts > end_s.saturating_add(BMC_SEL_BOOT_WINDOW_MARGIN_S),
+        (None, None) => false,
+    }
+}
+
+fn format_out_of_window_bmc_sel_note(ids: &[String]) -> String {
+    const MAX_PREVIEW: usize = 5;
+    if ids.len() <= MAX_PREVIEW {
+        format!(
+            "{} out-of-boot-window bmc_sel event(s) excluded from classification: {}",
+            ids.len(),
+            ids.join(", ")
+        )
+    } else {
+        format!(
+            "{} out-of-boot-window bmc_sel event(s) excluded from classification: {}, ... (+{} more)",
+            ids.len(),
+            ids[..MAX_PREVIEW].join(", "),
+            ids.len() - MAX_PREVIEW
+        )
+    }
+}
+
 /// Inputs required for deterministic incident classification.
 #[derive(Debug, Clone)]
 pub struct ClassificationInput<'a> {
@@ -100,14 +169,52 @@ pub fn classify_incident_with_journal_tail_and_cmdline(
     last_journal_ts_s: Option<i64>,
     idle_poll: bool,
 ) -> ClassificationOutput {
+    classify_incident_with_boot_window(input, last_journal_ts_s, idle_poll, None, None)
+}
+
+/// Classify a `BootCollect` or `RuntimeFault` incident with optional journald tail timestamp,
+/// kernel boot-parameter awareness (`idle_poll`), and previous-boot window / BMC clock validity
+/// to exclude out-of-boot-window `bmc_sel` records from active fault tiers, conflict reporting,
+/// and secondary evidence while preserving them in `report.events` for auditability.
+pub fn classify_incident_with_boot_window(
+    input: &ClassificationInput<'_>,
+    last_journal_ts_s: Option<i64>,
+    idle_poll: bool,
+    boot_window: Option<(Option<i64>, Option<i64>)>,
+    bmc_clock_valid: Option<bool>,
+) -> ClassificationOutput {
     let selected_frames = select_relevant_frames(input);
+    let out_of_window_bmc_sel_ids: Vec<String> = input
+        .events
+        .iter()
+        .filter(|ev| is_out_of_boot_window_bmc_sel(ev, boot_window, bmc_clock_valid))
+        .map(|ev| ev.event_id.clone())
+        .collect();
+    let filtered_events: Option<Vec<FaultEvent>> = if out_of_window_bmc_sel_ids.is_empty() {
+        None
+    } else {
+        Some(
+            input
+                .events
+                .iter()
+                .filter(|ev| !is_out_of_boot_window_bmc_sel(ev, boot_window, bmc_clock_valid))
+                .cloned()
+                .collect(),
+        )
+    };
+    let active_events: &[FaultEvent] = filtered_events.as_deref().unwrap_or(input.events);
 
     if input.kind == IncidentKind::RuntimeFault {
-        return classify_runtime_fault(input, &selected_frames, idle_poll);
+        return classify_runtime_fault(
+            active_events,
+            &selected_frames,
+            idle_poll,
+            &out_of_window_bmc_sel_ids,
+        );
     }
 
     let blackbox_tail_summary = compute_blackbox_tail_summary_with_idle_poll(
-        input.events,
+        active_events,
         &selected_frames,
         DEFAULT_TAIL_SUMMARY_WINDOW_SEC,
         idle_poll,
@@ -136,8 +243,8 @@ pub fn classify_incident_with_journal_tail_and_cmdline(
     let mut p1_latched_ac_failed_ids: Vec<String> = Vec::new();
     let mut p2_has_timestamped_hw_fault = false;
 
-    // 1. Evaluate all events across tiers independently so cross-tier conflicts are preserved.
-    for ev in input.events {
+    // 1. Evaluate all in-window events across tiers independently so cross-tier conflicts are preserved.
+    for ev in active_events {
         let upper_code = ev.code.to_ascii_uppercase();
         let source = canonical_event_source(ev, &upper_code);
 
@@ -420,9 +527,14 @@ pub fn classify_incident_with_journal_tail_and_cmdline(
         {
             conflicts.push(STALE_JOURNAL_SHUTDOWN_CONFLICT.to_string());
         }
+        if !out_of_window_bmc_sel_ids.is_empty() {
+            conflicts.push(format_out_of_window_bmc_sel_note(
+                &out_of_window_bmc_sel_ids,
+            ));
+        }
 
-        // Attach remaining non-primary, non-informational-baseline events as secondary evidence.
-        for ev in input.events {
+        // Attach remaining non-primary, non-informational-baseline in-window events as secondary evidence.
+        for ev in active_events {
             if !is_informational_static_baseline(ev)
                 && !primary_evidence_ids.contains(&ev.event_id)
                 && !secondary_evidence_ids.contains(&ev.event_id)
@@ -447,7 +559,10 @@ pub fn classify_incident_with_journal_tail_and_cmdline(
 
         let silent_reset_summary =
             if win_priority == VerdictPriority::P1 && !selected_frames.is_empty() {
-                Some(compute_silent_reset_summary(input.events, &selected_frames))
+                Some(compute_silent_reset_summary(
+                    active_events,
+                    &selected_frames,
+                ))
             } else {
                 None
             };
@@ -477,9 +592,8 @@ pub fn classify_incident_with_journal_tail_and_cmdline(
         RebootCategory::Unknown
     };
 
-    let summary_stats = compute_silent_reset_summary(input.events, &selected_frames);
-    let secondary_evidence_ids: Vec<String> = input
-        .events
+    let summary_stats = compute_silent_reset_summary(active_events, &selected_frames);
+    let secondary_evidence_ids: Vec<String> = active_events
         .iter()
         .filter(|e| !is_informational_static_baseline(e))
         .map(|e| e.event_id.clone())
@@ -508,6 +622,11 @@ pub fn classify_incident_with_journal_tail_and_cmdline(
     if stale_journal_shutdown_seen {
         p4_conflicts.push(STALE_JOURNAL_SHUTDOWN_CONFLICT.to_string());
     }
+    if !out_of_window_bmc_sel_ids.is_empty() {
+        p4_conflicts.push(format_out_of_window_bmc_sel_note(
+            &out_of_window_bmc_sel_ids,
+        ));
+    }
 
     ClassificationOutput {
         verdict: Verdict {
@@ -526,9 +645,10 @@ pub fn classify_incident_with_journal_tail_and_cmdline(
 }
 
 fn classify_runtime_fault(
-    input: &ClassificationInput<'_>,
+    active_events: &[FaultEvent],
     selected_frames: &[&IngestFrameV1],
     idle_poll: bool,
+    out_of_window_bmc_sel_ids: &[String],
 ) -> ClassificationOutput {
     let mut is_thermal_power = false;
     let mut primary_ids = Vec::new();
@@ -536,7 +656,7 @@ fn classify_runtime_fault(
     let mut primary_sources: BTreeSet<String> = BTreeSet::new();
     let mut primary_reasons = Vec::new();
 
-    for ev in input.events {
+    for ev in active_events {
         let upper_code = ev.code.to_ascii_uppercase();
         if ev.subsystem == Subsystem::ThermalPower || match_p1_event(ev, &upper_code).is_some() {
             is_thermal_power = true;
@@ -550,7 +670,7 @@ fn classify_runtime_fault(
 
     // If no Error/Fatal events, promote Warning fault events (e.g. EDAC_CE_STORM, PCIE_AER_COR_BURST).
     if primary_ids.is_empty() {
-        for ev in input.events {
+        for ev in active_events {
             let upper_code = ev.code.to_ascii_uppercase();
             if ev.severity >= Severity::Warning {
                 primary_ids.push(ev.event_id.clone());
@@ -560,7 +680,7 @@ fn classify_runtime_fault(
         }
     }
 
-    for ev in input.events {
+    for ev in active_events {
         if !is_informational_static_baseline(ev) && !primary_ids.contains(&ev.event_id) {
             secondary_ids.push(ev.event_id.clone());
         }
@@ -588,16 +708,21 @@ fn classify_runtime_fault(
     };
 
     let silent_reset_summary = if priority == VerdictPriority::P1 && !selected_frames.is_empty() {
-        Some(compute_silent_reset_summary(input.events, selected_frames))
+        Some(compute_silent_reset_summary(active_events, selected_frames))
     } else {
         None
     };
     let blackbox_tail_summary = compute_blackbox_tail_summary_with_idle_poll(
-        input.events,
+        active_events,
         selected_frames,
         DEFAULT_TAIL_SUMMARY_WINDOW_SEC,
         idle_poll,
     );
+    let conflicts = if out_of_window_bmc_sel_ids.is_empty() {
+        Vec::new()
+    } else {
+        vec![format_out_of_window_bmc_sel_note(out_of_window_bmc_sel_ids)]
+    };
 
     ClassificationOutput {
         verdict: Verdict {
@@ -607,7 +732,7 @@ fn classify_runtime_fault(
             summary,
             primary_evidence_ids: primary_ids,
             secondary_evidence_ids: secondary_ids,
-            conflicts: Vec::new(),
+            conflicts,
             recovered_via: None,
         },
         silent_reset_summary,
@@ -1290,6 +1415,17 @@ fn is_deasserted_event(ev: &FaultEvent) -> bool {
 /// Build the structured hardware health exclusion checklist (`ECC`, `NVMe`, `PCIe AER`, `PSU`,
 /// and `ThermalMargin`).
 pub fn build_hardware_health(input: &HardwareHealthInput<'_>) -> HardwareHealthSummary {
+    build_hardware_health_with_window(input, None, None)
+}
+
+/// Build the structured hardware health exclusion checklist, excluding out-of-boot-window
+/// `bmc_sel` events when `boot_window` + `bmc_clock_valid == Some(true)` or when
+/// `details["out_of_boot_window"] == true`.
+pub fn build_hardware_health_with_window(
+    input: &HardwareHealthInput<'_>,
+    boot_window: Option<(Option<i64>, Option<i64>)>,
+    bmc_clock_valid: Option<bool>,
+) -> HardwareHealthSummary {
     let mut ecc_errors = input
         .mca_faults
         .iter()
@@ -1312,7 +1448,9 @@ pub fn build_hardware_health(input: &HardwareHealthInput<'_>) -> HardwareHealthS
         .any(|f| f.has_presence(PRESENCE_PCIE_AER));
 
     for ev in input.events {
-        if is_deasserted_event(ev) {
+        if is_deasserted_event(ev)
+            || is_out_of_boot_window_bmc_sel(ev, boot_window, bmc_clock_valid)
+        {
             continue;
         }
         let upper = ev.code.to_ascii_uppercase();
@@ -4190,5 +4328,217 @@ mod tests {
             ..HardwareHealthInput::default()
         });
         assert_eq!(unavail.ecc, HealthState::Unavailable);
+    }
+
+    #[test]
+    fn v091_out_of_boot_window_bmc_sel_helper_and_filtering() {
+        let mut stale_psu = FaultEvent::new(
+            "ipmi-sel-0001",
+            Subsystem::BmcIpmi,
+            Severity::Fatal,
+            "IPMI_SEL_PSU_FAILURE",
+            "Power Supply Failure detected",
+        );
+        stale_psu.aligned_ts_s = Some(1_000_000);
+
+        let window = Some((Some(1_010_000), Some(1_020_000)));
+        // Helper bounds & safety checks:
+        assert!(is_out_of_boot_window_bmc_sel(
+            &stale_psu,
+            window,
+            Some(true)
+        ));
+        assert!(!is_out_of_boot_window_bmc_sel(
+            &stale_psu,
+            window,
+            Some(false)
+        ));
+        assert!(!is_out_of_boot_window_bmc_sel(&stale_psu, window, None));
+        assert!(!is_out_of_boot_window_bmc_sel(&stale_psu, None, Some(true)));
+        assert!(!is_out_of_boot_window_bmc_sel(
+            &stale_psu,
+            Some((Some(1_020_000), Some(1_010_000))),
+            Some(true)
+        ));
+        // Exact margin boundaries [start - 300, end + 300] are inclusive; +/-301 excluded.
+        let mut at_lower = stale_psu.clone();
+        at_lower.aligned_ts_s = Some(1_010_000 - BMC_SEL_BOOT_WINDOW_MARGIN_S);
+        assert!(!is_out_of_boot_window_bmc_sel(
+            &at_lower,
+            window,
+            Some(true)
+        ));
+        at_lower.aligned_ts_s = Some(1_010_000 - BMC_SEL_BOOT_WINDOW_MARGIN_S - 1);
+        assert!(is_out_of_boot_window_bmc_sel(&at_lower, window, Some(true)));
+        let mut at_upper = stale_psu.clone();
+        at_upper.aligned_ts_s = Some(1_020_000 + BMC_SEL_BOOT_WINDOW_MARGIN_S);
+        assert!(!is_out_of_boot_window_bmc_sel(
+            &at_upper,
+            window,
+            Some(true)
+        ));
+        at_upper.aligned_ts_s = Some(1_020_000 + BMC_SEL_BOOT_WINDOW_MARGIN_S + 1);
+        assert!(is_out_of_boot_window_bmc_sel(&at_upper, window, Some(true)));
+        // One-sided end-only bound skips lower check and enforces upper bound only.
+        assert!(!is_out_of_boot_window_bmc_sel(
+            &stale_psu,
+            Some((None, Some(1_020_000))),
+            Some(true)
+        ));
+        assert!(is_out_of_boot_window_bmc_sel(
+            &at_upper,
+            Some((None, Some(1_020_000))),
+            Some(true)
+        ));
+        // Explicit out_of_boot_window tag works even without clock/window args.
+        let mut tagged = stale_psu.clone();
+        tagged.aligned_ts_s = None;
+        tagged.details = json!({"out_of_boot_window": true});
+        assert!(is_out_of_boot_window_bmc_sel(&tagged, None, None));
+        // Non-BmcIpmi events are never filtered by this helper.
+        let mut non_bmc = FaultEvent::new(
+            "cper-1",
+            Subsystem::AcpiCper,
+            Severity::Fatal,
+            "CPER_MEM_UE",
+            "Fatal memory UE",
+        );
+        non_bmc.aligned_ts_s = Some(1_000_000);
+        non_bmc.details = json!({"out_of_boot_window": true});
+        assert!(!is_out_of_boot_window_bmc_sel(&non_bmc, window, Some(true)));
+
+        // Build 30 stale out-of-window SEL events (incl. 4 PSU failures + deasserted temp) + graceful shutdown.
+        let mut events_stale: Vec<FaultEvent> = Vec::with_capacity(31);
+        for i in 0..4u16 {
+            let mut ev = FaultEvent::new(
+                format!("ipmi-sel-{:04x}", i + 1),
+                Subsystem::BmcIpmi,
+                Severity::Fatal,
+                "IPMI_SEL_PSU_FAILURE",
+                "Power Supply Failure detected",
+            );
+            ev.aligned_ts_s = Some(1_000_000 + i64::from(i) * 10);
+            events_stale.push(ev);
+        }
+        let mut deassert_temp = FaultEvent::new(
+            "ipmi-sel-0005",
+            Subsystem::BmcIpmi,
+            Severity::Info,
+            "IPMI_SEL_TEMP_UC",
+            "Temperature sensor 0x05 Upper Critical going high (deasserted)",
+        );
+        deassert_temp.aligned_ts_s = Some(1_000_050);
+        deassert_temp.details = json!({"sensor_num": 5, "is_deassert": true});
+        events_stale.push(deassert_temp);
+        for i in 5..30u16 {
+            let mut ev = FaultEvent::new(
+                format!("ipmi-sel-{:04x}", i + 1),
+                Subsystem::BmcIpmi,
+                Severity::Warning,
+                "IPMI_SEL_SENSOR",
+                "Historical sensor event",
+            );
+            ev.aligned_ts_s = Some(1_000_100 + i64::from(i));
+            events_stale.push(ev);
+        }
+        let mut wtmp = FaultEvent::new(
+            "wtmp-graceful-shutdown",
+            Subsystem::OsShutdown,
+            Severity::Info,
+            "OS_GRACEFUL_SHUTDOWN",
+            "Graceful shutdown recorded in wtmp",
+        );
+        wtmp.aligned_ts_s = Some(1_020_000);
+        events_stale.push(wtmp.clone());
+
+        let out_stale = classify_incident_with_boot_window(
+            &ClassificationInput {
+                kind: IncidentKind::BootCollect,
+                events: &events_stale,
+                blackbox_frames: &[],
+                prev_boot_id: Some("boot-prev"),
+                current_boot_id: "boot-curr",
+                boot_changed: true,
+            },
+            None,
+            false,
+            window,
+            Some(true),
+        );
+        assert_eq!(out_stale.verdict.priority, VerdictPriority::P0);
+        assert_eq!(out_stale.verdict.category, RebootCategory::GracefulShutdown);
+        assert!(out_stale.verdict.secondary_evidence_ids.is_empty());
+        assert!(
+            !out_stale
+                .verdict
+                .conflicts
+                .iter()
+                .any(|c| c.contains("P1 (psu_failure)")),
+            "stale PSU SEL must not emit P1 conflict: {:?}",
+            out_stale.verdict.conflicts
+        );
+        assert!(out_stale
+            .verdict
+            .conflicts
+            .iter()
+            .any(|c| c.contains("30 out-of-boot-window bmc_sel event(s) excluded")));
+
+        let health_stale = build_hardware_health_with_window(
+            &HardwareHealthInput {
+                events: &events_stale,
+                ..HardwareHealthInput::default()
+            },
+            window,
+            Some(true),
+        );
+        assert_ne!(health_stale.psu, HealthState::Degraded);
+
+        // In-window asserted PSU failure alongside wtmp-graceful-shutdown STILL triggers P1 conflict & Degraded PSU.
+        let mut in_window_psu = FaultEvent::new(
+            "ipmi-sel-00ff",
+            Subsystem::BmcIpmi,
+            Severity::Fatal,
+            "IPMI_SEL_PSU_FAILURE",
+            "Power Supply Failure detected",
+        );
+        in_window_psu.aligned_ts_s = Some(1_015_000);
+        let events_in_win = vec![in_window_psu, wtmp];
+        let out_in_win = classify_incident_with_boot_window(
+            &ClassificationInput {
+                kind: IncidentKind::BootCollect,
+                events: &events_in_win,
+                blackbox_frames: &[],
+                prev_boot_id: Some("boot-prev"),
+                current_boot_id: "boot-curr",
+                boot_changed: true,
+            },
+            None,
+            false,
+            window,
+            Some(true),
+        );
+        assert_eq!(out_in_win.verdict.priority, VerdictPriority::P0);
+        assert_eq!(
+            out_in_win.verdict.category,
+            RebootCategory::GracefulShutdown
+        );
+        assert!(out_in_win
+            .verdict
+            .conflicts
+            .iter()
+            .any(|c| c.contains("P1 (psu_failure)") && c.contains("ipmi-sel-00ff")));
+        assert!(out_in_win
+            .verdict
+            .secondary_evidence_ids
+            .contains(&"ipmi-sel-00ff".to_string()));
+        let health_in_win = build_hardware_health_with_window(
+            &HardwareHealthInput {
+                events: &events_in_win,
+                ..HardwareHealthInput::default()
+            },
+            window,
+            Some(true),
+        );
+        assert_eq!(health_in_win.psu, HealthState::Degraded);
     }
 }

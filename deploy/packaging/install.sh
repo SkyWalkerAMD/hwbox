@@ -123,7 +123,8 @@ if [ "${SKIP_SYSTEMD}" -eq 0 ] && [ -d "${UNITDIR}" ]; then
             hwbox-watch.el7.conf \
             hwbox-collect.hardening.conf \
             hwbox-receiver.hardening.conf \
-            hwbox-receiver.el7.conf; do
+            hwbox-receiver.el7.conf \
+            60-hwbox-persistent.conf; do
             if [ -f "${DEPLOY_DIR}/systemd/${tpl}" ]; then
                 install -m 0644 "${DEPLOY_DIR}/systemd/${tpl}" "${SYSTEMD_TPL_DIR}/${tpl}"
             fi
@@ -167,6 +168,28 @@ if [ "${SKIP_SYSTEMD}" -eq 0 ] && [ -d "${UNITDIR}" ]; then
                 install -m 0644 "${SYSTEMD_TPL_DIR}/hwbox-receiver.el7.conf" \
                     "${UNITDIR}/hwbox-receiver.service.d/10-hwbox-hardening.conf"
             fi
+        fi
+    fi
+
+    if [ -f "${SYSTEMD_TPL_DIR}/60-hwbox-persistent.conf" ]; then
+        mkdir -p /etc/systemd/journald.conf.d >/dev/null 2>&1 || true
+        if [ ! -e /etc/systemd/journald.conf.d/60-hwbox-persistent.conf ] && [ ! -L /etc/systemd/journald.conf.d/60-hwbox-persistent.conf ]; then
+            install -m 0644 "${SYSTEMD_TPL_DIR}/60-hwbox-persistent.conf" \
+                /etc/systemd/journald.conf.d/60-hwbox-persistent.conf >/dev/null 2>&1 || true
+        fi
+    fi
+    mkdir -p /var/log/journal >/dev/null 2>&1 || true
+    if command -v systemd-tmpfiles >/dev/null 2>&1; then
+        systemd-tmpfiles --create --prefix /var/log/journal >/dev/null 2>&1 || true
+    fi
+    if [ -d /run/systemd/system ]; then
+        if command -v journalctl >/dev/null 2>&1; then
+            journalctl --flush >/dev/null 2>&1 || true
+        fi
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl kill -s USR1 systemd-journald >/dev/null 2>&1 \
+                || systemctl try-reload-or-restart systemd-journald >/dev/null 2>&1 \
+                || true
         fi
     fi
 

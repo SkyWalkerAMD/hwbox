@@ -10,7 +10,7 @@ if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
 fi
 
 PKG="$1"
-EXPECTED_VERSION="${2:-0.9.0}"
+EXPECTED_VERSION="${2:-0.9.1}"
 
 if [ ! -f "$PKG" ]; then
     echo "error: package file not found: $PKG" >&2
@@ -33,7 +33,12 @@ esac
 TMP_STATE=""
 SMOKE_GRAB=""
 SMOKE_ZIP=""
+JOURNAL_SENTINEL="/var/log/journal/.hwbox-smoke-keep"
+JOURNAL_SENTINEL_CREATED=0
 cleanup() {
+    if [ "${JOURNAL_SENTINEL_CREATED}" -eq 1 ]; then
+        rm -f "${JOURNAL_SENTINEL}"
+    fi
     if [ -n "${SMOKE_GRAB:-}" ]; then
         rm -f "${SMOKE_GRAB}"
     fi
@@ -96,9 +101,26 @@ for tpl_file in \
     /usr/share/hwbox/systemd/hwbox-collect.hardening.conf \
     /usr/share/hwbox/systemd/hwbox-receiver.hardening.conf \
     /usr/share/hwbox/systemd/hwbox-receiver.el7.conf \
+    /usr/share/hwbox/systemd/60-hwbox-persistent.conf \
     /usr/lib/systemd/system-preset/85-hwbox.preset; do
     if [ ! -f "$tpl_file" ]; then
         echo "error: missing systemd hardening/preset file: $tpl_file" >&2
+        exit 1
+    fi
+done
+
+JOURNALD_DROPIN="/etc/systemd/journald.conf.d/60-hwbox-persistent.conf"
+if [ ! -f "${JOURNALD_DROPIN}" ]; then
+    echo "error: missing journald persistence drop-in: ${JOURNALD_DROPIN}" >&2
+    exit 1
+fi
+if [ ! -d /var/log/journal ]; then
+    echo "error: missing persistent journal directory: /var/log/journal" >&2
+    exit 1
+fi
+for jline in "Storage=persistent" "SystemMaxUse=500M"; do
+    if ! grep -Fq "${jline}" "${JOURNALD_DROPIN}"; then
+        echo "error: ${JOURNALD_DROPIN} missing '${jline}'" >&2
         exit 1
     fi
 done
@@ -176,17 +198,14 @@ fi
 GRAB_LIST="${TMP_STATE}/grab-list.txt"
 tar -tzf "${SMOKE_GRAB}" >"${GRAB_LIST}"
 
-if ! grep -Fq 'GRAB_SUMMARY.txt' "${GRAB_LIST}"; then
-    echo "error: hwbox grab archive missing GRAB_SUMMARY.txt:" >&2
-    cat "${GRAB_LIST}" >&2
-    exit 1
-fi
-
-if ! grep -Fq 'manifest.json' "${GRAB_LIST}"; then
-    echo "error: hwbox grab archive missing manifest.json:" >&2
-    cat "${GRAB_LIST}" >&2
-    exit 1
-fi
+for req_entry in GRAB_SUMMARY.txt manifest.json DIAGNOSIS.md telemetry_tail.csv REPORT.html; do
+    req_re="$(printf '%s' "${req_entry}" | sed 's/\./\\./g')"
+    if ! grep -Eq "^([^/]+/)?${req_re}$" "${GRAB_LIST}"; then
+        echo "error: hwbox grab archive missing top-level ${req_entry}:" >&2
+        cat "${GRAB_LIST}" >&2
+        exit 1
+    fi
+done
 
 if grep -Fq '.tar.gz' "${GRAB_LIST}"; then
     echo "error: hwbox grab archive unexpectedly contains nested .tar.gz:" >&2
@@ -217,12 +236,10 @@ with zipfile.ZipFile(path, "r") as zf:
         sys.stderr.write(f"error: corrupted ZIP member in {path}: {bad}\n")
         sys.exit(1)
     names = zf.namelist()
-    if not any(n.endswith("/GRAB_SUMMARY.txt") or n == "GRAB_SUMMARY.txt" for n in names):
-        sys.stderr.write(f"error: ZIP missing GRAB_SUMMARY.txt: {names}\n")
-        sys.exit(1)
-    if not any(n.endswith("/manifest.json") or n == "manifest.json" for n in names):
-        sys.stderr.write(f"error: ZIP missing manifest.json: {names}\n")
-        sys.exit(1)
+    for req in ("GRAB_SUMMARY.txt", "manifest.json", "DIAGNOSIS.md", "telemetry_tail.csv", "REPORT.html"):
+        if not any(n == req or (n.count("/") == 1 and n.endswith("/" + req)) for n in names):
+            sys.stderr.write(f"error: ZIP missing top-level {req}: {names}\n")
+            sys.exit(1)
     nested = [n for n in names if n.lower().endswith((".tar.gz", ".tgz", ".zip"))]
     if nested:
         sys.stderr.write(f"error: ZIP contains nested archive(s): {nested}\n")
@@ -231,21 +248,20 @@ PYEOF
 elif command -v unzip >/dev/null 2>&1; then
     ZIP_LIST="${TMP_STATE}/zip-list.txt"
     unzip -l "${SMOKE_ZIP}" >"${ZIP_LIST}"
-    if ! grep -Fq 'GRAB_SUMMARY.txt' "${ZIP_LIST}"; then
-        echo "error: hwbox pack ZIP missing GRAB_SUMMARY.txt:" >&2
-        cat "${ZIP_LIST}" >&2
-        exit 1
-    fi
-    if ! grep -Fq 'manifest.json' "${ZIP_LIST}"; then
-        echo "error: hwbox pack ZIP missing manifest.json:" >&2
-        cat "${ZIP_LIST}" >&2
-        exit 1
-    fi
+    for req_entry in GRAB_SUMMARY.txt manifest.json DIAGNOSIS.md telemetry_tail.csv REPORT.html; do
+        if ! awk -v target="${req_entry}" '$1 ~ /^[0-9]+$/ { p = $NF; sub(/^\.\//, "", p); n = split(p, a, "/"); if ((n == 1 && a[1] == target) || (n == 2 && a[2] == target)) found = 1 } END { exit(found ? 0 : 1) }' "${ZIP_LIST}"; then
+            echo "error: hwbox pack ZIP missing top-level ${req_entry}:" >&2
+            cat "${ZIP_LIST}" >&2
+            exit 1
+        fi
+    done
     if awk '$1 ~ /^[0-9]+$/ && tolower($0) ~ /\.(tar\.gz|tgz|zip)[[:space:]]*$/ { found = 1 } END { exit(found ? 0 : 1) }' "${ZIP_LIST}"; then
         echo "error: hwbox pack ZIP unexpectedly contains nested archive:" >&2
         cat "${ZIP_LIST}" >&2
         exit 1
     fi
+else
+    echo "[smoke] warning: neither python3 nor unzip installed; skipping ZIP member inspection" >&2
 fi
 rm -f "${SMOKE_ZIP}"
 
@@ -362,6 +378,12 @@ if [ "$REINSTALLED_VERSION" != "hwbox ${EXPECTED_VERSION}" ]; then
 fi
 
 echo "[smoke] Verifying clean uninstall"
+if [ -e "${JOURNAL_SENTINEL}" ]; then
+    echo "error: unexpected pre-existing sentinel file: ${JOURNAL_SENTINEL}" >&2
+    exit 1
+fi
+printf 'keep\n' > "${JOURNAL_SENTINEL}"
+JOURNAL_SENTINEL_CREATED=1
 if [ "$PKG_TYPE" = "rpm" ]; then
     rpm -e hwbox
 else
@@ -376,11 +398,19 @@ fi
 for dropin in \
     /etc/systemd/system/hwbox-watch.service.d/10-hwbox-hardening.conf \
     /etc/systemd/system/hwbox-collect.service.d/10-hwbox-hardening.conf \
-    /etc/systemd/system/hwbox-receiver.service.d/10-hwbox-hardening.conf; do
+    /etc/systemd/system/hwbox-receiver.service.d/10-hwbox-hardening.conf \
+    /etc/systemd/journald.conf.d/60-hwbox-persistent.conf; do
     if [ -e "$dropin" ]; then
         echo "error: managed drop-in still exists after uninstall: $dropin" >&2
         exit 1
     fi
 done
+
+if [ ! -f "${JOURNAL_SENTINEL}" ] || [ "$(cat "${JOURNAL_SENTINEL}")" != "keep" ]; then
+    echo "error: uninstall removed or altered ${JOURNAL_SENTINEL} inside /var/log/journal" >&2
+    exit 1
+fi
+rm -f "${JOURNAL_SENTINEL}"
+JOURNAL_SENTINEL_CREATED=0
 
 echo "[smoke] PASS (${PKG_TYPE}, hwbox ${EXPECTED_VERSION})"

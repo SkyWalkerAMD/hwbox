@@ -10,8 +10,8 @@ use hwbox_decode::chipset_reset::{
     decode_intel_gen_pmcon, intel_chipset_reset_to_fault_events,
 };
 use hwbox_decode::classifier::{
-    build_hardware_health, classify_incident_with_journal_tail_and_cmdline, ClassificationInput,
-    HardwareHealthInput,
+    build_hardware_health_with_window, classify_incident_with_boot_window,
+    is_out_of_boot_window_bmc_sel, ClassificationInput, HardwareHealthInput,
 };
 use hwbox_decode::cper::{
     cper_block_to_fault_events, parse_bert_table_header, parse_cper_status_block,
@@ -699,10 +699,27 @@ pub fn run_collect_with_diagnostics(
     raw_mca_faults.extend(parse_mca_from_cper_events(&events, vendor_hint));
     let mca_faults = dedup_mca_faults(raw_mca_faults);
 
+    // 15b2. Tag out-of-boot-window bmc_sel events (preserving every event in report.events for
+    // full auditability) so classifier, hardware_health, and attribution share one boundary.
+    let bmc_boot_window = boot_continuity
+        .as_ref()
+        .map(|bc| (bc.prev_boot_start_s, bc.prev_boot_end_s));
+    let bmc_clock_valid = Some(bmc_clock.bmc_clock_valid);
+    for ev in &mut events {
+        if is_out_of_boot_window_bmc_sel(ev, bmc_boot_window, bmc_clock_valid) {
+            if !ev.details.is_object() {
+                ev.details = json!({});
+            }
+            if let Some(obj) = ev.details.as_object_mut() {
+                obj.insert("out_of_boot_window".to_string(), json!(true));
+            }
+        }
+    }
+
     // Correlate, build timeline, classify P0-P4
     let correlations = build_correlations(&events, dimms);
     let timeline = build_timeline(&events);
-    let mut class_out = classify_incident_with_journal_tail_and_cmdline(
+    let mut class_out = classify_incident_with_boot_window(
         &ClassificationInput {
             kind: IncidentKind::BootCollect,
             events: &events,
@@ -713,6 +730,8 @@ pub fn run_collect_with_diagnostics(
         },
         last_journal_ts_s,
         cmdline_flags.idle_poll,
+        bmc_boot_window,
+        bmc_clock_valid,
     );
 
     if bmc_clock.dual_clock_detected
@@ -791,16 +810,20 @@ pub fn run_collect_with_diagnostics(
     let pcie_aer_sysfs_devices = Some(count_sysfs_pcie_aer_devices(sysfs));
     let psu_redundancy_ok_reported =
         detect_psu_redundancy_reported(&blackbox_frames, baseline_snapshot.is_some());
-    let hardware_health = Some(build_hardware_health(&HardwareHealthInput {
-        events: &events,
-        mca_faults: &mca_faults,
-        collectors_status: &collectors_status,
-        blackbox_frames: &blackbox_frames,
-        blackbox_tail: class_out.blackbox_tail_summary.as_ref(),
-        has_acpi_hest: has_acpi_hest_flag,
-        psu_redundancy_ok_reported,
-        pcie_aer_sysfs_devices,
-    }));
+    let hardware_health = Some(build_hardware_health_with_window(
+        &HardwareHealthInput {
+            events: &events,
+            mca_faults: &mca_faults,
+            collectors_status: &collectors_status,
+            blackbox_frames: &blackbox_frames,
+            blackbox_tail: class_out.blackbox_tail_summary.as_ref(),
+            has_acpi_hest: has_acpi_hest_flag,
+            psu_redundancy_ok_reported,
+            pcie_aer_sysfs_devices,
+        },
+        bmc_boot_window,
+        bmc_clock_valid,
+    ));
 
     // 16. Feature 7.1: 6 bounded raw snapshots (independent <= 512 KiB budget)
     let raw_snapshots = if no_raw_snapshots {
@@ -5217,5 +5240,243 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collect_v091_excludes_stale_out_of_boot_window_bmc_sel_and_keeps_in_window_fault() {
+        use hwbox_proto::report::{AttributionClass, HealthState};
+
+        let make_sel16 = |rec_id: u16,
+                          ts: u32,
+                          sensor_type: u8,
+                          sensor_num: u8,
+                          dir_type: u8,
+                          data: [u8; 3]|
+         -> [u8; 16] {
+            let mut b = [0u8; 16];
+            b[0..2].copy_from_slice(&rec_id.to_le_bytes());
+            b[2] = 0x02;
+            b[3..7].copy_from_slice(&ts.to_le_bytes());
+            b[7..9].copy_from_slice(&0x0020u16.to_le_bytes());
+            b[9] = 0x04;
+            b[10] = sensor_type;
+            b[11] = sensor_num;
+            b[12] = dir_type;
+            b[13..16].copy_from_slice(&data);
+            b
+        };
+
+        let build_wtmp = || -> Vec<u8> {
+            let mut wtmp = vec![0u8; 384 * 3];
+            // prev boot at 1_796_500_000
+            wtmp[0..4].copy_from_slice(&2i32.to_le_bytes());
+            wtmp[8..10].copy_from_slice(b"~~");
+            wtmp[44..50].copy_from_slice(b"reboot");
+            wtmp[340..344].copy_from_slice(&1_796_500_000i32.to_le_bytes());
+            // graceful shutdown at 1_796_510_000
+            wtmp[384..388].copy_from_slice(&1i32.to_le_bytes());
+            wtmp[384 + 8..384 + 10].copy_from_slice(b"~~");
+            wtmp[384 + 44..384 + 52].copy_from_slice(b"shutdown");
+            wtmp[384 + 340..384 + 344].copy_from_slice(&1_796_510_000i32.to_le_bytes());
+            // current boot at 1_796_510_100
+            wtmp[768..772].copy_from_slice(&2i32.to_le_bytes());
+            wtmp[768 + 8..768 + 10].copy_from_slice(b"~~");
+            wtmp[768 + 44..768 + 50].copy_from_slice(b"reboot");
+            wtmp[768 + 340..768 + 344].copy_from_slice(&1_796_510_100i32.to_le_bytes());
+            wtmp
+        };
+
+        // Part A: 30 stale out-of-window SEL entries (incl. 4 PSU failures + deasserted temp) + graceful shutdown.
+        let base_a = temp_dir("v091-bmc-sel-stale-window");
+        let sysroot_a = base_a.join("sysroot");
+        let state_a = base_a.join("state");
+        fs::create_dir_all(&state_a).expect("mkdir state_a");
+        fs::write(
+            state_a.join("last_boot_id"),
+            b"00001111-2222-3333-4444-555566667777\n",
+        )
+        .expect("write last_boot_id");
+        write_fixture(
+            &sysroot_a,
+            "proc/sys/kernel/random/boot_id",
+            b"aaaa1111-2222-3333-4444-555566667777\n",
+        );
+        write_fixture(&sysroot_a, "proc/sys/kernel/hostname", b"node-sim-win\n");
+        write_fixture(&sysroot_a, "var/log/wtmp", &build_wtmp());
+
+        let now_s = 1_796_510_200i64;
+        let mut sel_time = vec![0x00u8];
+        sel_time.extend_from_slice(&(now_s as u32).to_le_bytes());
+        write_fixture(&sysroot_a, "hwbox_fixture/ipmi/sel_time.bin", &sel_time);
+
+        let mut stale_sel = Vec::with_capacity(30 * 16);
+        for i in 0..4u16 {
+            stale_sel.extend_from_slice(&make_sel16(
+                i + 1,
+                1_796_400_000 + u32::from(i) * 10,
+                0x08,
+                0x20,
+                0x6F,
+                [0x01, 0x00, 0x00], // Power Supply Failure detected
+            ));
+        }
+        stale_sel.extend_from_slice(&make_sel16(
+            5,
+            1_796_400_050,
+            0x01,
+            0x05,
+            0x81,
+            [0x09, 0x00, 0x00], // Temp Upper Critical going high (deasserted)
+        ));
+        for i in 5..30u16 {
+            stale_sel.extend_from_slice(&make_sel16(
+                i + 1,
+                1_796_400_100 + u32::from(i),
+                0x01,
+                0x06,
+                0x01,
+                [0x07, 0x00, 0x00], // Temp Upper Non-Critical going high
+            ));
+        }
+        write_fixture(&sysroot_a, "hwbox_fixture/ipmi/sel_entries.bin", &stale_sel);
+
+        let cfg_a = HwboxConfig {
+            state_dir: state_a,
+            run_dir: base_a.join("run"),
+            providers_dirs: Vec::new(),
+            enable_turbostat: false,
+            enable_sensors: false,
+            ..HwboxConfig::default()
+        };
+        let CollectOutcome::Saved {
+            report: report_a, ..
+        } = run_collect_with(
+            &cfg_a,
+            &RealSysfs::with_root(&sysroot_a),
+            Arc::new(MockClock::from_secs(now_s, 100)),
+            false,
+        )
+        .expect("collect stale window")
+        else {
+            panic!("expected Saved");
+        };
+
+        assert!(report_a.bmc_clock.bmc_clock_valid);
+        assert_eq!(report_a.verdict.priority, VerdictPriority::P0);
+        assert_eq!(report_a.verdict.category, RebootCategory::GracefulShutdown);
+        assert!(!report_a
+            .verdict
+            .conflicts
+            .iter()
+            .any(|c| c.contains("P1 (psu_failure)")));
+        assert!(report_a
+            .verdict
+            .conflicts
+            .iter()
+            .any(|c| c.contains("30 out-of-boot-window bmc_sel event(s) excluded")));
+        assert_ne!(
+            report_a.hardware_health.as_ref().expect("health").psu,
+            HealthState::Degraded
+        );
+        let attr_a = report_a.attribution.as_ref().expect("attribution");
+        assert_eq!(attr_a.primary, AttributionClass::ExternalOps);
+        assert!(!attr_a
+            .evidence
+            .iter()
+            .any(|e| e.code == "ops_contradicted_by_fault"));
+        let sel_events_a: Vec<_> = report_a
+            .events
+            .iter()
+            .filter(|e| e.event_id.starts_with("ipmi-sel-"))
+            .collect();
+        assert_eq!(
+            sel_events_a.len(),
+            30,
+            "all 30 stale SEL events kept for audit"
+        );
+        assert!(sel_events_a.iter().all(|e| e
+            .details
+            .get("out_of_boot_window")
+            .and_then(|v| v.as_bool())
+            == Some(true)));
+
+        // Part B: In-window asserted PSU failure alongside graceful shutdown still triggers P1 conflict & Degraded PSU.
+        let base_b = temp_dir("v091-bmc-sel-in-window");
+        let sysroot_b = base_b.join("sysroot");
+        let state_b = base_b.join("state");
+        fs::create_dir_all(&state_b).expect("mkdir state_b");
+        fs::write(
+            state_b.join("last_boot_id"),
+            b"00001111-2222-3333-4444-555566667777\n",
+        )
+        .expect("write last_boot_id");
+        write_fixture(
+            &sysroot_b,
+            "proc/sys/kernel/random/boot_id",
+            b"bbbb1111-2222-3333-4444-555566667777\n",
+        );
+        write_fixture(&sysroot_b, "proc/sys/kernel/hostname", b"node-sim-win\n");
+        write_fixture(&sysroot_b, "var/log/wtmp", &build_wtmp());
+        write_fixture(&sysroot_b, "hwbox_fixture/ipmi/sel_time.bin", &sel_time);
+        let in_win_sel = make_sel16(1, 1_796_505_000, 0x08, 0x20, 0x6F, [0x01, 0x00, 0x00]);
+        write_fixture(
+            &sysroot_b,
+            "hwbox_fixture/ipmi/sel_entries.bin",
+            &in_win_sel,
+        );
+
+        let cfg_b = HwboxConfig {
+            state_dir: state_b,
+            run_dir: base_b.join("run"),
+            providers_dirs: Vec::new(),
+            enable_turbostat: false,
+            enable_sensors: false,
+            ..HwboxConfig::default()
+        };
+        let CollectOutcome::Saved {
+            report: report_b, ..
+        } = run_collect_with(
+            &cfg_b,
+            &RealSysfs::with_root(&sysroot_b),
+            Arc::new(MockClock::from_secs(now_s, 100)),
+            false,
+        )
+        .expect("collect in-window")
+        else {
+            panic!("expected Saved");
+        };
+
+        assert_eq!(report_b.verdict.priority, VerdictPriority::P0);
+        assert_eq!(report_b.verdict.category, RebootCategory::GracefulShutdown);
+        assert!(report_b
+            .verdict
+            .conflicts
+            .iter()
+            .any(|c| c.contains("P1 (psu_failure)") && c.contains("ipmi-sel-0001")));
+        assert_eq!(
+            report_b.hardware_health.as_ref().expect("health").psu,
+            HealthState::Degraded
+        );
+        assert!(report_b
+            .attribution
+            .as_ref()
+            .expect("attribution")
+            .evidence
+            .iter()
+            .any(|e| e.code == "ops_contradicted_by_fault"));
+        let ev_b = report_b
+            .events
+            .iter()
+            .find(|e| e.event_id == "ipmi-sel-0001")
+            .expect("in-window SEL event");
+        assert_ne!(
+            ev_b.details
+                .get("out_of_boot_window")
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+
+        let _ = fs::remove_dir_all(&base_a);
+        let _ = fs::remove_dir_all(&base_b);
     }
 }

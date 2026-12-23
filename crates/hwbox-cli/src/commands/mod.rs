@@ -141,7 +141,8 @@ USAGE:
 QUICK COMMANDS (Recommended):
     grab     (aliases: pack, log)
              [-o PATH] [--format tar.gz|tgz|zip] [--full|--fast] [--last <0..10>] [--no-full-ring]
-             [--no-collect] [--redact|--raw|--raw-id] [--history|--no-history] [-y|--yes]
+             [--no-collect] [--redact|--raw|--raw-id] [--redact-net] [--lang zh|en]
+             [--history|--no-history] [-y|--yes]
              [--since-boots <1..50>] [--since-days <1..365>]
              [--since-utc <RFC3339>] [--until-utc <RFC3339>] [--collectors <LIST>]
              [--max-archive-bytes <SIZE>] [--neutral-root <NAME>]
@@ -165,7 +166,7 @@ CORE & ADVANCED COMMANDS:
              [--collector-timeout <sec|Ns|Nms>] [--total-timeout <sec|Ns|Nms>] [--state-dir DIR]
              One-click post-crash diagnostics (verdict, continuity, hardware reset, blackbox, folded logs, doctor)
     bundle   [latest|<incident_id>|--incident ID|--last <1..10>|--live] [--full-ring]
-             [-o <out.tar.gz>] [--redact|--raw-id] [--no-collect] [--state-dir DIR]
+             [-o <out.tar.gz>] [--redact|--raw-id] [--redact-net] [--no-collect] [--state-dir DIR]
              Create self-contained deterministic support archive (zero-PSK guarantee)
     analyze  [latest|<incident_id>] [--ring <PATH>] [--list-boots] [--prev-boot] [--boot-hash HEX]
              [--tail-sec N] [--dump-frames [N]] [--idle-poll|--no-host-cmdline] [--json] [--state-dir DIR]
@@ -187,7 +188,7 @@ CORE & ADVANCED COMMANDS:
              [--since-boots <1..50>] [--since-days <1..365>] [--since-utc <RFC3339>]
              [--until-utc <RFC3339>] [--collectors <LIST>] [--since-baseline <FILE>]
              [--context-json <PATH|JSON>] [--correlation-id <ID>] [--max-archive-bytes <SIZE>]
-             [--neutral-root <NAME>] [--format <tar.gz|tgz|zip>] [-o PATH]
+             [--neutral-root <NAME>] [--format <tar.gz|tgz|zip>] [--redact-net] [--lang zh|en] [-o PATH]
              [--collector-timeout <sec|Ns|Nms>] [--total-timeout <sec|Ns|Nms>] [--state-dir DIR]
              Zero-stderr machine-readable JSON interface (version|status|latest|list|report|diagnostics|grab)
     version  Print {PRODUCT_NAME} version information

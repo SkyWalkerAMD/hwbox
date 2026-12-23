@@ -1,9 +1,11 @@
 //! Cross-boot `journalctl` probes (EL7 `systemd 219` compatible, zero `--grep`) and
 //! bounded, symlink-safe rotated `/var/log/{messages,syslog,kern.log,dmesg}*` readers.
 
+use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::cmd_exec::{
@@ -396,6 +398,146 @@ fn has_unsupported_compression_ext(name: &str) -> bool {
         || lower.ends_with(".lz4")
         || lower.ends_with(".zip")
         || lower.ends_with(".tar")
+}
+
+/// Hard upper bound (1 MiB) on `/etc/localtime` TZif file contents.
+pub const MAX_LOCALTIME_TZIF_BYTES: usize = 1024 * 1024;
+const MAX_LOCALTIME_SYMLINK_HOPS: usize = 8;
+
+/// Read `<root>/etc/localtime` as raw TZif bytes (bounded to `<= 1 MiB`), resolving symlinks
+/// strictly confined inside `<root>` when `sysfs_root` or `ENV_SYSFS_ROOT` is set.
+///
+/// Never falls back to host `/etc/localtime` or host `/usr/share/zoneinfo` when a custom root is
+/// active. Absolute symlink targets (such as `/usr/share/zoneinfo/Asia/Shanghai`) are remapped
+/// strictly under `<root>` in confined mode; escaping `..` traversals, drive prefixes, symlink
+/// loops beyond 8 hops, missing files, non-regular targets, and oversized files return `None`.
+pub fn read_localtime_tzif(sysfs_root: Option<&Path>) -> Option<Vec<u8>> {
+    let (root, confined) = if let Some(r) = sysfs_root {
+        (r.to_path_buf(), true)
+    } else if let Some(env_root) = std::env::var_os(ENV_SYSFS_ROOT).filter(|v| !v.is_empty()) {
+        (PathBuf::from(env_root), true)
+    } else if cfg!(unix) {
+        (PathBuf::from("/"), false)
+    } else {
+        return None;
+    };
+
+    let mut current: Vec<OsString> = Vec::new();
+    let mut remaining: VecDeque<OsString> = VecDeque::new();
+    remaining.push_back(OsString::from("etc"));
+    remaining.push_back(OsString::from("localtime"));
+
+    let mut hops = 0usize;
+    while let Some(part) = remaining.pop_front() {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            if confined && current.is_empty() {
+                return None;
+            }
+            current.pop();
+            continue;
+        }
+
+        current.push(part);
+        let candidate = join_os_components(&root, &current);
+        let meta = fs::symlink_metadata(&candidate).ok()?;
+
+        if meta.file_type().is_symlink() {
+            hops += 1;
+            if hops > MAX_LOCALTIME_SYMLINK_HOPS {
+                return None;
+            }
+            let target = fs::read_link(&candidate).ok()?;
+            current.pop();
+
+            let mut is_abs = target.is_absolute();
+            #[cfg(windows)]
+            {
+                if target.to_string_lossy().starts_with('/') {
+                    is_abs = true;
+                }
+            }
+
+            let mut target_parts: Vec<OsString> = Vec::new();
+            for comp in target.components() {
+                match comp {
+                    Component::Prefix(_) => {
+                        if confined {
+                            return None;
+                        }
+                        is_abs = true;
+                    }
+                    Component::RootDir => {
+                        is_abs = true;
+                    }
+                    Component::CurDir => {}
+                    Component::ParentDir => target_parts.push(OsString::from("..")),
+                    Component::Normal(os) => target_parts.push(os.to_os_string()),
+                }
+            }
+
+            if is_abs {
+                current.clear();
+            }
+            for item in target_parts.into_iter().rev() {
+                remaining.push_front(item);
+            }
+            continue;
+        }
+
+        if !remaining.is_empty() {
+            if !meta.file_type().is_dir() {
+                return None;
+            }
+            continue;
+        }
+
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        if confined {
+            let canon_root = fs::canonicalize(&root).ok()?;
+            let canon_file = fs::canonicalize(&candidate).ok()?;
+            if !canon_file.starts_with(&canon_root) {
+                return None;
+            }
+        }
+
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+        }
+
+        let file = opts.open(&candidate).ok()?;
+        let opened_meta = file.metadata().ok()?;
+        if !opened_meta.file_type().is_file() || opened_meta.len() > MAX_LOCALTIME_TZIF_BYTES as u64
+        {
+            return None;
+        }
+
+        let limit_plus_one = (MAX_LOCALTIME_TZIF_BYTES as u64).saturating_add(1);
+        let mut buf = Vec::new();
+        file.take(limit_plus_one).read_to_end(&mut buf).ok()?;
+        if buf.is_empty() || buf.len() > MAX_LOCALTIME_TZIF_BYTES {
+            return None;
+        }
+        return Some(buf);
+    }
+
+    None
+}
+
+fn join_os_components(root: &Path, comps: &[OsString]) -> PathBuf {
+    let mut path = root.to_path_buf();
+    for comp in comps {
+        path.push(comp);
+    }
+    path
 }
 
 fn resolve_var_log_dir(sysfs_root: Option<&Path>) -> Option<PathBuf> {
@@ -971,5 +1113,81 @@ mod tests {
         assert!(matches!(timed_out, OsError::Timeout("journalctl")));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_localtime_tzif_isolates_root_and_enforces_size_limit() {
+        let root = temp_root("localtime-basic");
+        // Missing /etc/localtime inside custom root must return None (never fall back to host).
+        assert_eq!(read_localtime_tzif(Some(&root)), None);
+
+        let etc_dir = root.join("etc");
+        fs::create_dir_all(&etc_dir).unwrap();
+        let payload = b"TZif2fake-zoneinfo-bytes";
+        fs::write(etc_dir.join("localtime"), payload).unwrap();
+        assert_eq!(
+            read_localtime_tzif(Some(&root)).as_deref(),
+            Some(payload.as_slice())
+        );
+
+        // Oversized (> 1 MiB) localtime file must return None.
+        let huge = vec![b'T'; MAX_LOCALTIME_TZIF_BYTES + 1];
+        fs::write(etc_dir.join("localtime"), &huge).unwrap();
+        assert_eq!(read_localtime_tzif(Some(&root)), None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_localtime_tzif_confines_symlinks_strictly_inside_root() {
+        let base = temp_root("localtime-symlink");
+        let root = base.join("sysroot");
+        let outside = base.join("outside-secret");
+        fs::create_dir_all(root.join("etc")).unwrap();
+        fs::create_dir_all(root.join("usr/share/zoneinfo/Asia")).unwrap();
+        fs::write(&outside, b"OUTSIDE_SECRET").unwrap();
+        let zone_bytes = b"TZif2-shanghai-fixture";
+        fs::write(root.join("usr/share/zoneinfo/Asia/Shanghai"), zone_bytes).unwrap();
+
+        // 1. Relative symlink confined inside root resolves cleanly.
+        let lt = root.join("etc/localtime");
+        std::os::unix::fs::symlink("../usr/share/zoneinfo/Asia/Shanghai", &lt).unwrap();
+        assert_eq!(
+            read_localtime_tzif(Some(&root)).as_deref(),
+            Some(zone_bytes.as_slice())
+        );
+
+        // 2. Absolute symlink remaps strictly under <root>, never reading host /usr/share/zoneinfo.
+        let _ = fs::remove_file(&lt);
+        std::os::unix::fs::symlink("/usr/share/zoneinfo/Asia/Shanghai", &lt).unwrap();
+        assert_eq!(
+            read_localtime_tzif(Some(&root)).as_deref(),
+            Some(zone_bytes.as_slice())
+        );
+
+        // 3. Absolute symlink missing under <root> returns None (never falls back to host /etc/localtime).
+        let _ = fs::remove_file(&lt);
+        std::os::unix::fs::symlink("/etc/hosts", &lt).unwrap();
+        assert_eq!(read_localtime_tzif(Some(&root)), None);
+
+        // 4. Relative `..` symlink escaping <root> returns None.
+        let _ = fs::remove_file(&lt);
+        std::os::unix::fs::symlink("../../outside-secret", &lt).unwrap();
+        assert_eq!(read_localtime_tzif(Some(&root)), None);
+
+        // 5. Symlink loop exceeds hop cap and returns None.
+        let _ = fs::remove_file(&lt);
+        let loop_b = root.join("etc/loop_b");
+        std::os::unix::fs::symlink("loop_b", &lt).unwrap();
+        std::os::unix::fs::symlink("localtime", &loop_b).unwrap();
+        assert_eq!(read_localtime_tzif(Some(&root)), None);
+
+        // 6. Escaping directory symlink at <root>/etc returns None.
+        let _ = fs::remove_dir_all(root.join("etc"));
+        std::os::unix::fs::symlink("../outside-etc", root.join("etc")).unwrap();
+        assert_eq!(read_localtime_tzif(Some(&root)), None);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

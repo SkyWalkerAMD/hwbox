@@ -14,6 +14,8 @@ use hwbox_proto::report::{
     SoftwareFaultKind, SoftwareFaultRecord, UserspaceCrashSummary, Verdict, VerdictPriority,
 };
 
+use crate::classifier::is_out_of_boot_window_bmc_sel;
+
 /// All diagnostic artifacts consumed by [`assess_attribution`].
 #[derive(Debug, Clone)]
 pub struct AttributionInput<'a> {
@@ -217,6 +219,9 @@ pub fn assess_attribution(input: &AttributionInput<'_>) -> AttributionAssessment
     let mut any_sysrq_event = false;
 
     for ev in input.events {
+        if is_out_of_boot_window_bmc_sel(ev, None, None) {
+            continue;
+        }
         let upper = ev.code.to_ascii_uppercase();
         if is_edac_ue_event(ev, &upper) {
             any_edac_ue = true;
@@ -1587,5 +1592,109 @@ mod tests {
         });
         assert_eq!(attr_p0.primary, AttributionClass::ExternalOps);
         assert_eq!(attr_p0.scores.external_ops, 75);
+    }
+
+    #[test]
+    fn out_of_boot_window_bmc_sel_does_not_hijack_p0_attribution() {
+        let mut stale_events: Vec<FaultEvent> = Vec::with_capacity(30);
+        for i in 0..4u16 {
+            let mut ev = FaultEvent::new(
+                format!("ipmi-sel-{:04x}", i + 1),
+                Subsystem::BmcIpmi,
+                Severity::Fatal,
+                "IPMI_SEL_PSU_FAILURE",
+                "Power Supply Failure detected",
+            );
+            ev.details = serde_json::json!({"out_of_boot_window": true});
+            stale_events.push(ev);
+        }
+        for (id, code) in [
+            ("ipmi-sel-0005", "IPMI_SEL_OEM_MEM_UE"),
+            ("ipmi-sel-0006", "IPMI_SEL_OEM_PCIE_FATAL"),
+            ("ipmi-sel-0007", "IPMI_SEL_THERMTRIP"),
+            ("ipmi-sel-0008", "IPMI_SEL_OEM_VRM_FAULT"),
+        ] {
+            let mut ev = FaultEvent::new(id, Subsystem::BmcIpmi, Severity::Fatal, code, code);
+            ev.details = serde_json::json!({"out_of_boot_window": true});
+            stale_events.push(ev);
+        }
+        let mut deassert_ev = FaultEvent::new(
+            "ipmi-sel-0009",
+            Subsystem::BmcIpmi,
+            Severity::Info,
+            "IPMI_SEL_TEMP_UC",
+            "Temperature sensor 0x05 Upper Critical going high (deasserted)",
+        );
+        deassert_ev.details = serde_json::json!({"is_deassert": true, "out_of_boot_window": true});
+        stale_events.push(deassert_ev);
+        for i in 9..30u16 {
+            let mut ev = FaultEvent::new(
+                format!("ipmi-sel-{:04x}", i + 1),
+                Subsystem::BmcIpmi,
+                Severity::Warning,
+                "IPMI_SEL_SENSOR",
+                "Stale sensor record",
+            );
+            ev.details = serde_json::json!({"out_of_boot_window": true});
+            stale_events.push(ev);
+        }
+
+        let clean_verdict = make_verdict(VerdictPriority::P0, RebootCategory::GracefulShutdown);
+        let attr_stale = assess_attribution(&AttributionInput {
+            verdict: &clean_verdict,
+            events: &stale_events,
+            software_faults: &[],
+            mca_faults: &[],
+            oc_posture: Some(&oc_posture(OcPostureStatus::Overclocked)),
+            hardware_health: Some(&clean_health()),
+            blackbox_tail: None,
+            history_pattern: None,
+            userspace_crashes: None,
+        });
+        assert_eq!(attr_stale.primary, AttributionClass::ExternalOps);
+        assert_eq!(attr_stale.scores.external_ops, 75);
+        assert_eq!(attr_stale.scores.hardware_stock_defect, 0);
+        assert!(!attr_stale.evidence.iter().any(|e| matches!(
+            e.code.as_str(),
+            "ops_contradicted_by_fault"
+                | "stock_peripheral_or_thermal_defect"
+                | "oc_contradicted_by_peripheral"
+        )));
+
+        // In-window asserted PSU failure (NOT tagged out_of_boot_window) still triggers all 3 penalties/bonuses.
+        let in_window_psu = FaultEvent::new(
+            "ipmi-sel-00ff",
+            Subsystem::BmcIpmi,
+            Severity::Fatal,
+            "IPMI_SEL_PSU_FAILURE",
+            "Power Supply Failure detected",
+        );
+        let attr_in_window = assess_attribution(&AttributionInput {
+            verdict: &clean_verdict,
+            events: &[in_window_psu],
+            software_faults: &[],
+            mca_faults: &[],
+            oc_posture: Some(&oc_posture(OcPostureStatus::Overclocked)),
+            hardware_health: Some(&clean_health()),
+            blackbox_tail: None,
+            history_pattern: None,
+            userspace_crashes: None,
+        });
+        assert_eq!(
+            attr_in_window.primary,
+            AttributionClass::HardwareStockDefect
+        );
+        assert!(attr_in_window
+            .evidence
+            .iter()
+            .any(|e| e.code == "ops_contradicted_by_fault" && e.delta == -60));
+        assert!(attr_in_window
+            .evidence
+            .iter()
+            .any(|e| e.code == "stock_peripheral_or_thermal_defect" && e.delta == 55));
+        assert!(attr_in_window
+            .evidence
+            .iter()
+            .any(|e| e.code == "oc_contradicted_by_peripheral" && e.delta == -45));
     }
 }

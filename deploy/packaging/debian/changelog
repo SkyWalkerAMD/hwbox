@@ -1,3 +1,26 @@
+hwbox (0.9.1-1) unstable; urgency=medium
+
+  * Release v0.9.1:
+    - Fix bare RFC 3164 syslog timestamp UTC conversion via root-confined
+      TZif parsing (eliminating fake Z/+8h drift under --since-utc/--until-utc).
+    - Eliminate kernel log false positives for sp5100_tco/iTCO_wdt init
+      banners and benign SCSI Unit Attention "Power-on or device reset
+      occurred".
+    - Downgrade bmc_sel deasserted recovery events to Info with dedup
+      isolation and exclude out-of-boot-window timestamped BMC SEL records
+      from incident verdicts, PSU health, and attribution.
+    - Add --redact-net network identifier redaction (with protected schema
+      keys), caller-aware REDACTION_NOTICE.txt header, and
+      schemas/live-report-v1.schema.json.
+    - Add unified grab exports (DIAGNOSIS.md, telemetry_tail.csv, offline
+      single-file REPORT.html) with --lang zh|en and archive budget tiering.
+    - Ship default journald persistence drop-in template
+      (60-hwbox-persistent.conf, SystemMaxUse=500M) with upgrade-safe
+      install, EL7/container-safe scriptlets, and uninstall preservation of
+      /var/log/journal; extend tests/distro_smoke.sh.
+
+ -- hwbox Maintainers <maintainers@example.invalid>  Wed, 23 Dec 2026 12:15:00 +0900
+
 hwbox (0.9.0-1) unstable; urgency=medium
 
   * Release v0.9.0:

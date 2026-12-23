@@ -39,6 +39,7 @@ use crate::commands::api_grab::{
 use crate::commands::grab::{execute_grab_with, parse_grab_last_n, GrabOptions};
 use crate::config::HwboxConfig;
 use crate::context_ingest::load_context_from_arg;
+use crate::diagnosis_export::ReportLang;
 use crate::forensics::{
     parse_collectors_arg, parse_since_boots, parse_since_days, parse_since_utc, parse_timeout_ms,
     parse_until_utc, run_diagnostics, validate_time_window_bounds,
@@ -323,6 +324,8 @@ pub fn execute_api(args: &[String]) -> (ApiEnvelope, i32) {
                 no_full_ring: parsed.no_full_ring,
                 no_collect: parsed.no_collect,
                 redact: parsed.redact,
+                redact_net: parsed.redact_net,
+                lang: parsed.lang,
                 yes: true,
                 format: parsed.format,
                 fast: false,
@@ -799,6 +802,8 @@ struct ParsedApiArgs {
     no_full_ring: bool,
     no_collect: bool,
     redact: Option<bool>,
+    redact_net: bool,
+    lang: Option<ReportLang>,
     max_archive_bytes: Option<u64>,
     neutral_root: Option<String>,
     format: Option<ArchiveFormat>,
@@ -861,6 +866,7 @@ fn detect_candidate_action(tail: &[String]) -> Option<String> {
                 | "--max-archive-bytes"
                 | "--neutral-root"
                 | "--format"
+                | "--lang"
                 | "-o"
                 | "--output"
                 | "--last"
@@ -896,6 +902,8 @@ fn parse_api_tail(
         no_full_ring: false,
         no_collect: false,
         redact: None,
+        redact_net: false,
+        lang: None,
         max_archive_bytes: None,
         neutral_root: None,
         format: None,
@@ -1259,6 +1267,24 @@ fn parse_api_tail(
                 ArchiveFormat::parse(val)
                     .map_err(|msg| ("invalid_archive_format", msg, json!({ "format": val })))?,
             );
+        } else if let Some(val) = arg.strip_prefix("--lang=") {
+            out.lang = Some(
+                ReportLang::parse(val)
+                    .map_err(|msg| ("invalid_lang", msg, json!({ "lang": val })))?,
+            );
+        } else if arg == "--lang" {
+            i += 1;
+            let val = tail.get(i).ok_or_else(|| {
+                (
+                    "missing_flag_value",
+                    "invalid --lang: invalid_lang: --lang requires <zh|en>".to_string(),
+                    json!({ "flag": "--lang" }),
+                )
+            })?;
+            out.lang = Some(
+                ReportLang::parse(val)
+                    .map_err(|msg| ("invalid_lang", msg, json!({ "lang": val })))?,
+            );
         } else if let Some(val) = arg.strip_prefix("--output=") {
             if val.trim().is_empty() {
                 return Err((
@@ -1309,6 +1335,8 @@ fn parse_api_tail(
             out.no_collect = true;
         } else if arg == "--redact" {
             redact_flag = true;
+        } else if arg == "--redact-net" {
+            out.redact_net = true;
         } else if arg == "--raw-id" {
             raw_id_flag = true;
         } else if arg.starts_with('-') {

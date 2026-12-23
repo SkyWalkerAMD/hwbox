@@ -69,6 +69,8 @@ rm -f \
 rmdir "${UNITDIR}/hwbox-watch.service.d" 2>/dev/null || true
 rmdir "${UNITDIR}/hwbox-collect.service.d" 2>/dev/null || true
 rmdir "${UNITDIR}/hwbox-receiver.service.d" 2>/dev/null || true
+rm -f /etc/systemd/journald.conf.d/60-hwbox-persistent.conf
+rmdir /etc/systemd/journald.conf.d 2>/dev/null || true
 
 SYSTEMD_TPL_DIR="${PREFIX}/share/hwbox/systemd"
 rm -f \
@@ -76,7 +78,8 @@ rm -f \
     "${SYSTEMD_TPL_DIR}/hwbox-watch.el7.conf" \
     "${SYSTEMD_TPL_DIR}/hwbox-collect.hardening.conf" \
     "${SYSTEMD_TPL_DIR}/hwbox-receiver.hardening.conf" \
-    "${SYSTEMD_TPL_DIR}/hwbox-receiver.el7.conf"
+    "${SYSTEMD_TPL_DIR}/hwbox-receiver.el7.conf" \
+    "${SYSTEMD_TPL_DIR}/60-hwbox-persistent.conf"
 rmdir "${SYSTEMD_TPL_DIR}" 2>/dev/null || true
 rmdir "${PREFIX}/share/hwbox" 2>/dev/null || true
 rm -f "${PRESETDIR}/85-hwbox.preset"

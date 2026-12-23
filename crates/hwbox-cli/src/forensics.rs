@@ -47,6 +47,7 @@ use hwbox_decode::taint::{
     has_hardware_or_crash_taint, taint_flag_names, TAINT_BIT_DIE, TAINT_BIT_MACHINE_CHECK,
 };
 use hwbox_decode::time_window::{parse_rfc3339_utc, TimeWindow};
+use hwbox_decode::tzif::TzifData;
 use hwbox_decode::wtmp::{
     parse_last_x_text, parse_wtmp_binary, WtmpSummary, UT_BOOT_TIME, UT_RUN_LVL,
 };
@@ -58,6 +59,7 @@ use hwbox_os::cmd_exec::{
 use hwbox_os::hist_logs::{
     collect_rotated_var_logs, has_persistent_journal_dir,
     probe_journal_boot_logs_windowed_isolated, probe_journal_list_boots_isolated,
+    read_localtime_tzif,
 };
 use hwbox_os::host_resources::{probe_host_resources, probe_last_x_reboots_isolated};
 use hwbox_os::ipmi_ioctl::LinuxIpmiDevice;
@@ -450,6 +452,18 @@ pub fn run_diagnostics_with_clock(
     };
     collectors.insert("bmc_sel".to_string(), h_bmc);
 
+    let need_local_tz = !budget.is_exhausted()
+        && (allows("journald_history")
+            || allows("syslog_rotated")
+            || allows("mcelog")
+            || allows("pstore")
+            || allows("kdump"));
+    let local_tz = if need_local_tz {
+        read_localtime_tzif(sysfs_root).and_then(|bytes| TzifData::parse(&bytes).ok())
+    } else {
+        None
+    };
+
     // 9. journald_history
     let (h_journal, journal_boots) = if !allows("journald_history") {
         (
@@ -463,6 +477,7 @@ pub fn run_diagnostics_with_clock(
             sysfs,
             sysfs_root,
             now_s,
+            local_tz.as_ref(),
             opts,
             &window,
             &budget,
@@ -477,7 +492,15 @@ pub fn run_diagnostics_with_clock(
     } else if budget.is_exhausted() {
         skipped_budget_exhausted()
     } else {
-        collect_syslog_rotated(sysfs, sysfs_root, now_s, opts, &budget, &mut builder)
+        collect_syslog_rotated(
+            sysfs,
+            sysfs_root,
+            now_s,
+            local_tz.as_ref(),
+            opts,
+            &budget,
+            &mut builder,
+        )
     };
     collectors.insert("syslog_rotated".to_string(), h_syslog);
 
@@ -497,7 +520,14 @@ pub fn run_diagnostics_with_clock(
     } else if budget.is_exhausted() {
         skipped_budget_exhausted()
     } else {
-        collect_mcelog(sysfs, sysfs_root, now_s, opts, &mut builder)
+        collect_mcelog(
+            sysfs,
+            sysfs_root,
+            now_s,
+            local_tz.as_ref(),
+            opts,
+            &mut builder,
+        )
     };
     collectors.insert("mcelog".to_string(), h_mcelog);
 
@@ -507,7 +537,7 @@ pub fn run_diagnostics_with_clock(
     } else if budget.is_exhausted() {
         skipped_budget_exhausted()
     } else {
-        collect_pstore(sysfs, now_s, opts, &mut builder)
+        collect_pstore(sysfs, now_s, local_tz.as_ref(), opts, &mut builder)
     };
     collectors.insert("pstore".to_string(), h_pstore);
 
@@ -517,7 +547,14 @@ pub fn run_diagnostics_with_clock(
     } else if budget.is_exhausted() {
         skipped_budget_exhausted()
     } else {
-        collect_kdump(sysfs, sysfs_root, now_s, opts, &mut builder)
+        collect_kdump(
+            sysfs,
+            sysfs_root,
+            now_s,
+            local_tz.as_ref(),
+            opts,
+            &mut builder,
+        )
     };
     collectors.insert("kdump".to_string(), h_kdump);
 
@@ -1661,10 +1698,12 @@ fn collect_bmc_sel(
 // Collector 9: journald_history
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn collect_journald_history(
     sysfs: &dyn SysfsAccess,
     sysfs_root: Option<&Path>,
     now_s: i64,
+    local_tz: Option<&TzifData>,
     opts: &DiagnosticsOptions,
     window: &TimeWindow,
     budget: &DeadlineBudget,
@@ -1801,6 +1840,7 @@ fn collect_journald_history(
                             Some(rec.boot_offset),
                             source,
                             now_s,
+                            local_tz,
                         ));
                     }
                 }
@@ -1895,6 +1935,7 @@ fn collect_syslog_rotated(
     sysfs: &dyn SysfsAccess,
     sysfs_root: Option<&Path>,
     now_s: i64,
+    local_tz: Option<&TzifData>,
     opts: &DiagnosticsOptions,
     budget: &DeadlineBudget,
     builder: &mut ForensicTimelineBuilder,
@@ -1948,6 +1989,7 @@ fn collect_syslog_rotated(
                         None,
                         "syslog_rotated",
                         now_s,
+                        local_tz,
                     ));
                 }
             }
@@ -2094,6 +2136,7 @@ fn collect_mcelog(
     sysfs: &dyn SysfsAccess,
     sysfs_root: Option<&Path>,
     now_s: i64,
+    local_tz: Option<&TzifData>,
     opts: &DiagnosticsOptions,
     builder: &mut ForensicTimelineBuilder,
 ) -> CollectorHealth {
@@ -2201,6 +2244,7 @@ fn collect_mcelog(
                     None,
                     "mcelog",
                     now_s,
+                    local_tz,
                 ));
             }
         }
@@ -2223,6 +2267,7 @@ fn collect_mcelog(
 fn collect_pstore(
     sysfs: &dyn SysfsAccess,
     now_s: i64,
+    local_tz: Option<&TzifData>,
     opts: &DiagnosticsOptions,
     builder: &mut ForensicTimelineBuilder,
 ) -> CollectorHealth {
@@ -2328,6 +2373,7 @@ fn collect_pstore(
             DiagnosticScope::PreviousBoot,
             Some(-1),
             now_s,
+            local_tz,
             builder,
         );
         records += r;
@@ -2347,6 +2393,7 @@ fn collect_pstore(
             DiagnosticScope::PreInstallHistory,
             None,
             now_s,
+            local_tz,
             builder,
         );
         records += r;
@@ -2380,6 +2427,7 @@ fn process_pstore_payload(
     scope: DiagnosticScope,
     boot_offset: Option<i32>,
     now_s: i64,
+    local_tz: Option<&TzifData>,
     builder: &mut ForensicTimelineBuilder,
 ) -> (u64, u64) {
     let mut records = 0u64;
@@ -2434,6 +2482,7 @@ fn process_pstore_payload(
                     boot_offset,
                     "pstore",
                     now_s,
+                    local_tz,
                 ));
             }
         }
@@ -2450,6 +2499,7 @@ fn collect_kdump(
     sysfs: &dyn SysfsAccess,
     sysfs_root: Option<&Path>,
     now_s: i64,
+    local_tz: Option<&TzifData>,
     opts: &DiagnosticsOptions,
     builder: &mut ForensicTimelineBuilder,
 ) -> CollectorHealth {
@@ -2519,6 +2569,7 @@ fn collect_kdump(
                     None,
                     "kdump",
                     now_s,
+                    local_tz,
                 ));
             }
         }
@@ -4006,11 +4057,12 @@ fn historical_log_match_to_signal(
     boot_offset: Option<i32>,
     source: &str,
     now_s: i64,
+    tz: Option<&TzifData>,
 ) -> RawForensicSignal {
     let timestamp = m
         .timestamp
         .as_deref()
-        .map(|ts| normalize_log_timestamp(ts, now_s));
+        .map(|ts| normalize_log_timestamp_with_tz(ts, now_s, tz));
 
     // Enrich NVIDIA Xid / fallen-off-bus lines via `correlate_nvidia_xid_line`.
     if matches!(
@@ -4267,16 +4319,40 @@ fn classify_historical_match(
     }
 }
 
-/// Normalize bare RFC3164 timestamps (`"Dec 14 22:15:01"`) to UTC ISO-8601 (`"2026-12-14T22:15:01Z"`)
-/// using the current UTC year so syslog rotated entries align with journald and rasdaemon minute
-/// buckets. Leaves already-ISO-8601 and monotonic bracket timestamps untouched.
-fn normalize_log_timestamp(raw: &str, now_s: i64) -> String {
+/// Normalize a log timestamp into canonical UTC RFC 3339 (`...Z`) when an explicit timezone
+/// offset or parsed local [`TzifData`] is available.
+///
+/// - Timestamps already carrying an explicit timezone offset (`Z`, `+HH:MM`, `-HH:MM`, `+HHMM`,
+///   `-HHMM`) are converted to UTC RFC 3339 regardless of `tz`.
+/// - Bare RFC 3164 timestamps (`"Dec 22 17:40:51"`) are converted via `tz.local_to_utc_epoch(...)`
+///   using the local year inferred from `now_s` (handling Dec 31 / Jan 1 rollovers). When `tz` is
+///   `None`, bare RFC 3164 timestamps are returned untouched without fabricating a fake `Z` suffix
+///   so `--since-utc` / `--until-utc` never mis-filters them with +8h/+9h drift.
+/// - Other formats (e.g. monotonic `[12345.678]`) are returned trimmed as-is.
+pub(crate) fn normalize_log_timestamp_with_tz(
+    raw: &str,
+    now_s: i64,
+    tz: Option<&TzifData>,
+) -> String {
     let trimmed = raw.trim();
+
+    if let Ok(epoch_s) = parse_rfc3339_utc(trimmed) {
+        return format_utc_iso8601(epoch_s);
+    }
+    if let Some(epoch_s) = parse_rfc3339_compact_offset_utc(trimmed) {
+        return format_utc_iso8601(epoch_s);
+    }
+
     if trimmed.len() == 15
         && trimmed.is_ascii()
         && trimmed.as_bytes()[3] == b' '
         && trimmed.as_bytes()[6] == b' '
+        && trimmed.as_bytes()[9] == b':'
+        && trimmed.as_bytes()[12] == b':'
     {
+        let Some(tz_data) = tz else {
+            return trimmed.to_string();
+        };
         let month_opt = match &trimmed[0..3] {
             "Jan" => Some(1u32),
             "Feb" => Some(2),
@@ -4299,22 +4375,51 @@ fn normalize_log_timestamp(raw: &str, now_s: i64) -> String {
                 trimmed[10..12].parse::<i64>(),
                 trimmed[13..15].parse::<i64>(),
             ) {
-                let now_iso = format_utc_iso8601(now_s);
+                let local_now_s = now_s.saturating_add(i64::from(tz_data.utc_offset_at(now_s)));
+                let now_iso = format_utc_iso8601(local_now_s);
                 if let Ok(mut year) = now_iso[0..4].parse::<i64>() {
-                    if let Some(candidate_s) = civil_to_epoch_s(year, month, day, hh, mm, ss) {
-                        // Guard year rollover (e.g. Dec 31 log read on Jan 1).
+                    if let Some(candidate_s) =
+                        tz_data.local_to_utc_epoch(year, month, day, hh, mm, ss)
+                    {
+                        // Guard year rollover (e.g. Dec 31 local log read on Jan 1 local).
                         if candidate_s > now_s.saturating_add(2 * 86_400) {
                             year -= 1;
+                            if let Some(prev_s) =
+                                tz_data.local_to_utc_epoch(year, month, day, hh, mm, ss)
+                            {
+                                return format_utc_iso8601(prev_s);
+                            }
+                            return trimmed.to_string();
                         }
-                        if let Some(final_s) = civil_to_epoch_s(year, month, day, hh, mm, ss) {
-                            return format_utc_iso8601(final_s);
-                        }
+                        return format_utc_iso8601(candidate_s);
                     }
                 }
             }
         }
     }
     trimmed.to_string()
+}
+
+fn parse_rfc3339_compact_offset_utc(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() < 24 || !b.is_ascii() {
+        return None;
+    }
+    let sign_idx = b.len() - 5;
+    if (b[sign_idx] != b'+' && b[sign_idx] != b'-')
+        || !b[sign_idx + 1..].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let expanded = format!("{}:{}", &s[..sign_idx + 3], &s[sign_idx + 3..]);
+    parse_rfc3339_utc(&expanded).ok()
+}
+
+/// Wrapper delegating to [`normalize_log_timestamp_with_tz`] with no local timezone (`None`),
+/// so bare RFC 3164 timestamps never receive a fabricated `Z` suffix.
+#[cfg(test)]
+fn normalize_log_timestamp(raw: &str, now_s: i64) -> String {
+    normalize_log_timestamp_with_tz(raw, now_s, None)
 }
 
 fn civil_to_epoch_s(year: i64, month: u32, day: u32, hour: i64, min: i64, sec: i64) -> Option<i64> {
@@ -5033,6 +5138,143 @@ mod tests {
             CollectorHealthStatus::Disabled
         );
         assert!(!summary.partial_degraded);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn build_fixed_tzif_v2(utoff_s: i32, abbrev: &[u8], posix_footer: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (ver, _) in [(b'2', 4usize), (b'2', 8usize)] {
+            out.extend_from_slice(b"TZif");
+            out.push(ver);
+            out.extend_from_slice(&[0u8; 15]);
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(&1u32.to_be_bytes());
+            out.extend_from_slice(&(abbrev.len() as u32).to_be_bytes());
+            out.extend_from_slice(&utoff_s.to_be_bytes());
+            out.push(0);
+            out.push(0);
+            out.extend_from_slice(abbrev);
+        }
+        out.push(b'\n');
+        out.extend_from_slice(posix_footer.as_bytes());
+        out.push(b'\n');
+        out
+    }
+
+    #[test]
+    fn normalize_log_timestamp_with_tz_converts_rfc3164_or_preserves_bare_without_fake_z() {
+        let cst_bytes = build_fixed_tzif_v2(8 * 3_600, b"CST\0", "CST-8");
+        let cst = TzifData::parse(&cst_bytes).expect("parse CST-8");
+        let now_s = 1_797_940_800i64; // 2026-12-22T12:00:00Z
+
+        // With CST-8 TZif: 17:40:51 CST -> 09:40:51Z
+        assert_eq!(
+            normalize_log_timestamp_with_tz("Dec 22 17:40:51", now_s, Some(&cst)),
+            "2026-12-22T09:40:51Z"
+        );
+        // Without TZif: bare RFC 3164 stays bare (no fabricated Z!)
+        assert_eq!(
+            normalize_log_timestamp_with_tz("Dec 22 17:40:51", now_s, None),
+            "Dec 22 17:40:51"
+        );
+        assert_eq!(
+            normalize_log_timestamp("Dec 22 17:40:51", now_s),
+            "Dec 22 17:40:51"
+        );
+        // Explicit offset timestamps convert to UTC even without local TZif
+        assert_eq!(
+            normalize_log_timestamp_with_tz("2026-12-22T17:40:51+08:00", now_s, None),
+            "2026-12-22T09:40:51Z"
+        );
+        assert_eq!(
+            normalize_log_timestamp_with_tz("2026-12-22T17:40:51+0800", now_s, None),
+            "2026-12-22T09:40:51Z"
+        );
+        // Year rollover using local date: 2026-12-31T20:00:00Z is 2027-01-01 04:00:00 CST
+        let ny_now_s = 1_798_747_200i64;
+        assert_eq!(
+            normalize_log_timestamp_with_tz("Jan 01 03:00:00", ny_now_s, Some(&cst)),
+            "2026-12-31T19:00:00Z"
+        );
+        assert_eq!(
+            normalize_log_timestamp_with_tz("Dec 31 23:00:00", ny_now_s, Some(&cst)),
+            "2026-12-31T15:00:00Z"
+        );
+        // Monotonic dmesg prefix untouched
+        assert_eq!(
+            normalize_log_timestamp_with_tz("[12345.678]", now_s, Some(&cst)),
+            "[12345.678]"
+        );
+    }
+
+    #[test]
+    fn syslog_rotated_uses_localtime_tzif_and_avoids_fake_z_when_absent() {
+        let root = temp_root("syslog-tzif");
+        fs::create_dir_all(root.join("var/log")).unwrap();
+        fs::create_dir_all(root.join("etc")).unwrap();
+        fs::write(
+            root.join("var/log/messages"),
+            b"Dec 22 17:40:51 node-a kernel: Out of memory: Killed process 42 (app)\n\
+              Dec 22 17:40:52 node-a kernel: sp5100_tco: SP5100/SB800 TCO WatchDog Timer Driver\n\
+              Dec 22 17:40:53 node-a kernel: sd 13:0:0:0: Power-on or device reset occurred\n",
+        )
+        .unwrap();
+
+        let clock = MockClock::from_secs(1_797_940_800, 0); // 2026-12-22T12:00:00Z
+        let sysfs = RealSysfs::with_root(&root);
+        let opts = DiagnosticsOptions {
+            history_included: true,
+            ..DiagnosticsOptions::default()
+        };
+
+        // 1. Without etc/localtime: bare RFC 3164 has no fake Z, and benign lines are ignored.
+        let no_tz = run_diagnostics_with_clock(&sysfs, Some(&root), None, &clock, &opts);
+        assert_eq!(no_tz.fault_timeline.len(), 1);
+        assert_eq!(
+            no_tz.fault_timeline[0].first_seen_at.as_deref(),
+            Some("Dec 22 17:40:51")
+        );
+
+        // Active UTC time window must NOT match un-zoned PreInstallHistory under fake +8h drift.
+        let windowed_no_tz = run_diagnostics_with_clock(
+            &sysfs,
+            Some(&root),
+            None,
+            &clock,
+            &DiagnosticsOptions {
+                history_included: true,
+                since_utc_s: Some(1_797_932_400), // 2026-12-22T09:40:00Z
+                until_utc_s: Some(1_797_932_520), // 2026-12-22T09:42:00Z
+                ..DiagnosticsOptions::default()
+            },
+        );
+        assert!(windowed_no_tz.fault_timeline.is_empty());
+
+        // 2. With CST-8 etc/localtime: timestamp converts to 2026-12-22T09:40:51Z and matches UTC window.
+        let cst_bytes = build_fixed_tzif_v2(8 * 3_600, b"CST\0", "CST-8");
+        fs::write(root.join("etc/localtime"), &cst_bytes).unwrap();
+
+        let with_tz = run_diagnostics_with_clock(
+            &sysfs,
+            Some(&root),
+            None,
+            &clock,
+            &DiagnosticsOptions {
+                history_included: true,
+                since_utc_s: Some(1_797_932_400), // 2026-12-22T09:40:00Z
+                until_utc_s: Some(1_797_932_520), // 2026-12-22T09:42:00Z
+                ..DiagnosticsOptions::default()
+            },
+        );
+        assert_eq!(with_tz.fault_timeline.len(), 1);
+        assert_eq!(
+            with_tz.fault_timeline[0].first_seen_at.as_deref(),
+            Some("2026-12-22T09:40:51Z")
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

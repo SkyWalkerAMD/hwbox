@@ -157,6 +157,10 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
 
 /// Parse ISO-8601 / RFC-3339 timestamps (`YYYY-MM-DD[T| ]HH:MM[:SS[.frac]][Z|+HH:MM|-HH:MM|+HHMM|-HHMM]`)
 /// into UTC `(epoch_s, subsec_ns)`.
+///
+/// Bare RFC-3164 prefixes (e.g. `"Dec 22 17:40:51"`) do not match this grammar and return `None`.
+/// Naive ISO-8601 strings without an explicit timezone suffix remain defaulted to UTC (`0`) for
+/// backward compatibility with existing collectors that emit UTC without a trailing `Z`.
 fn parse_iso8601_utc(raw: &str) -> Option<(ParsedUtc, bool)> {
     let s = raw.trim();
     let b = s.as_bytes();
@@ -1249,7 +1253,16 @@ impl ForensicTimelineBuilder {
         scope: DiagnosticScope,
     ) {
         let category = map_fault_event_category(ev);
-        let severity = DiagnosticSeverity::from(ev.severity);
+        // Keep deasserted BMC IPMI recovery transitions at Info (except PSU presence lost Warning,
+        // per `ipmi.rs` 0x08/0x00) so they are never promoted to Critical active faults.
+        let severity = if is_legacy_bmc_deassert(ev)
+            && !(ev.code.eq_ignore_ascii_case("IPMI_SEL_PSU_PRESENCE")
+                && ev.severity == hwbox_proto::fault::Severity::Warning)
+        {
+            DiagnosticSeverity::Info
+        } else {
+            DiagnosticSeverity::from(ev.severity)
+        };
         let source = extract_legacy_source(ev);
         let dedup_domain = derive_legacy_dedup_domain(ev);
         let timestamp = ev
@@ -1428,6 +1441,15 @@ fn extract_legacy_source(ev: &FaultEvent) -> String {
     }
 }
 
+fn is_legacy_bmc_deassert(ev: &FaultEvent) -> bool {
+    ev.subsystem == Subsystem::BmcIpmi
+        && ev
+            .details
+            .get("is_deassert")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+}
+
 fn derive_legacy_dedup_domain(ev: &FaultEvent) -> String {
     let code_lower = sanitize_and_truncate_utf8(&ev.code, 96).to_ascii_lowercase();
 
@@ -1500,7 +1522,19 @@ fn derive_legacy_dedup_domain(ev: &FaultEvent) -> String {
                 _ => format!("nvme:{code_lower}"),
             }
         }
-        Subsystem::BmcIpmi => format!("bmc_sel:{code_lower}"),
+        Subsystem::BmcIpmi => {
+            // Isolate sensor number and assert/deassert state so a longer "(deasserted)" recovery
+            // line in the same minute can never merge into an asserted Critical fault and steal text.
+            let assert_tag = if is_legacy_bmc_deassert(ev) {
+                "deassert"
+            } else {
+                "assert"
+            };
+            match ev.details.get("sensor_num").and_then(|v| v.as_u64()) {
+                Some(sensor_num) => format!("bmc_sel:{code_lower}:s{sensor_num:02x}:{assert_tag}"),
+                None => format!("bmc_sel:{code_lower}:{assert_tag}"),
+            }
+        }
         Subsystem::AcpiCper => format!("acpi_bert:{code_lower}"),
         Subsystem::ThermalPower => format!("thermal:{code_lower}"),
         _ => format!("{}:{code_lower}", ev.subsystem.as_str()),
@@ -2514,5 +2548,120 @@ mod tests {
         assert_eq!(oom.last_seen_at.as_deref(), Some("2026-12-21T01:00:40Z"));
         assert_eq!(oom.raw_excerpt, "inside-excerpt");
         assert!(timeline.iter().any(|f| f.source == "edac_sysfs"));
+    }
+
+    #[test]
+    fn legacy_bmc_sel_deassert_never_merges_with_asserted_and_stays_info() {
+        let mut builder = ForensicTimelineBuilder::default();
+
+        // Asserted threshold fault (Error -> Critical) on sensor 0x05.
+        let mut asserted = FaultEvent::new(
+            "ipmi-sel-0010",
+            Subsystem::BmcIpmi,
+            Severity::Error,
+            "IPMI_SEL_TEMP_UC",
+            "Temperature sensor 0x05 Upper Critical going high",
+        );
+        asserted.aligned_ts_s = Some(1_797_961_205);
+        asserted.details = json!({"sensor_num": 0x05, "is_deassert": false});
+        builder.push_legacy_fault_event(&asserted, None, None, DiagnosticScope::FirmwarePersistent);
+
+        // Same-minute longer deasserted recovery (Info) on same sensor 0x05 MUST stay separate Info
+        // and MUST NOT overwrite the asserted Critical summary.
+        let mut deasserted = FaultEvent::new(
+            "ipmi-sel-0011",
+            Subsystem::BmcIpmi,
+            Severity::Info,
+            "IPMI_SEL_TEMP_UC",
+            "Temperature sensor 0x05 Upper Critical going high (deasserted)",
+        );
+        deasserted.aligned_ts_s = Some(1_797_961_215);
+        deasserted.details = json!({"sensor_num": 0x05, "is_deassert": true});
+        builder.push_legacy_fault_event(
+            &deasserted,
+            None,
+            None,
+            DiagnosticScope::FirmwarePersistent,
+        );
+
+        // Different sensor (0x06) asserted in same minute MUST also stay distinct.
+        let mut other_sensor = FaultEvent::new(
+            "ipmi-sel-0012",
+            Subsystem::BmcIpmi,
+            Severity::Error,
+            "IPMI_SEL_TEMP_UC",
+            "Temperature sensor 0x06 Upper Critical going high",
+        );
+        other_sensor.aligned_ts_s = Some(1_797_961_220);
+        other_sensor.details = json!({"sensor_num": 0x06, "is_deassert": false});
+        builder.push_legacy_fault_event(
+            &other_sensor,
+            None,
+            None,
+            DiagnosticScope::FirmwarePersistent,
+        );
+
+        // Standalone deasserted event mistakenly tagged Error still downgrades to Info.
+        let mut standalone_deassert = FaultEvent::new(
+            "ipmi-sel-0013",
+            Subsystem::BmcIpmi,
+            Severity::Error,
+            "IPMI_SEL_TEMP_UC",
+            "Temperature sensor 0x07 Upper Critical going high (deasserted)",
+        );
+        standalone_deassert.aligned_ts_s = Some(1_797_961_290);
+        standalone_deassert.details = json!({"sensor_num": 0x07, "is_deassert": true});
+        builder.push_legacy_fault_event(
+            &standalone_deassert,
+            None,
+            None,
+            DiagnosticScope::FirmwarePersistent,
+        );
+
+        // Exception per ipmi.rs (0x08/0x00): PSU presence lost (deasserted) Warning stays Warning.
+        let mut psu_lost = FaultEvent::new(
+            "ipmi-sel-0014",
+            Subsystem::BmcIpmi,
+            Severity::Warning,
+            "IPMI_SEL_PSU_PRESENCE",
+            "Power Supply Presence lost (deasserted)",
+        );
+        psu_lost.aligned_ts_s = Some(1_797_961_350);
+        psu_lost.details = json!({"sensor_num": 0x20, "is_deassert": true});
+        builder.push_legacy_fault_event(&psu_lost, None, None, DiagnosticScope::FirmwarePersistent);
+
+        let faults = builder.build();
+        assert_eq!(faults.len(), 5, "expected 5 isolated records: {faults:?}");
+
+        let f_s05_assert = faults
+            .iter()
+            .find(|f| f.summary == "Temperature sensor 0x05 Upper Critical going high")
+            .expect("asserted s05 record kept with original text");
+        assert_eq!(f_s05_assert.severity, DiagnosticSeverity::Critical);
+        assert!(!f_s05_assert.summary.contains("(deasserted)"));
+
+        let f_s05_deassert = faults
+            .iter()
+            .find(|f| f.summary == "Temperature sensor 0x05 Upper Critical going high (deasserted)")
+            .expect("deasserted s05 record isolated");
+        assert_eq!(f_s05_deassert.severity, DiagnosticSeverity::Info);
+
+        let f_s06 = faults
+            .iter()
+            .find(|f| f.summary == "Temperature sensor 0x06 Upper Critical going high")
+            .expect("sensor 0x06 kept separate");
+        assert_eq!(f_s06.severity, DiagnosticSeverity::Critical);
+
+        let f_s07 = faults
+            .iter()
+            .find(|f| f.summary == "Temperature sensor 0x07 Upper Critical going high (deasserted)")
+            .expect("standalone deasserted s07");
+        assert_eq!(f_s07.severity, DiagnosticSeverity::Info);
+
+        let f_psu = faults
+            .iter()
+            .find(|f| f.summary == "Power Supply Presence lost (deasserted)")
+            .expect("PSU presence lost kept");
+        assert_eq!(f_psu.severity, DiagnosticSeverity::Warning);
     }
 }

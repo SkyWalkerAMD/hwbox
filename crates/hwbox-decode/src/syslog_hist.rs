@@ -663,19 +663,21 @@ fn classify_historical_log_line(body: &str) -> Option<(HistoricalLogKind, String
     }
 
     // 5. Watchdog reset / lockup detector.
+    let is_itco = lower.contains("itco_wdt");
+    let is_sp5100 = lower.contains("sp5100_tco");
+    let is_wdt_driver_fault = (is_itco || is_sp5100) && is_watchdog_driver_fault(&lower);
     if lower.contains("watchdog: bug: soft lockup")
         || lower.contains("watchdog detected hard lockup")
-        || lower.contains("itco_wdt")
         || lower.contains("watchdog did not stop")
         || lower.contains("watchdog reset")
         || lower.contains("watchdog timeout")
-        || lower.contains("sp5100_tco")
+        || is_wdt_driver_fault
     {
         let sub = if lower.contains("hard lockup") {
             "hard_lockup"
         } else if lower.contains("soft lockup") {
             "soft_lockup"
-        } else if lower.contains("itco_wdt") {
+        } else if is_itco {
             "itco_wdt"
         } else {
             "reset"
@@ -841,13 +843,47 @@ fn classify_historical_log_line(body: &str) -> Option<(HistoricalLogKind, String
     None
 }
 
+fn is_watchdog_driver_fault(lower: &str) -> bool {
+    const BENIGN_BANNERS: [&str; 7] = [
+        "timer driver",
+        "initialized",
+        "found",
+        "mmio",
+        "registered",
+        "loaded",
+        "version",
+    ];
+    const FAULT_TERMS: [&str; 9] = [
+        "did not stop",
+        "reset",
+        "timeout",
+        "expired",
+        "failed",
+        "error",
+        "hang",
+        "cardreset",
+        "unexpected close",
+    ];
+
+    if FAULT_TERMS.iter().any(|t| lower.contains(t)) {
+        return true;
+    }
+    if BENIGN_BANNERS.iter().any(|t| lower.contains(t)) {
+        return false;
+    }
+    false
+}
+
 fn is_storage_io_or_media_error(lower: &str) -> bool {
     if lower.contains("blk_update_request: i/o error")
         || lower.contains("i/o error, dev ")
         || lower.contains("buffer i/o error on dev")
+        || lower.contains("rejecting i/o to offline device")
         || lower.contains("critical medium error")
         || lower.contains("sense key: medium error")
+        || lower.contains("sense key : medium error")
         || lower.contains("sense key: hardware error")
+        || lower.contains("sense key : hardware error")
         || lower.contains("media and data integrity")
         || lower.contains("ext4-fs error")
     {
@@ -860,25 +896,42 @@ fn is_storage_io_or_media_error(lower: &str) -> bool {
             || lower.contains("i/o ") && lower.contains("timeout")
             || lower.contains("aborting command")
             || lower.contains("critical warning")
+            || lower.contains("medium error")
             || lower.contains("i/o error"))
     {
         return true;
     }
 
-    if (lower.contains("ata")
+    if lower.contains("ata")
         && (lower.contains("hard resetting link")
             || lower.contains("softreset failed")
             || lower.contains("failed command:")
             || lower.contains("uncorrectable error")
             || lower.contains("drdy err")
-            || lower.contains("media error")))
-        || ((lower.contains("scsi") || lower.contains("sd "))
-            && (lower.contains("device reset")
-                || lower.contains("host reset")
-                || lower.contains("aborting command")
-                || lower.contains("medium error")))
+            || lower.contains("media error"))
     {
         return true;
+    }
+
+    if lower.contains("scsi") || lower.contains("sd ") {
+        if lower.contains("host reset")
+            || lower.contains("aborting command")
+            || lower.contains("medium error")
+        {
+            return true;
+        }
+        if lower.contains("device reset")
+            && !lower.contains("power-on or device reset occurred")
+            && (lower.contains("eh_")
+                || lower.contains("abort")
+                || lower.contains("failed")
+                || lower.contains("i/o error")
+                || lower.contains("medium error")
+                || lower.contains("timeout")
+                || lower.contains("offline"))
+        {
+            return true;
+        }
     }
 
     false
@@ -1265,5 +1318,68 @@ Dec 14 08:00:06 node-a systemd[1]: Started System Logging Service.
         assert_eq!(boots.len(), 2);
         assert_eq!(boots[0].boot_offset, -1);
         assert_eq!(boots[1].boot_offset, 0);
+    }
+
+    #[test]
+    fn gates_watchdog_driver_banners_and_scsi_unit_attention_while_keeping_real_faults() {
+        let benign = "\
+Dec 22 17:40:51 node-a kernel: sp5100_tco: SP5100/SB800 TCO WatchDog Timer Driver
+Dec 22 17:40:52 node-a kernel: sp5100_tco: initialized. heartbeat=60 sec (nowayout=0)
+Dec 22 17:40:53 node-a kernel: sp5100_tco: Using 0xfeb00000 for watchdog MMIO address
+Dec 22 17:40:54 node-a kernel: iTCO_wdt: Intel TCO WatchDog Timer Driver v1.11
+Dec 22 17:40:55 node-a kernel: iTCO_wdt: Found a ICH10 TCO device (Version=2, TCOBASE=0x0860)
+Dec 22 17:40:56 node-a kernel: iTCO_wdt iTCO_wdt: initialized. heartbeat=30 sec (nowayout=0)
+Dec 22 17:40:57 node-a kernel: sd 13:0:0:0: Power-on or device reset occurred
+Dec 22 17:40:58 node-a kernel: sd 13:0:0:0: [sdb] tag#0 Add. Sense: Power-on or device reset occurred
+Dec 22 17:40:59 node-a kernel: scsi 0:0:0:0: device reset
+";
+        let benign_res = scan_log_stream(benign.as_bytes(), false, None, &LogScanLimits::default())
+            .expect("scan benign watchdog and scsi lines");
+        assert!(
+            benign_res.matches.is_empty(),
+            "unexpected false positives: {:?}",
+            benign_res.matches
+        );
+
+        let faults = "\
+Dec 22 17:41:00 node-a kernel: sp5100_tco: watchdog timeout
+Dec 22 17:41:01 node-a kernel: sp5100_tco: Unexpected close, not stopping watchdog!
+Dec 22 17:41:02 node-a kernel: iTCO_wdt: Watchdog did not stop!
+Dec 22 17:41:03 node-a kernel: iTCO_wdt: cardreset
+Dec 22 17:41:04 node-a kernel: sp5100_tco: version 0.05 watchdog failed to stop
+Dec 22 17:41:05 node-a kernel: iTCO_wdt: Found a watchdog error, failed to reset
+Dec 22 17:41:06 node-a kernel: sp5100_tco: failed to initialize MMIO, watchdog error
+Dec 22 17:41:07 node-a kernel: iTCO_wdt: cardreset failed (version 2)
+Dec 22 17:41:08 node-a kernel: sp5100_tco: watchdog hardware not found, unexpected close
+Dec 22 17:41:09 node-a kernel: sd 13:0:0:0: [sdb] scsi_eh_1: device reset failed
+Dec 22 17:41:10 node-a kernel: scsi host1: aborting command
+Dec 22 17:41:11 node-a kernel: sd 13:0:0:0: [sdb] Sense Key: Medium Error
+Dec 22 17:41:12 node-a kernel: nvme0n1: Sense Key : Medium Error
+Dec 22 17:41:13 node-a kernel: blk_update_request: I/O error, dev sdb, sector 4096
+";
+        let fault_res = scan_log_stream(faults.as_bytes(), false, None, &LogScanLimits::default())
+            .expect("scan real watchdog and scsi faults");
+        let kinds: Vec<HistoricalLogKind> = fault_res.matches.iter().map(|m| m.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                HistoricalLogKind::WatchdogReset,
+                HistoricalLogKind::WatchdogReset,
+                HistoricalLogKind::WatchdogReset,
+                HistoricalLogKind::WatchdogReset,
+                HistoricalLogKind::WatchdogReset,
+                HistoricalLogKind::WatchdogReset,
+                HistoricalLogKind::WatchdogReset,
+                HistoricalLogKind::WatchdogReset,
+                HistoricalLogKind::WatchdogReset,
+                HistoricalLogKind::StorageIoResetOrMedia,
+                HistoricalLogKind::StorageIoResetOrMedia,
+                HistoricalLogKind::StorageIoResetOrMedia,
+                HistoricalLogKind::StorageIoResetOrMedia,
+                HistoricalLogKind::StorageIoResetOrMedia,
+            ]
+        );
+        assert_eq!(fault_res.matches[0].dedup_key, "watchdog:reset");
+        assert_eq!(fault_res.matches[2].dedup_key, "watchdog:itco_wdt");
     }
 }

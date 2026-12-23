@@ -194,6 +194,8 @@ jobs:
             "${DEB_STAGE}/usr/share/hwbox/systemd/hwbox-receiver.hardening.conf"
           install -m 0644 deploy/systemd/hwbox-receiver.el7.conf \
             "${DEB_STAGE}/usr/share/hwbox/systemd/hwbox-receiver.el7.conf"
+          install -m 0644 deploy/systemd/60-hwbox-persistent.conf \
+            "${DEB_STAGE}/usr/share/hwbox/systemd/60-hwbox-persistent.conf"
           install -m 0644 deploy/systemd/85-hwbox.preset \
             "${DEB_STAGE}/usr/lib/systemd/system-preset/85-hwbox.preset"
           install -m 0644 deploy/hwbox.toml.example "${DEB_STAGE}/etc/hwbox/hwbox.toml.example"

@@ -5,7 +5,7 @@
 [English](README.md) | 简体中文
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Version: 0.9.0](https://img.shields.io/badge/Version-0.9.0-brightgreen.svg)](CHANGELOG.md)
+[![Version: 0.9.1](https://img.shields.io/badge/Version-0.9.1-brightgreen.svg)](CHANGELOG.md)
 
 `hwbox` 是面向 Linux 服务器与工作站的单文件静态 Rust 二进制工具。它以极低开销常驻运行，将宕机前的功耗、温度、频率、电压与降频告警遥测持续写入固定大小的本地环形缓冲区（并支持加密认证的远程 UDP 实时镜像）；在机器异常重启后的下次启动早期自动汇聚固件、内核与 BMC 多源证据，按确定性的 **P0–P4** 优先级体系裁决重启根因，提供 **`hwbox api diagnostics --api 1`** 用于不因局部降级而失败的装前历史故障取证（`--history`），并提供极简一键入口：交互式向导（**`hwbox`** / **`hwbox menu`**）、**`hwbox check`**（装后一键只读健康总览）以及 **`hwbox grab`**（短别名 **`pack`**、**`log`** — 单层平铺 `.tar.gz` / `.zip` 诊断包）。
 
@@ -20,6 +20,9 @@ sudo hwbox grab
 
 # 秒级快速打包并输出 Windows 友好 .zip（跳过 6 路慢速/外部采集器；亦可用 `hwbox pack` / `hwbox log`）
 sudo hwbox grab --fast --format zip
+
+# 输出英文可视/AI 报告（REPORT.html、DIAGNOSIS.md、telemetry_tail.csv）并额外脱敏网络 IP/MAC
+sudo hwbox grab --lang en --redact-net
 
 # 一键只读节点巡检（默认零子进程）
 sudo hwbox check
@@ -169,9 +172,9 @@ sudo hwbox check
 ## 3. 安装部署
 
 每个发布版本均提供 `x86_64` Linux 预编译包及 `SHA256SUMS` 校验清单：
-- RPM 包：`hwbox-0.9.0-1.x86_64.rpm`（CentOS 7.9、Rocky Linux 8/9/10、RHEL 7–10、AlmaLinux）
-- DEB 包：`hwbox_0.9.0-1_amd64.deb`（Debian 12+、Ubuntu 22.04 / 24.04 / 26.04）
-- 静态二进制压缩包：`hwbox-0.9.0-x86_64-unknown-linux-musl.tar.gz`（任意 Linux `x86_64` 内核，零 `glibc` 依赖）
+- RPM 包：`hwbox-0.9.1-1.x86_64.rpm`（CentOS 7.9、Rocky Linux 8/9/10、RHEL 7–10、AlmaLinux）
+- DEB 包：`hwbox_0.9.1-1_amd64.deb`（Debian 12+、Ubuntu 22.04 / 24.04 / 26.04）
+- 静态二进制压缩包：`hwbox-0.9.1-x86_64-unknown-linux-musl.tar.gz`（任意 Linux `x86_64` 内核，零 `glibc` 依赖）
 
 安装前建议先校验 SHA-256：
 
@@ -183,25 +186,25 @@ sha256sum -c SHA256SUMS --ignore-missing
 
 ```bash
 # Rocky Linux 8/9/10 或 RHEL 8+
-sudo dnf install ./hwbox-0.9.0-1.x86_64.rpm
+sudo dnf install ./hwbox-0.9.1-1.x86_64.rpm
 
 # CentOS 7.9
-sudo yum localinstall ./hwbox-0.9.0-1.x86_64.rpm
+sudo yum localinstall ./hwbox-0.9.1-1.x86_64.rpm
 ```
 
 ### 方式 B：DEB 安装（Debian 12 / Ubuntu 22.04–26.04）
 
 ```bash
-sudo apt install ./hwbox_0.9.0-1_amd64.deb
+sudo apt install ./hwbox_0.9.1-1_amd64.deb
 # 或直接使用 dpkg（零外部运行时依赖）：
-sudo dpkg -i ./hwbox_0.9.0-1_amd64.deb
+sudo dpkg -i ./hwbox_0.9.1-1_amd64.deb
 ```
 
 ### 方式 C：静态 musl 压缩包（`install.sh` / `uninstall.sh`）
 
 ```bash
-tar -xzf hwbox-0.9.0-x86_64-unknown-linux-musl.tar.gz
-cd hwbox-0.9.0-x86_64-unknown-linux-musl
+tar -xzf hwbox-0.9.1-x86_64-unknown-linux-musl.tar.gz
+cd hwbox-0.9.1-x86_64-unknown-linux-musl
 
 # 安装 /usr/bin/hwbox、/etc/hwbox 示例配置、状态目录、systemd 单元、
 # 按版本自适应的加固 drop-in 及 85-hwbox.preset 预设。
@@ -240,6 +243,7 @@ RPM 与 DEB 安装包提供 **EL7 `systemd 219` 零告警**主单元文件，并
 
 - **按版本自动部署 Drop-in**：安装脚本检测本机 `systemctl --version` 后，自动向 `/etc/systemd/system/hwbox-{watch,collect,receiver}.service.d/10-hwbox-hardening.conf` 部署对应模板（`systemd >= 235` 使用含 `MemoryMax` / `ProtectSystem=strict` / `StateDirectory` / `ReadWritePaths` 的 `*.hardening.conf`；EL7 `systemd < 235` 使用含 `MemoryLimit` 的 `*.el7.conf`）。卸载时**仅**清理 `10-hwbox-hardening.conf` 与空 `.service.d` 目录，绝不删除用户自定义的 `override.conf` 等覆盖文件。
 - **仅全新安装自动启用（`85-hwbox.preset`）**：在运行 systemd 的宿主机上执行**全新** RPM/DEB 安装时，自动执行 `systemctl preset hwbox-watch.service hwbox-collect.service`（失败时回退 `systemctl enable`）启用两个核心服务，并保持 `hwbox-receiver.service` 禁用。**覆盖升级绝不改变你原有的启用或运行状态。**
+- **默认开启 `journald` 持久化（`v0.9.1+`）**：RPM、DEB 与 `install.sh`（未指定 `--no-systemd` 时）均安装模板 `/usr/share/hwbox/systemd/60-hwbox-persistent.conf`（`Storage=persistent`、`Compress=yes`、`SystemMaxUse=500M`），并**仅在目标文件不存在时**复制到 `/etc/systemd/journald.conf.d/60-hwbox-persistent.conf`，覆盖升级时完整保留管理员自定义配置。安装脚本会创建 `/var/log/journal`（若存在 `systemd-tmpfiles` 则执行 `--create --prefix /var/log/journal`），且仅在检测到 PID-1 systemd（`/run/systemd/system`）时执行 `journalctl --flush` 与向 `systemd-journald` 发送 `USR1` / `try-reload-or-restart`（兼容 EL7 `systemd 219` 及无 PID-1 容器）。在默认 `Storage=auto` 下，`SIGUSR1` 会立即将 `/run/log/journal` 刷入 `/var/log/journal`；若需使 `SystemMaxUse=500M` 生效或覆盖显式 `Storage=volatile`，需执行 `systemctl restart systemd-journald` 或重启。卸载时**仅**清理 `/etc/systemd/journald.conf.d/60-hwbox-persistent.conf` 与空目录，**绝不**删除或修改 `/var/log/journal`。
 - 全新安装后可直接启动 `hwbox-watch.service`（或先审阅 `/etc/hwbox/hwbox.toml.example` 再启动）：
 
 ```bash
@@ -350,13 +354,14 @@ sudo hwbox check [-n|--frames <0..20>] [--history|--include-pre-install] [--sinc
 ### 5.2 `hwbox grab`（别名：`pack`、`log`）— 一键统一单层支持诊断包（`v0.6.0+` / `v0.9.0+`）
 
 ```bash
-sudo hwbox grab [-o PATH] [--format tar.gz|tgz|zip] [--fast|--full] [--no-history|--history] [--last <0..10>] [--no-full-ring] [--no-collect] [--redact|--raw|--raw-id] [-y|--yes] [-q|--quiet] [--json] [--config PATH] [--state-dir DIR]
+sudo hwbox grab [-o PATH] [--format tar.gz|tgz|zip] [--lang zh|en] [--fast|--full] [--no-history|--history] [--last <0..10>] [--no-full-ring] [--no-collect] [--redact|--raw|--raw-id] [--redact-net] [-y|--yes] [-q|--quiet] [--json] [--config PATH] [--state-dir DIR]
 ```
 
 | 选项 | 说明 |
 | :--- | :--- |
 | `-o`、`--output <PATH>` | 显式指定输出 `.tar.gz` 或 `.zip` 路径（未传 `--format` 时自动按扩展名推断格式；拒绝已存在的符号链接目标及父级符号链接目录）。缺省时默认写入 `<default_output_dir>/hwbox-grab-<YYYYMMDDTHHMMSSZ>.<ext>`（脱敏模式，文件名不含主机名），开启 `--raw`/`--raw-id` 时写入 `<default_output_dir>/hwbox-grab-<host>-<YYYYMMDDTHHMMSSZ>.<ext>`（Unix 权限 `0600`；默认目录 `/tmp/`）。 |
 | `--format <tar.gz\|tgz\|zip>` | *（v0.9.0+）* 确定性纯 Rust 归档格式（`tgz` 规范化为 `tar.gz`；默认取 `[bundle].default_format = "tar.gz"` 或从 `-o` 扩展名推断；两者冲突时以显式 `--format` 为准）。 |
+| `--lang <zh\|en>` | *（v0.9.1+）* 指定 `DIAGNOSIS.md` 与离线 `REPORT.html` 的输出语言（默认取 `[bundle].default_lang = "zh"`，可选 `en`；兼容 `zh-cn`/`en-us`）。 |
 | `--fast` / `--full` | *（v0.9.0+）* `--fast` 选择快速采集组（跳过 6 路慢速/外部采集器：`storage_smart`、`journald_history`、`syslog_rotated`、`rasdaemon_db`、`bmc_sel`、`nvidia_gpu`）实现秒级出包；`--full` 显式执行 18 路全量取证、历史与完整黑匣子环（与 `--fast` 和 `--collectors` 互斥）。 |
 | `--no-history` / `--history` | *（v0.9.0+）* `grab` 默认开启装前历史故障取证（4A）；传入 `--no-history` 可显式关闭（与 `--history` 互斥）。 |
 | `--last <0..10>` | 打包最近最多 `N` 条有效历史事件（`0` 跳过历史事件；上限 `10`；默认取 `[bundle].default_last = 3`）。 |
@@ -364,6 +369,7 @@ sudo hwbox grab [-o PATH] [--format tar.gz|tgz|zip] [--fast|--full] [--no-histor
 | `--no-collect` | 严格只读模式：绝不触发自动采集，绝不修改 `incidents/`、`last_boot_id`、`prev_boot_id` 或 `kdump_ownership.json`。 |
 | `--redact` | **默认模式**（取 `[bundle].default_redact = true`）。统一脱敏主机名（`REDACTED-HOST`）、序列号、`boot_history.txt` 中的 `ut_host` 以及含序列号的二进制表（附 `REDACTION_NOTICE.txt`）。与 `--raw` / `--raw-id` 互斥。 |
 | `--raw`、`--raw-id` | 保留原始主机名与硬件序列号供内部机房排查，并在 Unix 上强制将输出归档（`.tar.gz` 或 `.zip`）权限设为 `0600`。与 `--redact` 互斥。 |
+| `--redact-net` | *（v0.9.1+）* 在文本、JSON、`.md`、`.csv`、`.html`、`.toml` 与原始日志中额外脱敏 MAC、IPv4 与 IPv6 地址（严格保护 `sha256`、`pcie_bdf`、`boot_id`、时间戳与内核版本等字段）。可通过 `[bundle].default_redact_net = false` 配置默认值。 |
 | `-y`、`--yes` | *（v0.9.0+）* 跳过交互式 `y/n` 脱敏确认提示（在非 TTY、`HWBOX_NON_INTERACTIVE=1`、`--json`、`--quiet`、显式 `--redact`/`--raw`/`--raw-id` 与 `api grab` 下亦自动跳过）。 |
 | `-q`、`--quiet` | 省略终端紧凑诊断卡片，仅保留简洁的输出路径、大小与 `sha256` 摘要（创建失败时仍在 stderr 报错并返回非零退出码）。 |
 | `--json` | 向 `stdout` 输出单行紧凑 `GrabResultV1` JSON（含 `ok`、`output_path`、`archive_root`、`archive_format`、`size_bytes`、`sha256`、`incident_count`、`latest_verdict`、`active_provider`、`warnings` 等），成功时 stderr 为 0 字节。 |
@@ -378,6 +384,8 @@ sudo hwbox grab [-o PATH] [--format tar.gz|tgz|zip] [--fast|--full] [--no-histor
 default_last = 3                  # 默认打包最近 N 条历史事件（0..=10）
 default_full_ring = true          # 默认附带 raw/blackbox_full.ring（<= 16 MiB）与 blackbox_boots.txt
 default_redact = true             # 默认安全脱敏主机名与序列号
+default_redact_net = false        # 设为 true 时默认额外脱敏 MAC/IPv4/IPv6（v0.9.1+）
+default_lang = "zh"               # DIAGNOSIS.md 与 REPORT.html 默认语言（"zh" 或 "en"，v0.9.1+）
 default_output_dir = "/tmp"       # 自动命名归档输出目录（禁止为空或含 '..'）
 default_format = "tar.gz"         # 默认归档格式（"tar.gz"、"tgz" 或 "zip"，规范化为 "tar.gz" / "zip"）
 default_max_archive_bytes = "16M" # 默认压缩体积上限（正整数字节数或 "16M"、"512K"、"1G" 等）
@@ -390,6 +398,9 @@ default_max_archive_bytes = "16M" # 默认压缩体积上限（正整数字节�
 ```text
 hwbox-grab-<YYYYMMDDTHHMMSSZ>/
 ├── GRAB_SUMMARY.txt                # 5 大板块总览：宿主机与采集、最近事件、在线快照与 SDC、在线黑匣子尾部、Doctor 告警
+├── DIAGNOSIS.md                    # 面向同事与 AI 的 Markdown 诊断报告（健康灯、过滤后证据与 UTC 时间线，v0.9.1+）
+├── REPORT.html                     # 100% 离线单文件 HTML 可视化报告（内联 SVG 曲线与时间线筛选，v0.9.1+）
+├── telemetry_tail.csv              # 最多 600 帧黑匣子遥测的 RFC 4180 CSV 导出（v0.9.1+）
 ├── manifest.json                   # GrabManifestV1（schemas/grab-manifest-v1.schema.json，mode="unified_grab"）
 ├── doctor.json                     # 零子进程、零 PSK 读取的宿主机就绪度快照
 ├── api_status.json                 # 只读黑匣子环与事件库状态
@@ -613,7 +624,7 @@ sudo hwbox api <version|status|diagnostics|grab|latest|list|report> --api <V> [O
 | `version` | `--api <V>`（接受任意正整数） | 支持的 API 版本列表（`{"api_versions":[1]}`）。 |
 | `status` | `--api 1` | `state_dir`、`incident_count`、`latest_incident_id`、`ring_exists`、`ring_valid_frames`、`last_seq`、`last_frame_age_s`、`active_provider_kind`、`provider_state`（`v0.4.1+`：解析数据源时自动跳过末尾标记帧），以及可选 `latest_attribution`（`v0.4.0+`，无值时省略）。 |
 | `diagnostics` *（v0.7.0+ / v0.8.0+）* | `--api 1 [--history\|--include-pre-install] [--since-boots <1..50>] [--since-days <1..365>] [--since-utc <TS>] [--until-utc <TS>] [--collectors <LIST>] [--since-baseline <FILE>] [--collector-timeout <DUR>] [--total-timeout <DUR>]` | 只读 `DiagnosticsSummaryV1`（`diagnostics-v1`）：精确 `host_resources`（`/proc/meminfo` + `statvfs`）、18 项采集器 6 态健康映射、`boot_history`、可选 `baseline_delta` 与去重 6 类 / 4 域 `fault_timeline`。即便个别采集器降级（`partial_degraded: true`），仍恒定返回退出码 **`0`**（`ok: true`）。 |
-| `grab` *（v0.8.0+ / v0.9.0+）* | `--api 1 [--format tar.gz\|tgz\|zip] [--max-archive-bytes <SIZE>] [--neutral-root <NAME>] [--collectors <LIST>] [--context-json <PATH\|JSON>] [--correlation-id <ID>] [-o <PATH>] [--last <0..10>] [--no-full-ring] [--no-collect] [--redact\|--raw-id]` | 机器可读支持包采集接口（`mode: "rw"`，零 stderr），返回 `ApiGrabSummaryData`（`output_path`、`archive_root`、可选 `archive_format`、`size_bytes`、`sha256`、`truncation_report` 与采集器健康摘要）。 |
+| `grab` *（v0.8.0+ / v0.9.0+ / v0.9.1+）* | `--api 1 [--format tar.gz\|tgz\|zip] [--lang zh\|en] [--redact-net] [--max-archive-bytes <SIZE>] [--neutral-root <NAME>] [--collectors <LIST>] [--context-json <PATH\|JSON>] [--correlation-id <ID>] [-o <PATH>] [--last <0..10>] [--no-full-ring] [--no-collect] [--redact\|--raw-id]` | 机器可读支持包采集接口（`mode: "rw"`，零 stderr），返回 `ApiGrabSummaryData`（`output_path`、`archive_root`、可选 `archive_format`、`size_bytes`、`sha256`、`truncation_report` 与采集器健康摘要）。 |
 | `latest` | `--api 1` | 最新一条事件的摘要与根因裁决。 |
 | `list` | `--api 1 [--limit N]` | 按时间倒序（最新在前）的事件 ID 列表。 |
 | `report` | `--api 1 --incident <ID\|latest>` | 完整的已落盘 `IncidentReport` JSON。 |
@@ -966,7 +977,7 @@ python3 tests/validate_schemas.py
 - [docs/BIOS-GUIDE.md](docs/BIOS-GUIDE.md) — 服务器 BIOS/UEFI RAS、WHEA/APEI BERT、pstore、watchdog、BMC SEL 与可选 `--history` 宿主机就绪配置指南
 - [docs/API.md](docs/API.md) — 自动化 CLI API v1 协议规范与错误码定义
 - [docs/PROVIDER-PROTOCOL.md](docs/PROVIDER-PROTOCOL.md) — 通道 A（`exec-json`）与通道 B（`hwbox-ingest-v1` Unix 数据报）协议参考
-- [schemas/diagnostics-v1.schema.json](schemas/diagnostics-v1.schema.json)、[schemas/report-v1.schema.json](schemas/report-v1.schema.json)、[schemas/event-v1.schema.json](schemas/event-v1.schema.json)、[schemas/hwbox-api-v1.schema.json](schemas/hwbox-api-v1.schema.json)、[schemas/grab-manifest-v1.schema.json](schemas/grab-manifest-v1.schema.json)、[schemas/check-report-v1.schema.json](schemas/check-report-v1.schema.json) — Draft-07 JSON Schema 定义
+- [schemas/diagnostics-v1.schema.json](schemas/diagnostics-v1.schema.json)、[schemas/live-report-v1.schema.json](schemas/live-report-v1.schema.json)、[schemas/report-v1.schema.json](schemas/report-v1.schema.json)、[schemas/event-v1.schema.json](schemas/event-v1.schema.json)、[schemas/hwbox-api-v1.schema.json](schemas/hwbox-api-v1.schema.json)、[schemas/grab-manifest-v1.schema.json](schemas/grab-manifest-v1.schema.json)、[schemas/check-report-v1.schema.json](schemas/check-report-v1.schema.json) — Draft-07 JSON Schema 定义
 - [schemas/ingest-v1.h](schemas/ingest-v1.h)、[schemas/udp-v1.h](schemas/udp-v1.h) — C ABI 线协议头文件
 - [CHANGELOG.md](CHANGELOG.md) — 完整版本变更日志
 
